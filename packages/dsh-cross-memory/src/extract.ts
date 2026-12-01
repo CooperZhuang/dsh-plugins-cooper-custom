@@ -452,16 +452,24 @@ export function resolveLlmRoute(
   model: string | undefined,
   fallback: { provider?: string; model?: string },
 ): ExtractionRoute | undefined {
-  if (provider !== undefined && model !== undefined) return { provider, model }
+  const p = provider?.trim() ?? ''
+  const m = model?.trim() ?? ''
+  if (p.length > 0 && m.length > 0) return { provider: p, model: m }
   const header = session.requestHeader()
   if (header !== undefined) {
-    const config = header.config as { provider: string; model: string; reasoningEffort?: string }
-    return config.reasoningEffort === undefined
-      ? { provider: config.provider, model: config.model }
-      : { provider: config.provider, model: config.model, reasoningEffort: config.reasoningEffort }
+    const config = header.config as { provider?: string; model?: string; reasoningEffort?: string }
+    const hp = typeof config.provider === 'string' ? config.provider.trim() : ''
+    const hm = typeof config.model === 'string' ? config.model.trim() : ''
+    if (hp.length > 0 && hm.length > 0) {
+      return config.reasoningEffort === undefined
+        ? { provider: hp, model: hm }
+        : { provider: hp, model: hm, reasoningEffort: config.reasoningEffort }
+    }
   }
-  if (fallback.provider !== undefined && fallback.model !== undefined) {
-    return { provider: fallback.provider, model: fallback.model }
+  const fp = fallback.provider?.trim() ?? ''
+  const fm = fallback.model?.trim() ?? ''
+  if (fp.length > 0 && fm.length > 0) {
+    return { provider: fp, model: fm }
   }
   return undefined
 }

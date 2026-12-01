@@ -16,7 +16,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { MemoriesRuntime } from '../index.js'
 import type { MemoryEntry } from '../types.js'
-import { EXTRACT_JSON_SCHEMA, bindEvidence, collectExtractionWindow, collectWindow, mustCoverCandidates, parseExtraction, redactSecrets, renderMustCover, resolveRelativeTimes, runExtraction, selectKnownTitles } from '../extract.js'
+import { EXTRACT_JSON_SCHEMA, bindEvidence, collectExtractionWindow, collectWindow, mustCoverCandidates, parseExtraction, redactSecrets, renderMustCover, resolveLlmRoute, resolveRelativeTimes, runExtraction, selectKnownTitles } from '../extract.js'
 import { normalizeSettings } from '../config.js'
 import { peakDelayMs } from '../schedule.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -1199,4 +1199,16 @@ test('a backlog is mined from the oldest end, so no message can be skipped', () 
     after = next.lastSeq
   }
   assert.deepEqual(seen, events.map((event) => event.seq))
+})
+
+test('resolveLlmRoute treats empty or whitespace provider/model as unset and falls back cleanly', () => {
+  const session = stubSession('/tmp', [])
+  assert.deepEqual(resolveLlmRoute(session, '', '', {}), { provider: 'fake-provider', model: 'fake-model' })
+  assert.deepEqual(resolveLlmRoute(session, '   ', 'm', {}), { provider: 'fake-provider', model: 'fake-model' })
+  assert.deepEqual(resolveLlmRoute(session, 'p', ' ', {}), { provider: 'fake-provider', model: 'fake-model' })
+  assert.deepEqual(resolveLlmRoute(session, 'custom-p', 'custom-m', {}), { provider: 'custom-p', model: 'custom-m' })
+
+  const bareSession = { id: 'bare', requestHeader: () => undefined } as unknown as Session
+  assert.equal(resolveLlmRoute(bareSession, '', '', { provider: '', model: '' }), undefined)
+  assert.deepEqual(resolveLlmRoute(bareSession, '', '', { provider: 'fb-p', model: 'fb-m' }), { provider: 'fb-p', model: 'fb-m' })
 })

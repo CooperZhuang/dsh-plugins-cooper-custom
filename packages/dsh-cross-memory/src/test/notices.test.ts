@@ -12,6 +12,8 @@ import test from 'node:test'
 import { ackNotice, admitNotice, dueNotices, pruneNotices, quietHoursEnd, readNotices, withNotice, writeNotices, NOTICE_TTL_MS } from '../notices.js'
 import type { Notice, NoticeQueue } from '../notices.js'
 import { gateNotices, parseGateReply } from '../gate.js'
+import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
+import type { Session } from '@deepseek-ai/dsh-session'
 
 const NOW = Date.parse('2026-10-23T12:00:00Z')
 const policy = { now: NOW, quietHours: '', dailyCap: 3, minSpacingHours: 6 }
@@ -152,4 +154,76 @@ test('an ambiguous or unknown prefix is refused instead of guessing', () => {
   assert.match(ambiguous.reason ?? '', /be more specific/u)
   const unknown = ackNotice(queue, 'zzzz', 'acted', NOW)
   assert.equal(unknown.notice, undefined)
+})
+
+test('gateNotices falls back on empty provider/model and reports stream finish errors', async () => {
+  const candidates = [{ id: 'loop-a', title: '还挂着：发报价单', detail: '说了 4 天' }]
+  const session = {
+    id: 'gate-session',
+    requestHeader: () => ({ config: { provider: 'deepseek-account', model: 'deepseek-flash' } }),
+  } as unknown as Session
+  const seen: { provider?: string; model?: string; maxTokens?: number | undefined; userText?: string | undefined } = {}
+  const okLlm = {
+    stream: (options: { provider: string; model: string; maxTokens?: number; messages: { content: { text?: string }[] }[] }) => {
+      seen.provider = options.provider
+      seen.model = options.model
+      seen.maxTokens = options.maxTokens
+      seen.userText = options.messages[0]?.content[0]?.text
+      return (async function* () {
+        yield { type: 'text-delta', index: 0, text: '{"deliver":["loop-a"],"reason":"报价单需要尽快发"}' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  } as unknown as LlmRuntime
+
+  const outcome = await gateNotices({
+    llm: okLlm,
+    session,
+    candidates,
+    provider: '',
+    model: '',
+    timeoutMs: 1000,
+    signal: new AbortController().signal,
+  })
+  assert.equal(seen.provider, 'deepseek-account')
+  assert.equal(seen.model, 'deepseek-flash')
+  assert.ok((seen.maxTokens ?? 0) >= 2048)
+  assert.match(seen.userText ?? '', /## Candidates/u)
+  assert.deepEqual([...outcome.deliver], ['loop-a'])
+
+  const errLlm = {
+    stream: () => (async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: 'unknown provider', code: 'BAD_ROUTE' } } }
+    })(),
+  } as unknown as LlmRuntime
+  const errOutcome = await gateNotices({
+    llm: errLlm,
+    session,
+    candidates,
+    timeoutMs: 1000,
+    signal: new AbortController().signal,
+  })
+  assert.equal(errOutcome.deliver.size, 0)
+  assert.equal(errOutcome.skipped, 'failed')
+  assert.match(errOutcome.reason, /gate call error: unknown provider/u)
+
+  const truncatedLlm = {
+    stream: () => (async function* () {
+      yield { type: 'finish', reason: { kind: 'max-tokens' } }
+    })(),
+  } as unknown as LlmRuntime
+  const truncOutcome = await gateNotices({
+    llm: truncatedLlm,
+    session,
+    candidates,
+    timeoutMs: 1000,
+    signal: new AbortController().signal,
+  })
+  assert.equal(truncOutcome.deliver.size, 0)
+  assert.equal(truncOutcome.skipped, 'failed')
+  assert.match(truncOutcome.reason, /hit maxTokens/u)
+
+  const withQuotedProse = parseGateReply('Example shape is {"deliver":[...]} so my reply:\n{"deliver":["loop-a"],"reason":"ok"}', candidates)
+  assert.equal(withQuotedProse.failed, false)
+  assert.deepEqual([...withQuotedProse.deliver], ['loop-a'])
 })

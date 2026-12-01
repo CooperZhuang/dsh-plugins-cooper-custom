@@ -68,6 +68,9 @@ export const GATE_JSON_SCHEMA = {
   },
 } as const
 
+/** Output token cap for one gate call (leaves room for reasoning tokens). */
+export const DEFAULT_GATE_MAX_OUTPUT_TOKENS = 2048
+
 /** Everything one gate call needs. */
 export interface GateRequest {
   /** LLM runtime. */
@@ -81,6 +84,8 @@ export interface GateRequest {
   /** Explicit route override. */
   readonly provider?: string
   readonly model?: string
+  /** Output token cap for the gate call. */
+  readonly maxOutputTokens?: number
   /** Deadline for the call. */
   readonly timeoutMs: number
   /** Plugin lifecycle signal. */
@@ -108,7 +113,7 @@ export async function gateNotices(request: GateRequest): Promise<GateOutcome> {
     ...request.persona === undefined || request.persona.trim().length === 0
       ? []
       : ['## Who the user is', request.persona.trim(), ''],
-    '## Canddies',
+    '## Candidates',
     ...request.candidates.map((candidate) => `- id: ${candidate.id}\n  title: ${candidate.title}\n  detail: ${candidate.detail}`),
   ].join('\n')
   const messages = [createUserMessage({
@@ -120,22 +125,32 @@ export async function gateNotices(request: GateRequest): Promise<GateOutcome> {
     model: route.model,
     messages,
     system: GATE_SYSTEM,
-    maxTokens: 400,
+    maxTokens: request.maxOutputTokens ?? DEFAULT_GATE_MAX_OUTPUT_TOKENS,
     purpose: 'compaction',
     sessionId: request.session.id,
     signal: AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)]),
   }
 
   let text = ''
+  let finishKind = 'stop'
   try {
     const assembler = new BlockAssembler()
     for await (const chunk of request.llm.stream(options)) assembler.push(chunk)
+    const finish = assembler.finish
+    finishKind = finish.kind
+    if (finish.kind === 'error' || finish.kind === 'aborted') {
+      return { deliver: new Set(), reason: `gate call ${finish.kind}: ${finish.failure.message}`, skipped: 'failed' }
+    }
     text = assembler.blocks()
       .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
       .map((block) => block.text)
       .join('\n')
   } catch (error) {
     return { deliver: new Set(), reason: `gate call failed: ${error instanceof Error ? error.message : String(error)}`, skipped: 'failed' }
+  }
+
+  if (finishKind === 'max-tokens' && text.trim().length === 0) {
+    return { deliver: new Set(), reason: 'gate reply hit maxTokens before emitting text', skipped: 'failed' }
   }
 
   const parsed = parseGateReply(text, request.candidates)
@@ -160,22 +175,26 @@ export function parseGateReply(
 ): { deliver: Set<string>; reason: string; failed: boolean } {
   const known = new Set(candidates.map((candidate) => candidate.id))
   const trimmed = text.trim().replace(/^```(?:json)?\s*/iu, '').replace(/```$/u, '').trim()
-  const start = trimmed.indexOf('{')
-  const end = trimmed.lastIndexOf('}')
-  if (start < 0 || end <= start) return { deliver: new Set(), reason: '', failed: true }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(trimmed.slice(start, end + 1))
-  } catch {
-    return { deliver: new Set(), reason: '', failed: true }
+  const first = trimmed.indexOf('{')
+  const last = trimmed.lastIndexOf('}')
+  if (first < 0 || last <= first) return { deliver: new Set(), reason: '', failed: true }
+  for (let start = first; start >= 0 && start < last; start = trimmed.indexOf('{', start + 1)) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(trimmed.slice(start, last + 1))
+    } catch {
+      continue
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) continue
+    const row = parsed as { deliver?: unknown; reason?: unknown }
+    if (!Array.isArray(row.deliver) && typeof row.reason !== 'string') continue
+    const deliver = new Set(
+      Array.isArray(row.deliver)
+        ? row.deliver.filter((id): id is string => typeof id === 'string' && known.has(id))
+        : [],
+    )
+    const reason = typeof row.reason === 'string' ? row.reason.replace(/\s+/gu, ' ').trim().slice(0, 200) : ''
+    return { deliver, reason, failed: false }
   }
-  if (typeof parsed !== 'object' || parsed === null) return { deliver: new Set(), reason: '', failed: true }
-  const row = parsed as { deliver?: unknown; reason?: unknown }
-  const deliver = new Set(
-    Array.isArray(row.deliver)
-      ? row.deliver.filter((id): id is string => typeof id === 'string' && known.has(id))
-      : [],
-  )
-  const reason = typeof row.reason === 'string' ? row.reason.replace(/\s+/gu, ' ').trim().slice(0, 200) : ''
-  return { deliver, reason, failed: false }
+  return { deliver: new Set(), reason: '', failed: true }
 }

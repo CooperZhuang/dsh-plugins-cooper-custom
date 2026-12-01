@@ -76,7 +76,7 @@ function descriptorOf(spec: ActivationSpec): Record<string, unknown> {
 /** A request naming a route and a preset, i.e. the common production case. */
 function routedRequest(): ConsolidateRequest {
   return {
-    parent: {} as unknown as Agent,
+    parent: { id: 'agent-1' } as unknown as Agent,
     provider: 'test-provider',
     model: 'test-model',
     agentPreset: 'memories-consolidator',
@@ -93,7 +93,7 @@ function routedRequest(): ConsolidateRequest {
 /** A request with no route and no preset: both optionals must be absent, not undefined. */
 function bareRequest(): ConsolidateRequest {
   return {
-    parent: {} as unknown as Agent,
+    parent: { id: 'agent-1' } as unknown as Agent,
     entries: [],
     projectLabel: 'demo',
     maxUpserts: 3,
@@ -119,10 +119,11 @@ test('the label is a non-empty string, so the kernel never sees undefined', () =
 
 test('a bare request omits optional fields instead of setting them to undefined', () => {
   const spec = buildActivationSpec(bareRequest(), PROMPT, AbortSignal.timeout(1000))
-  assert.ok(!('agentOptions' in spec.request))
-  assert.ok(!('agentPreset' in spec.request))
-  for (const [key, value] of Object.entries(spec.request)) {
-    assert.ok(value !== undefined, `request.${key} is present but undefined`)
+  assert.ok(!('agentOptions' in spec))
+  assert.ok(!('agentPreset' in spec))
+  assert.ok(!('request' in spec), 'the kernel takes a flat SubagentActivationSpec, never a nested request')
+  for (const [key, value] of Object.entries(spec)) {
+    assert.ok(value !== undefined, `spec.${key} is present but undefined`)
   }
   assert.doesNotThrow(() => assertLossless(descriptorOf(spec)))
 })
@@ -144,15 +145,20 @@ test("the child's result is delivered to the caller, not announced to the parent
   assert.equal(spec.delivery, 'caller')
 })
 
-test('the spec carries the signal at the top level, where the kernel reads it', () => {
-  // The kernel's continuable path calls `spec.signal.throwIfAborted()` and passes
-  // `spec.signal` into prepareContinuable; it never looks at `spec.request.signal`.
-  // A spec with the signal only inside the request reserved the child and then
-  // crashed with "Cannot read properties of undefined (reading 'throwIfAborted')".
+test('the spec carries the flattened SubagentActivationSpec fields at the top level', () => {
+  // The kernel reads `spec.signal`, `spec.parent.id`, `spec.prompt`,
+  // `spec.agentPreset`, `spec.outputSchema`, and `spec.maxDepth` at the top level.
+  // Nesting them under `spec.request` caused `Cannot read properties of undefined (reading 'id')`
+  // inside `startActivation` at `spec.parent.id`.
   const timeout = AbortSignal.timeout(1_000)
   const spec = buildActivationSpec(routedRequest(), PROMPT, timeout)
   assert.equal(spec.signal, timeout, 'the top-level signal is the one the caller passed')
-  assert.equal(spec.request.signal, timeout, 'and the request kept its own copy')
+  assert.equal(spec.parent.id, 'agent-1', 'spec.parent must be readable at the top level')
+  assert.deepEqual(spec.prompt, PROMPT)
+  assert.equal(spec.agentPreset, 'memories-consolidator')
+  assert.equal(spec.maxDepth, 1)
+  assert.ok(spec.outputSchema !== undefined)
+  assert.equal('request' in spec, false)
   assert.equal(typeof spec.signal.throwIfAborted, 'function')
   assert.doesNotThrow(() => spec.signal.throwIfAborted())
 })

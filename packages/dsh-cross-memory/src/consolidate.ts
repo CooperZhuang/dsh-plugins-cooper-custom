@@ -487,10 +487,10 @@ export interface ConsolidateRequest {
  *
  * Two kernel shapes live here, because the seam changed under this plugin:
  *
- * - `startActivation` is the 0.2.1-rc.2 shape. The provider is named, the
- *   request is nested under it, and the child's tool set comes from an Agent
- *   Preset named in the request — `toolFilter` and `persona` are gone from the
- *   start request (the model-facing subagent tool rejects both outright).
+ * - `startActivation` is the current flattened `SubagentActivationSpec` shape.
+ *   `provider`, `label`, `signal`, `delivery`, `prompt`, `parent`,
+ *   `agentOptions`, `outputSchema`, `maxDepth`, and `agentPreset` all live at
+ *   the top level (`toolFilter` and `persona` are gone).
  * - `start` is the pre-0.2.1 shape: a name-addressed call whose request carries
  *   `toolFilter` and `persona`.
  *
@@ -508,49 +508,24 @@ export interface ActivationSpec {
    * descriptor with `snapshotJsonValue`, which rejects `undefined`. Omitting
    * it therefore does not mean "no label" — it means "this descriptor cannot be
    * serialized", and the pass dies with `subagent descriptor is not losslessly
-   * JSON-serializable`. Every consolidation attempt failed that way from
-   * 2026-10-20 until this field was declared here.
+   * JSON-serializable`.
    */
   label: string
-  /**
-   * Cancellation for the whole activation.
-   *
-   * Top-level, NOT inside `request`: the kernel reads `spec.signal` directly
-   * (`spec.signal.throwIfAborted()`, and `prepareContinuable({ signal })`), so a
-   * spec that carries the signal only in its request throws
-   * `Cannot read properties of undefined (reading 'throwIfAborted')` — after the
-   * child has already been reserved, which is why it reads as a crash rather than
-   * a refusal.
-   *
-   * The kernel's continuable path reads exactly these top-level fields —
-   * `provider`, `label`, `signal`, `childId`, `delivery`, `request` — and these
-   * on the request: `prompt`, `parent`, `maxDepth`, `outputSchema`,
-   * `agentOptions`, `agentPreset`, `cwd`. Anything omitted here fails at the
-   * kernel boundary, not at this module's type boundary.
-   */
+  /** Cancellation for the whole activation. */
   signal: AbortSignal
   /**
    * Where the child's settlement notice goes.
    *
    * `caller` is right for this pass: the plugin consumes `run.result` itself, so
-   * a settlement message pushed into the parent's inbox is noise. That noise was
-   * actively misleading — the kernel marks a child that answers in plain text
-   * instead of calling `structured_output` as `error`, so the parent was told
-   * "Background subagent ... failed before it finished" while the plan had in fact
-   * arrived intact (2026-11-06). The kernel's own plugin-creator starts its
-   * children the same way.
+   * a settlement message pushed into the parent's inbox is noise.
    */
   delivery?: 'caller' | 'parent'
-  request: {
-    prompt: { type: 'text'; text: string }[]
-    parent: Agent
-    /** Kept for the request contract even though the kernel reads the top-level one. */
-    signal: AbortSignal
-    agentOptions?: { provider?: string; model?: string }
-    outputSchema?: unknown
-    maxDepth?: number
-    agentPreset?: string
-  }
+  prompt: { type: 'text'; text: string }[]
+  parent: Agent
+  agentOptions?: { provider?: string; model?: string }
+  outputSchema?: unknown
+  maxDepth?: number
+  agentPreset?: string
 }
 
 /**
@@ -568,7 +543,7 @@ export interface ChildRunResult {
 }
 
 export interface SubagentSeam {
-  startActivation?: (spec: ActivationSpec) => Promise<{ result: Promise<ChildRunResult> }>
+  startActivation?: (spec: ActivationSpec) => Promise<{ result: Promise<ChildRunResult>; dispose?: () => Promise<void> }>
   start?: (name: string, request: {
     prompt: { type: 'text'; text: string }[]
     parent: Agent
@@ -665,18 +640,17 @@ export async function runConsolidation(seam: SubagentSeam, request: ConsolidateR
 }
 
 /**
- * Build the spec the 0.2.1-rc.2 seam takes.
+ * Build the flattened `SubagentActivationSpec` the kernel seam takes.
  *
- * Extracted so a test can inspect it without a kernel: the one bug this shape
- * can carry — a missing `label` — is invisible from the seam's type unless the
- * type declares the field, and the failure it causes happens inside the
- * kernel's descriptor validator, three calls away from here. See
- * {@link ActivationSpec.label}.
+ * Extracted so a test can inspect it without a kernel: the kernel reads
+ * `provider`, `label`, `signal`, `delivery`, `prompt`, `parent`, `maxDepth`,
+ * `outputSchema`, `agentOptions`, and `agentPreset` at the top level.
  *
  * @param request - route, preset and lineage parent.
  * @param prompt - the child's single user message.
  * @param timeout - the child's deadline.
- * @returns the spec, with every optional field absent rather than `undefined`.
+ * @param outputSchema - JSON schema for structured output.
+ * @returns the flattened spec, with optional fields omitted rather than `undefined`.
  */
 export function buildActivationSpec(
   request: ConsolidateRequest,
@@ -690,32 +664,18 @@ export function buildActivationSpec(
   return {
     provider: request.subagentProvider ?? 'spawn',
     // Never optional, never derived: a missing label fails the kernel's
-    // descriptor validator BEFORE the child starts, and the symptom is a
-    // silently dead consolidation pass rather than a start error.
+    // descriptor validator BEFORE the child starts.
     label: CONSOLIDATE_LABEL,
-    // The result is consumed here, not by the parent conversation: a settlement
-    // notice for this child is noise, and when the child misses
-    // `structured_output` that notice reads as a failure even though the answer
-    // arrived. See {@link ActivationSpec.delivery}.
+    // The result is consumed here, not by the parent conversation.
     delivery: 'caller',
-    // Same class of mistake as the label, one field later: the kernel reads
-    // `spec.signal` and never `spec.request.signal`, so it has to be here too.
     signal: timeout,
-    request: {
-      prompt,
-      parent: request.parent,
-      signal: timeout,
-      ...agentOptions !== undefined ? { agentOptions } : {},
-      outputSchema,
-      // The child may not delegate further: it returns a plan, nothing else.
-      //
-      // `maxDepth` is the cap on the CHILD's depth, and DSH counts depth from
-      // 1 (a top-level agent is 0, its child is 1). So 1 admits this child and
-      // rejects any grandchild — 0 would reject the child itself, which is how
-      // this line was wrong the first time.
-      maxDepth: 1,
-      ...request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {},
-    },
+    prompt,
+    parent: request.parent,
+    ...agentOptions !== undefined ? { agentOptions } : {},
+    outputSchema,
+    // `maxDepth` caps the CHILD's depth (top-level agent is 0, child is 1).
+    maxDepth: 1,
+    ...request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {},
   }
 }
 
@@ -768,8 +728,12 @@ async function runChild(
     : undefined
   if (typeof seam.startActivation === 'function' && request.agentPreset !== undefined) {
     const run = await seam.startActivation(buildActivationSpec(request, prompt, timeout, outputSchema))
-    const result = await run.result
-    return { text: textOf(result), ...stopReasonOf(result) }
+    try {
+      const result = await run.result
+      return { text: textOf(result), ...stopReasonOf(result) }
+    } finally {
+      await run.dispose?.().catch(() => undefined)
+    }
   }
   if (typeof seam.start === 'function') {
     const run = await seam.start('spawn', {
@@ -859,16 +823,21 @@ export async function runConsolidationDirect(llm: LlmRuntime, request: Consolida
   }
   const assembler = new BlockAssembler()
   for await (const chunk of llm.stream(options)) assembler.push(chunk)
+  const finish = assembler.finish
+  if (finish.kind === 'error' || finish.kind === 'aborted') {
+    request.onSkip?.(`the model call failed (${finish.kind}: ${finish.failure.message})`)
+    return undefined
+  }
   const text = assembler.blocks()
     .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
     .map((block) => block.text)
     .join('\n')
   if (text.trim().length === 0) {
-    request.onSkip?.('the model returned an empty reply')
+    request.onSkip?.(`the model returned an empty reply (finish: ${finish.kind})`)
     return undefined
   }
   const plan = parsePlan(text, known, request.maxUpserts)
-  if (plan === undefined) request.onSkip?.(`the model's reply carried no plan (${text.length} chars)`)
+  if (plan === undefined) request.onSkip?.(`the model's reply carried no plan (${text.length} chars, finish: ${finish.kind})`)
   return plan
 }
 

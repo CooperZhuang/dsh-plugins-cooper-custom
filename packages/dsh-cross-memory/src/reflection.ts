@@ -228,21 +228,30 @@ export async function runReflection(request: ReflectionRequest): Promise<Reflect
     model: route.model,
     messages: [createUserMessage({ content: [{ type: 'text', text: input }], source: { kind: MEMORY_SOURCE_KIND } })],
     system: REFLECTION_SYSTEM,
-    maxTokens: 1_200,
+    maxTokens: 4_096,
     purpose: 'compaction',
     sessionId: request.session.id,
     signal: AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)]),
   }
   let text = ''
+  let finishKind = 'stop'
   try {
     const assembler = new BlockAssembler()
     for await (const chunk of request.llm.stream(options)) assembler.push(chunk)
+    const finish = assembler.finish
+    finishKind = finish.kind
+    if (finish.kind === 'error' || finish.kind === 'aborted') {
+      return { insights: [], reason: `reflection call ${finish.kind}: ${finish.failure.message}`, skipped: 'failed' }
+    }
     text = assembler.blocks()
       .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
       .map((block) => block.text)
       .join('\n')
   } catch (error) {
     return { insights: [], reason: `reflection call failed: ${error instanceof Error ? error.message : String(error)}`, skipped: 'failed' }
+  }
+  if (finishKind === 'max-tokens' && text.trim().length === 0) {
+    return { insights: [], reason: 'reflection reply hit maxTokens before emitting text', skipped: 'failed' }
   }
   const known = new Set(request.entries.map((entry) => entry.id))
   const insights = parseReflection(text, known)

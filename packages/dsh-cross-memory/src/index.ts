@@ -3313,10 +3313,10 @@ export class MemoriesRuntime {
       this.noteLimitRefusal(error)
       this.log.warn('dsh-cross-memory: consolidation failed for session %s: %s', parent.session.id, message)
       // The failure is a plain TypeError from a field access, and its message
-      // alone ("reading 'id'") names no call site. Record the stack once at
-      // decision level so the next occurrence is locatable without a rebuild.
+      // alone ("reading 'id'") names no call site. Record the top stack frames
+      // at warn level so it persists under default `logLevel: 'info'`.
       if (error instanceof Error && typeof error.stack === 'string' && error.stack.length > 0) {
-        this.log.decision('dsh-cross-memory: consolidation failure stack: %s', error.stack)
+        this.log.warn('dsh-cross-memory: consolidation failure stack: %s', error.stack.split('\n').slice(0, 6).join(' | '))
       }
       // The command reports `consolidateSkipReason`; without this the failure
       // surfaced as "Nothing to consolidate: unknown reason".
@@ -3436,7 +3436,7 @@ export class MemoriesRuntime {
       // days. There is no rule that says it is worth an interruption, so the
       // gate decides — and its default is silence. Without a session there is no
       // route to ask through, and silence is the right failure.
-      if (this.settings.noticeGate) {
+      if (this.settings.noticeGate && session !== undefined && !this.backgroundPaused()) {
         const staleAfter = 3 * 86_400_000
         const candidates = loopNow.loops.filter((loop) => loop.state === 'open'
           && loop.dueAt === undefined
@@ -3444,41 +3444,52 @@ export class MemoriesRuntime {
           && (loop.remindCount ?? 0) < 3
           && (loop.remindedAt === undefined || now - loop.remindedAt >= 86_400_000))
         if (candidates.length > 0) {
-          const gate = await gateNotices({
-            llm: this.llm,
-            session,
-            candidates: candidates.map((loop): GateCandidate => ({
-              id: loop.id,
-              title: `还挂着：${loop.text}`,
-              detail: `说了 ${Math.round((now - loop.openedAt) / 86_400_000)} 天，没有截止日期，已提醒 ${loop.remindCount ?? 0} 次`,
-            })),
-            ...await readPersona(dir).then((text) => text === undefined ? {} : { persona: text }),
-            provider: this.settings.extractProvider,
-            model: this.settings.extractModel,
-            timeoutMs: 20_000,
-            signal: this.lifecycle.signal,
-          })
-          this.log.info('dsh-cross-memory: notice gate: %d candidate(s), %d allowed (%s)',
-            candidates.length, gate.deliver.size, gate.reason)
-          let ledger = loopNow
-          for (const candidate of candidates) {
-            if (!gate.deliver.has(candidate.id)) continue
-            const admitted = admitNotice(queue, {
-              kind: 'loop',
-              createdAt: now,
-              dueAt: now,
-              title: `还挂着：${candidate.text}`,
-              body: candidate.text,
-              evidence: [candidate.id],
-              dedupeKey: `loop:${candidate.id}`,
-            }, policy)
-            if (!admitted.ok) continue
-            queue = { ...queue, notices: [admitted.notice, ...queue.notices] }
-            ledger = withLoop(ledger, candidate.id, { remindedAt: now, remindCount: (candidate.remindCount ?? 0) + 1 })
+          const GATE_COOLDOWN_MS = 6 * 3_600_000
+          const fingerprint = candidates.map((loop) => `${loop.id}:${loop.remindCount ?? 0}`).sort().join(',')
+          const lastAt = Number(this.state.getMeta('noticeGate:lastAt') ?? '0')
+          const lastFingerprint = this.state.getMeta('noticeGate:lastFingerprint') ?? ''
+          if (lastAt > 0 && now - lastAt < GATE_COOLDOWN_MS && lastFingerprint === fingerprint) {
+            this.log.decision('dsh-cross-memory: notice gate skipped (%d candidate(s) unchanged within 6h cooldown)', candidates.length)
+          } else {
+            this.state.putMeta('noticeGate:lastAt', String(now))
+            this.state.putMeta('noticeGate:lastFingerprint', fingerprint)
+            const gate = await gateNotices({
+              llm: this.llm,
+              session,
+              candidates: candidates.map((loop): GateCandidate => ({
+                id: loop.id,
+                title: `还挂着：${loop.text}`,
+                detail: `说了 ${Math.round((now - loop.openedAt) / 86_400_000)} 天，没有截止日期，已提醒 ${loop.remindCount ?? 0} 次`,
+              })),
+              ...await readPersona(dir).then((text) => text === undefined ? {} : { persona: text }),
+              ...this.settings.extractProvider.length > 0 && this.settings.extractModel.length > 0
+                ? { provider: this.settings.extractProvider, model: this.settings.extractModel }
+                : {},
+              timeoutMs: 20_000,
+              signal: this.lifecycle.signal,
+            })
+            this.log.info('dsh-cross-memory: notice gate: %d candidate(s), %d allowed (%s)',
+              candidates.length, gate.deliver.size, gate.reason)
+            let ledger = loopNow
+            for (const candidate of candidates) {
+              if (!gate.deliver.has(candidate.id)) continue
+              const admitted = admitNotice(queue, {
+                kind: 'loop',
+                createdAt: now,
+                dueAt: now,
+                title: `还挂着：${candidate.text}`,
+                body: candidate.text,
+                evidence: [candidate.id],
+                dedupeKey: `loop:${candidate.id}`,
+              }, policy)
+              if (!admitted.ok) continue
+              queue = { ...queue, notices: [admitted.notice, ...queue.notices] }
+              ledger = withLoop(ledger, candidate.id, { remindedAt: now, remindCount: (candidate.remindCount ?? 0) + 1 })
+            }
+            if (ledger !== loopNow) await writeLoops(dir, ledger)
           }
-          if (ledger !== loopNow) await writeLoops(dir, ledger)
         }
-      } else if (loopNow.loops.some((loop) => loop.state === 'open' && loop.dueAt === undefined)) {
+      } else if (!this.settings.noticeGate && loopNow.loops.some((loop) => loop.state === 'open' && loop.dueAt === undefined)) {
         this.log.decision('dsh-cross-memory: notice gate is off, undated loops stay silent')
       }
       const before = JSON.stringify(queue)
@@ -3572,8 +3583,9 @@ export class MemoriesRuntime {
       entries,
       ...await readPersona(dir).then((text) => text === undefined ? {} : { persona: text }),
       previous: previousInsights(files),
-      provider: this.settings.extractProvider,
-      model: this.settings.extractModel,
+      ...this.settings.extractProvider.length > 0 && this.settings.extractModel.length > 0
+        ? { provider: this.settings.extractProvider, model: this.settings.extractModel }
+        : {},
       timeoutMs: 60_000,
       signal: this.lifecycle.signal,
     })

@@ -21,8 +21,12 @@ import {
   previousInsights,
   reflectionDue,
   renderReflectionFile,
+  runReflection,
   writeReflection,
 } from '../reflection.js'
+import type { MemoryEntry } from '../types.js'
+import type { LlmRuntime } from '@deepseek-ai/dsh-llm'
+import type { Session } from '@deepseek-ai/dsh-session'
 
 const NOW = Date.parse('2026-10-24T03:00:00Z')
 const known = new Set(['mem-a', 'mem-b'])
@@ -77,4 +81,66 @@ test('a zero result reports whether the reply was empty or merely uncited', () =
   assert.deepEqual(replyStats(reply, known), { raw: 3, cited: 2 })
   assert.equal(replyStats('not json', known), undefined)
   assert.deepEqual(replyStats('{"insights":"nope"}', known), { raw: 0, cited: 0 })
+})
+
+test('runReflection falls back on empty provider/model and reports stream finish errors', async () => {
+  const entries: MemoryEntry[] = Array.from({ length: REFLECTION_MIN_ENTRIES }, (_, index) => ({
+    id: index === 0 ? 'mem-a' : `mem-${index}`,
+    scope: 'global',
+    kind: 'fact',
+    title: `title ${index}`,
+    body: `body ${index}`,
+    tags: [],
+    keys: [],
+    createdAt: NOW,
+    updatedAt: NOW,
+    uses: 0,
+    lastUsedAt: 0,
+    lastSurfacedAt: 0,
+    source: 'auto',
+  }))
+  const session = {
+    id: 'reflect-session',
+    requestHeader: () => ({ config: { provider: 'deepseek-account', model: 'deepseek-flash' } }),
+  } as unknown as Session
+  const seen: { provider?: string; model?: string } = {}
+  const okLlm = {
+    stream: (options: { provider: string; model: string }) => {
+      seen.provider = options.provider
+      seen.model = options.model
+      return (async function* () {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ insights: [{ text: '他总是在同一个项目上先写测试再改实现', evidence: ['mem-a'] }] }) }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  } as unknown as LlmRuntime
+
+  const outcome = await runReflection({
+    llm: okLlm,
+    session,
+    entries,
+    provider: '',
+    model: '',
+    timeoutMs: 1000,
+    signal: new AbortController().signal,
+  })
+  assert.equal(seen.provider, 'deepseek-account')
+  assert.equal(seen.model, 'deepseek-flash')
+  assert.equal(outcome.insights.length, 1)
+
+  const errLlm = {
+    stream: () => (async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: 'empty route', code: 'BAD_ROUTE' } } }
+    })(),
+  } as unknown as LlmRuntime
+  const errOutcome = await runReflection({
+    llm: errLlm,
+    session,
+    entries,
+    timeoutMs: 1000,
+    signal: new AbortController().signal,
+  })
+  assert.equal(errOutcome.insights.length, 0)
+  assert.equal(errOutcome.skipped, 'failed')
+  assert.match(errOutcome.reason, /reflection call error: empty route/u)
 })

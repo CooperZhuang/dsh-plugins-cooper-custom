@@ -150,19 +150,22 @@ test('the consolidation child is denied every write and network tool', async () 
 })
 
 test('the 0.2.1-rc.2 seam runs the child under a tool-free preset', async () => {
-  // The kernel of 0.2.1-rc.2 takes the child's tool set from the preset it
-  // names; `toolFilter` and `persona` are gone from the start request, and the
-  // model-facing subagent tool rejects both outright.
-  const seen: { spec?: unknown } = {}
+  // The kernel takes the child's tool set from the preset it names, and
+  // expects a flat `SubagentActivationSpec` (`parent`, `agentPreset`, etc. at top level).
+  const seen: { spec?: unknown; disposed: number } = { disposed: 0 }
   const reply = '{"memories":[{"id":null,"scope":"global","title":"t","body":"b"}],"retire":[],"notes":"n"}'
   const modern: SubagentSeam = {
     startActivation: async (spec) => {
       seen.spec = spec
-      return { result: Promise.resolve({ output: [{ type: 'text', text: reply }], structured: undefined, stopReason: { kind: 'completed' } }) }
+      return {
+        result: Promise.resolve({ output: [{ type: 'text', text: reply }], structured: undefined, stopReason: { kind: 'completed' } }),
+        dispose: async () => { seen.disposed += 1 },
+      }
     },
   }
+  const parent = { id: 'parent-1' } as never
   const plan = await runConsolidation(modern, {
-    parent: {} as never,
+    parent,
     entries: [entry({ id: 'a', title: 'A', body: 'a' })],
     projectLabel: 'project:x',
     maxUpserts: 10,
@@ -172,12 +175,15 @@ test('the 0.2.1-rc.2 seam runs the child under a tool-free preset', async () => 
     signal: new AbortController().signal,
   })
   assert.ok(plan !== undefined)
-  const spec = seen.spec as { provider: string; request: { agentPreset?: string; maxDepth: number; outputSchema?: unknown; toolFilter?: unknown } }
+  const spec = seen.spec as { provider: string; parent?: unknown; agentPreset?: string; maxDepth: number; outputSchema?: unknown; toolFilter?: unknown; request?: unknown }
   assert.equal(spec.provider, 'spawn')
-  assert.equal(spec.request.agentPreset, 'memories-consolidator')
-  assert.equal(spec.request.maxDepth, 1, 'the child runs, but cannot delegate further')
-  assert.ok(spec.request.outputSchema !== undefined, 'the child must answer through the JSON schema')
-  assert.equal(spec.request.toolFilter, undefined, 'the new request carries no tool filter')
+  assert.equal(spec.parent, parent)
+  assert.equal(spec.agentPreset, 'memories-consolidator')
+  assert.equal(spec.maxDepth, 1, 'the child runs, but cannot delegate further')
+  assert.ok(spec.outputSchema !== undefined, 'the child must answer through the JSON schema')
+  assert.equal(spec.toolFilter, undefined, 'the new spec carries no tool filter')
+  assert.equal(spec.request, undefined, 'the new spec is flat, with no nested request object')
+  assert.equal(seen.disposed, 1, 'activation must be disposed once run.result settles')
 })
 
 test('the modern seam is refused without a preset, because the child would inherit the parent tools', async () => {
@@ -589,4 +595,35 @@ test('a child that answers without a plan names why the pass stopped', async () 
   assert.equal(reasons.length, 1, 'the no-plan branch must report exactly once')
   assert.match(reasons[0] ?? '', /carried no plan/u)
   assert.match(reasons[0] ?? '', /stopReason: error/u, 'the child ending goes into the report')
+})
+
+test('startActivation disposes the activation even when run.result rejects', async () => {
+  let disposed = 0
+  const seam: SubagentSeam = {
+    startActivation: async () => ({
+      result: Promise.reject(new Error('child crashed')),
+      dispose: async () => { disposed += 1 },
+    }),
+  }
+  await assert.rejects(() => runConsolidation(seam, modernRequest()), /child crashed/u)
+  assert.equal(disposed, 1)
+})
+
+test('runConsolidationDirect reports stream error finish via onSkip', async () => {
+  const reasons: string[] = []
+  const failingLlm: LlmRuntime = {
+    stream: () => (async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: 'boom', code: 'ERR' } } }
+    })(),
+  } as unknown as LlmRuntime
+  const plan = await runConsolidationDirect(failingLlm, {
+    ...modernRequest({
+      parent: { session: { id: 's1' } } as never,
+      onSkip: (reason) => reasons.push(reason),
+    }),
+    route: { provider: 'p', model: 'm' },
+  })
+  assert.equal(plan, undefined)
+  assert.equal(reasons.length, 1)
+  assert.match(reasons[0] ?? '', /error: boom/u)
 })

@@ -75,18 +75,19 @@ test('the command view puts the soonest deadline first', () => {
 })
 
 test('extraction keeps a real deadline and drops an invented one', () => {
+  const upcoming = new Date(Date.now() + 7 * 86_400_000).toISOString()
   const reply = JSON.stringify({
     memories: [],
     summary: 's',
     loops: [
-      { text: '周五前把合同发出去', dueAt: '2026-10-30T00:00:00Z' },
+      { text: '周五前把合同发出去', dueAt: upcoming },
       { text: '顺手清理一下桌面', dueAt: '不是日期' },
       { text: '' },
     ],
   })
   const parsed = parseExtraction(reply, 10, 'session-1')
   assert.equal(parsed.loops.length, 2)
-  assert.equal(parsed.loops[0]?.dueAt, Date.parse('2026-10-30T00:00:00Z'))
+  assert.equal(parsed.loops[0]?.dueAt, Date.parse(upcoming))
   assert.equal(parsed.loops[1]?.dueAt, undefined, 'an unparseable deadline is dropped, never defaulted')
   // A model that reads "things the user would do" and answers with bare strings
   // must not lose the promises: that exact reply shape appeared in the e2e run.
