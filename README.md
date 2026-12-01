@@ -10,12 +10,12 @@
 
 | 包 | npm | 一行说明 | 平台 |
 |---|---|---|---|
-| [`dsh-cross-memory`](packages/dsh-cross-memory) | [![npm](https://img.shields.io/npm/v/dsh-cross-memory.svg)](https://www.npmjs.com/package/dsh-cross-memory) | 跨会话记忆：后台抽取、按需召回、反思层、persona、承诺台账 | 全平台 |
+| [`dsh-cross-memory`](packages/dsh-cross-memory) | [![npm](https://img.shields.io/npm/v/dsh-cross-memory.svg)](https://www.npmjs.com/package/dsh-cross-memory) | 跨会话记忆：后台抽取、全历史原文召回、可选本地向量融合、persona、承诺台账与 stdio MCP 服务 | 全平台 |
 | [`dsh-session-ops`](packages/dsh-session-ops) | [![npm](https://img.shields.io/npm/v/dsh-session-ops.svg)](https://www.npmjs.com/package/dsh-session-ops) | 会话运维：真删会话、会话归位，含共享会话存储库 | 全平台 |
 | [`dsh-rtk-slim`](packages/dsh-rtk-slim) | [![npm](https://img.shields.io/npm/v/dsh-rtk-slim.svg)](https://www.npmjs.com/package/dsh-rtk-slim) | 工具输出瘦身：大文本压缩进 spill，原文按路径取回 | 全平台 |
 | [`dsh-folder-path`](packages/dsh-folder-path) | [![npm](https://img.shields.io/npm/v/dsh-folder-path.svg)](https://www.npmjs.com/package/dsh-folder-path) | 粘贴文件夹时插入完整路径，而不是尝试上传 | Windows / macOS |
 | [`dsh-open-in-dsh`](packages/dsh-open-in-dsh) | [![npm](https://img.shields.io/npm/v/dsh-open-in-dsh.svg)](https://www.npmjs.com/package/dsh-open-in-dsh) | 从系统里用 DSH 打开文件夹（资源管理器 / Finder / QSpace） | Windows / macOS |
-| [`@cooper-zhuang/dsh-workspace-sort`](packages/dsh-workspace-sort) | 已发布 npm（scoped） | 侧栏工作区按最近一次人工提问排序，顺序写进宿主 | 全平台 |
+| [`@cooper-zhuang/dsh-workspace-sort`](packages/dsh-workspace-sort) | [![npm](https://img.shields.io/npm/v/@cooper-zhuang/dsh-workspace-sort.svg)](https://www.npmjs.com/package/@cooper-zhuang/dsh-workspace-sort) | 侧栏工作区按最近一次人工提问排序，顺序写进宿主 | 全平台 |
 
 ## 快速开始
 
@@ -30,7 +30,7 @@ dsh plugin --profile desktop add dsh-cross-memory
 
 ## 环境要求
 
-- **DSH**：0.2.2-rc.1 为当前基线（Cordis 4.1.0 / Schemastery 3.19.0）；各包 `engines.dsh` 声明为 `^0.2.1-rc.2 || ^0.2.2-alpha.2`。
+- **DSH**：0.2.2-rc.1 为当前基线（Cordis 4.1.0 / Schemastery 3.19.0）；无作用域包 `engines.dsh` 声明为 `^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1`（`@cooper-zhuang/dsh-workspace-sort` 为 `^0.2.1-0 || ^0.2.2-0 || ^0.2.3-0`）。
 - **Node.js**：`>=24`（与 DSH 宿主自带运行时一致；插件不另装内核包，`@deepseek-ai/*` 由宿主提供）。
 - **pnpm**：从源码安装或本地调试时需要（DSH 插件管理器会调用 profile 自己的 pnpm）。
 - 单包额外依赖：
@@ -41,10 +41,10 @@ dsh plugin --profile desktop add dsh-cross-memory
 
 ### dsh-cross-memory
 
-- 空闲时从会话中抽取耐久事实（决策、命令、约定、踩坑、偏好），写入项目作用域或全局记忆。
-- 每次会话按需注入分层摘要与按需召回块，支持 `memory` 工具与 `/memories` 命令。
-- 条目带来源会话与逐字引文，可回看证据；支持反思合并、persona 快照、承诺台账与保留策略。
-- 数据默认只在本机 `~/.dsh/memories`；可选同步到自己的私有 Git 仓库（双机共享）。
+- 空闲时从会话中抽取耐久事实（决策、命令、约定、踩坑、偏好），写入项目作用域或全局记忆（支持 `recordScope` 切换全范围或仅工作）。
+- 每次会话按需注入分层摘要与按需召回块，支持 `memory` 工具与 `/memories` 命令；默认开启全历史纯词法原文检索（`ragRecall`），可选开启本机 Ollama 向量融合通道（`denseEnabled`）。
+- 条目带来源会话与逐字引文，可回看证据；支持子代理合并整理、persona 快照、带门控冷却的承诺台账与保留策略。
+- 附带零依赖 stdio MCP 服务（`dsh-cross-memory-mcp`），可供 Antigravity、Claude Code、Cursor 等外部 Agent 共用 `$DSH_HOME/memories` 与画像；数据默认只留在本机，可选同步到私有 Git 仓库。
 
 ### dsh-session-ops
 
@@ -89,6 +89,8 @@ dsh plugin --profile desktop add dsh-cross-memory
 dsh plugin --profile <profile> add <包名>
 ```
 
+> 若在本地用 pnpm v11 直接安装刚发布不满 24 小时的版本被默认 `minimumReleaseAge` 策略拦截，可为单次命令临时传入 `--config.minimum-release-age=0`。
+
 ### 从源码（开发）
 
 ```bash
@@ -127,13 +129,13 @@ pnpm run verify:profile       # 校验 profile 里的硬链接安装与源码一
 
 发版工作流见 `.github/workflows/release.yml`：tag 触发是主入口，`workflow_dispatch` 保留为手动预检（dry-run 默认开）。
 
-新增包时一次性登记 trusted publisher（本仓库 5 个包已登记，工作流文件名必须保持 `release.yml`）：
+新增包时一次性登记 trusted publisher（本仓库 6 个包已登记，工作流文件名必须保持 `release.yml`）：
 
 ```bash
 npm trust github <pkg> --file release.yml --repo CooperZhuang/dsh-plugins-cooper-custom --allow-publish -y
 ```
 
-安全边界：只有 `dsh-*@*` 形式的 tag 会触发，且发布前会跑全量测试；可信发布者的配置在每个包 npm 页面的 Trusted publishers，工作流文件名必须固定为 `release.yml`。
+安全边界：只有 `dsh-*@*` 与 `@*/*@*` 形式的 tag 会触发，且发布前会跑全量测试；可信发布者的配置在每个包 npm 页面的 Trusted publishers，工作流文件名必须固定为 `release.yml`。
 
 ## 隐私与安全
 
@@ -147,11 +149,12 @@ npm trust github <pkg> --file release.yml --repo CooperZhuang/dsh-plugins-cooper
 
 ```
 packages/
-  dsh-cross-memory/     跨会话记忆（TS；src/ + client/ -> lib/，lib 不入库）
+  dsh-cross-memory/     跨会话记忆（TS；src/ + client/ -> lib/，lib 不入库；含 stdio MCP 服务）
   dsh-session-ops/      会话运维（TS；src/ + client/ -> lib/，含 lib/store 共享库）
   dsh-rtk-slim/         工具输出瘦身（TS；src/ -> lib/）
   dsh-folder-path/      文件夹路径粘贴（TS；src/ + client/ -> lib/）
   dsh-open-in-dsh/      系统右键/服务项集成（TS；另含 PowerShell / shell / VBScript 安装器）
+  dsh-workspace-sort/   工作区侧栏按人工提问重排（@cooper-zhuang/dsh-workspace-sort，手写 JS）
 scripts/
   verify-profile-links.mts   profile 硬链接一致性校验
   patches/                   本地补丁与操作记录（dsh-better-sidebar 会话行尾图标）

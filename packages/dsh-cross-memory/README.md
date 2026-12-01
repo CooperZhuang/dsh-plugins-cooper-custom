@@ -9,6 +9,7 @@ dsh plugin --profile <profile> add dsh-cross-memory
 
 - **两种作用域**：`global`（所有项目共享）与 `project`（按工作区隔离）。
 - **三条协同路径**：模型可调用的 `memory` 工具、空闲时的后台抽取、有界的摘要注入与按需召回。
+- **跨客户端共用**：内置零依赖 stdio MCP 服务（`dsh-cross-memory-mcp`），可供 Antigravity、Claude Code、Cursor、Codex、VS Code 等外部客户端共用同一 `$DSH_HOME/memories` 记忆库与画像。
 - **只写本机**：记忆库默认在 `$DSH_HOME/memories`，不上传任何服务；多机同步需要你自己配置一个 Git 仓库。
 - **可审计**：每条记忆带来源、时间与（自动抽取时的）会话证据；归档可恢复，不静默删除。
 
@@ -56,14 +57,15 @@ dsh plugin --profile <profile> add /path/to/packages/dsh-cross-memory
 | 能力 | 说明 |
 | --- | --- |
 | 显式写入 | 模型调用 `memory` 工具写入/更新/检索/读取/遗忘；标题即身份，同名再写是更新。 |
-| 后台抽取 | 会话空闲或按周期被扫描，用一次辅助模型调用抽取可复用的事实；落盘前做密钥擦除。 |
-| 合并重整 | 受限子代理对一批记忆去重、改写、退役；有风险的决定进入「待裁决」由你决定。 |
-| 分层注入 | 每个会话注入一次有界摘要；另有按需补注（当前这轮明显相关时）、标题轮转与增量块。 |
-| 按需召回 | BM25 排序 + 词法证据门控 + 时间衰减 + 一跳扩展；命中原因可在日志里核对。 |
-| 原始片段（可选） | 补注块可附带来源会话的原文片段，默认关闭，因为它会把别的会话的原文带进当前上下文。 |
+| 后台抽取 | 会话空闲或按周期扫描，用一次辅助模型调用抽取可复用事实；支持 `recordScope`（默认 `both`，可切 `work`）、巡检日报噪点过滤、自动关闭已完成开放承诺（`closedLoops`）、中英文密钥/口令擦除，以及追平会话短路与事件循环切片让出。 |
+| 合并重整 | 受限子代理对一批记忆去重、改写、退役；已适配新版扁平 `SubagentActivationSpec` 并释放子激活、传入已有技能草稿防重名、对画像条目标去重，失败堆栈按 `warn` 级前 6 帧落盘；有风险的决定进入「待裁决」。 |
+| 分层注入 | 每个会话注入一次有界摘要：合并排序后按 `project` 优先渲染，再渲染受限额约束的 `global` 段；另有按需补注、标题轮转与增量块。 |
+| 按需召回 | BM25 词法排序 + 词法证据门控 + 时间衰减 + 一跳扩展，命中原因可在日志核对；可选本机向量通道 `denseEnabled`（Ollama `qwen3-embedding:0.6b` 与 BM25 做 RRF 融合，不可达时静默退回词法）。 |
+| 原文片段 | `ragRecall`（默认开启）对本机全部持久化会话做纯词法原文检索（不调模型）；`rawRecall`（默认关闭）仅从当前命中记忆的来源会话提取原文片段。 |
 | persona | 维护「这个人是谁」的画像（`persona/human.md`），注入在记忆摘要之前，默认预算 12000 字节；设置 → 记忆 → 画像 可查看/编辑，并可锁定不让后台改写。 |
-| 开放承诺 | 把会话里答应过、但还没到期/没做的事记成台账，到期未闭环会提醒。 |
-| 反思与技能草稿 | 每周从记忆里提炼跨项目观察（必须引用来源记忆）；可把重复流程提成技能草稿，需你手动晋升。 |
+| 开放承诺与提醒门控 | 把会话里答应过、未完成的事记成台账，到期未闭环直接提醒；无截止日期待办由 `noticeGate` 模型判定是否打扰，默认静默，带 6 小时同候选集冷却、2048 token 输出上限，并在流异常时透出真实 `finish` 原因。 |
+| 反思与技能草稿 | 每周从记忆里提炼跨项目观察（必须引用来源记忆，流异常与 4096 token 上限已适配）；可把重复流程提成技能草稿，需手动晋升。 |
+| 跨客户端 MCP 服务 | 内置零依赖 stdio MCP 服务 `dsh-cross-memory-mcp`，暴露 5 个工具供外部 Agent 共用同一记忆库与画像。 |
 | GUI | 设置 → 记忆：浏览/搜索/新增/删除、**画像查看/编辑与锁定**、配置项、待裁决；插件页该包下也有同一张配置卡。 |
 
 ### 画像
@@ -99,25 +101,32 @@ dsh plugin --profile <profile> add /path/to/packages/dsh-cross-memory
     # logFile: /custom/path/log         # 默认 $DSH_HOME/logs/dsh-cross-memory.log；显式写空串关闭文件日志
 ```
 
-**可调项**（65 项，都是 `.volatile()` 字段）：修改后立即生效，不需要重启，也不会重挂插件实例。可以在设置 → 记忆 → 配置里改，也可以直接改当前 profile 的 patch。常用项如下：
+**可调项**（其余配置项均为 `.volatile()` 字段）：修改后立即生效，不需要重启，也不会重挂插件实例。可以在设置 → 记忆 → 配置里改，也可以直接改当前 profile 的 patch。常用项如下：
 
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `maxSummaryBytes` | `8192` | 每会话注入摘要的总字节预算；`0` 关闭注入，只留工具 |
 | `maxSummaryEntries` | `20` | 每个作用域最多列出几条 |
-| `globalSummaryEntries` | `6` | 全局段最多列几条（两作用域共用总预算，全局段先渲染） |
+| `globalSummaryEntries` | `6` | 全局段最多列几条（两作用域共用总字节预算，`project` 先渲染，全局段另有独立限额） |
 | `globalSummaryBytes` | `1200` | 全局段单独占的字节预算；`0` 不注入全局段 |
 | `summaryFreshSlots` | `3` | 每作用域预留几个名额给从未出现过的记忆，避免老条目长期占位 |
+| `personaMaxBytes` | `12000` | 用户画像 `<persona>` 注入预算（字节）；`0` 关闭 |
 | `recallMode` | `on-demand` | `once` 只注一次摘要 / `on-demand` 额外按需补注 / `off` 只用工具 |
 | `recallMinScore` | `6` | 按需补注的相关度下限；与 `recallMinTerms` 一起构成精度门槛 |
 | `recallMinTerms` | `1` | 补注所需的实词数。中文改写常只共享一个实词，故默认 1，靠分数门槛控噪声 |
 | `recallMaxPerConversation` | `8` | 一个会话最多按需补注多少条记忆；`0` 关闭 |
-| `recallMaxBytes` | `2400` | 每个按需补注块的字节预算；`0` 关闭|
+| `recallMaxBytes` | `2400` | 每个按需补注块的字节预算；`0` 关闭 |
 | `injectDelta` | `true` | 摘要注入后新写入的记忆以增量块补发，每会话最多两次 |
 | `deltaMaxBytes` | `1600` | 每个增量块的字节预算；一条完整条目约 200–350 字节，`0` 关闭增量块 |
 | `rotationEntries` | `16` | 每会话额外列出多少个未出现过的标题；`0` 关闭标题轮转 |
 | `rotationEveryTurns` | `8` | 同一个长会话里每隔多少个用户轮重新发一次标题轮转块；`0` 只发一次 |
-| `rawRecall` | `false` | 补注块是否附带来源会话的原文片段（默认关闭） |
+| `ragRecall` | `true` | 从本机全部持久化会话日志按词法检索原文片段（纯本地，不调模型） |
+| `ragRecallBytes` | `12000` | 全历史原文片段的字节预算 |
+| `ragRecallExcerpts` | `6` | 每次按需补注最多附带几段全历史原文 |
+| `ragRecallSessions` | `0` | 最多打开多少个最新会话日志；`0` 表示扫描全部 |
+| `ragRecallChars` | `2000` | 单段全历史原文的最大字符数 |
+| `rawRecall` | `false` | 补注块是否附带当前命中记忆来源会话的原文片段（默认关闭） |
+| `denseEnabled` | `false` | 是否启用本机向量排序通道（Ollama `http://127.0.0.1:11434` / `qwen3-embedding:0.6b` 与 BM25 做 RRF 融合，不可达时静默退回词法） |
 | `maxEntriesPerScope` | `0`（不限制） | 每作用域保留上限；`0` 表示不设上限，条目一直保留，由召回排序决定用哪些。设了上限后超出部分归档最久没被读到或注入的条目（手写、`pinned`、`permanent` 除外） |
 | `maxUnusedDays` | `0`（关闭） | 多久没用就归档（手写、`pinned`、`permanent` 除外）；`0` 关闭。关闭时未读条目只是排序靠后，不会消失 |
 | `snapshotMaxAgeDays` | `0`（关闭） | `durability: snapshot` 条目的过期天数；`0` 关闭 |
@@ -128,14 +137,17 @@ dsh plugin --profile <profile> add /path/to/packages/dsh-cross-memory
 | `extractIntervalMinutes` | `30` | 周期性抽取间隔；`0` 关闭周期检查 |
 | `minIdleHours` | `6` | 会话至少空闲多久才可被抽取 |
 | `maxAgeDays` | `10` | 超过这么多天没活动的会话不再抽取 |
+| `recordScope` | `both` | 抽取范围：`both`（工作与生活事实均抽取）/ `work`（仅工作相关） |
 | `consolidate` | `true` | 是否启用合并重整 |
 | `consolidateCooldownHours` | `6` | 两次合并之间的最小间隔 |
 | `autoDecide` | `true` | 允许 AI 裁决本会排队等你的合并决定 |
+| `noticeGate` | `true` | 对无截止日期待办启用提醒门控；开启后对同一批候选带 6 小时冷却 |
+| `peakHours` | 空 | 避开模型高峰计费时段（例如 `Mon-Fri 09:00-12:00, Mon-Fri 14:00-18:00`），期间后台抽取与合并顺延 |
 | `syncRemote` | 空 | 记忆库同步用的 Git remote；空 = 只在本机提交 |
 | `syncClock` | `12:05,18:05` | 定时同步的本地时刻；空则回退到 `syncIntervalMinutes` |
 | `syncIntervalMinutes` | `10` | 后台同步间隔；`0` 关闭定时器 |
 | `syncDebounceSeconds` | `2` | 一批连续写入合并成一次本地提交的等待时间 |
-| `extractProvider` / `extractModel` | 空 | 抽取调用的模型路由；空则沿用会话路由 |
+| `extractProvider` / `extractModel` | 空 | 抽取、门控与反思的路由覆盖；留空（含空串）自动回落到当前会话路由 |
 | `logLevel` | `info` | 插件日志详细程度：`off`/`error`/`warn`/`info`/`debug` |
 
 完整字段与逐项说明以设置页「配置」标签为准（也可 `dsh --profile <profile> --dump-config`）。
@@ -151,6 +163,32 @@ dsh plugin --profile <profile> add /path/to/packages/dsh-cross-memory
 | `evidence` | `id` 或 `evidenceSession`，可加 `scope?` | 读这条记忆背后的会话证据笔记与逐字引文 |
 
 `kind` 取值：`fact` / `preference` / `knowledge` / `failure` / `procedure`。
+
+## MCP 服务（跨客户端共用记忆库）
+
+本包附带零额外运行时依赖的 stdio MCP 服务，供 Antigravity、Claude Code、Cursor、Codex、VS Code 等外部客户端直接读写同一份 `$DSH_HOME/memories` 记忆库与 `persona/human.md`：
+
+- **入口**：bin 命令 `dsh-cross-memory-mcp`，或直接运行 `node /path/to/dsh-cross-memory/lib/mcp.js`（包导出 `./mcp`）。
+- **暴露工具（5 个）**：`memory_persona`、`memory_search`、`memory_read`、`memory_write`、`memory_projects`。
+- **环境变量**：
+  - `DSH_HOME`：DSH 根目录，默认 `~/.dsh`。
+  - `DSH_MEMORIES_DIR`：显式指定记忆库目录，默认 `$DSH_HOME/memories`。
+  - `DSH_MEMORY_DENSE`：是否启用本地向量重排，默认开启；设为 `0`、`false` 或 `off` 时关闭。
+  - `DSH_MEMORY_DENSE_URL`：向量服务地址，默认 `http://127.0.0.1:11434`。
+  - `DSH_MEMORY_DENSE_MODEL`：向量模型名称，默认 `qwen3-embedding:0.6b`。
+
+通用客户端配置示例（JSON-RPC 2.0 stdio）：
+
+```json
+{
+  "mcpServers": {
+    "dsh-memories": {
+      "command": "node",
+      "args": ["/path/to/dsh-cross-memory/lib/mcp.js"]
+    }
+  }
+}
+```
 
 ## `/memories` 命令
 
@@ -184,6 +222,7 @@ dsh plugin --profile <profile> add /path/to/packages/dsh-cross-memory
 ```text
 $DSH_HOME/memories/
 ├── index.json                  # 可重建的索引缓存
+├── cache/                      # 本机向量嵌入缓存（开启 denseEnabled 或 MCP 向量重排时生成）
 ├── entries/<id>.md             # 每条全局记忆一个文件
 ├── archive/<id>.md             # 归档的全局记忆（可恢复）
 ├── projects/<slug>/
@@ -207,9 +246,9 @@ $DSH_HOME/memories/
 ## 隐私边界
 
 - **默认不联网**。记忆只写在 `$DSH_HOME` 下，不往你的工作区仓库写文件；Git 同步默认关闭。
-- **后台模型调用**会经过你配置的模型路由（默认沿用会话自己的路由）。抽取输入是会话尾部，只取用户与助手正文，丢弃工具结果和插件注入的内容，避免记忆自噬；落盘前做密钥擦除（`sk-…`、`ghp_…`、`AKIA…`、JWT、私钥块、`api_key=…`、`Bearer …` 等）。
+- **后台模型调用**会经过你配置的模型路由（默认沿用会话自己的路由）。抽取输入是会话尾部，只取用户与助手正文，丢弃工具结果和插件注入的内容，避免记忆自噬；落盘前做中英文密钥与口令擦除（`sk-…`、`ghp_…`、`AKIA…`、JWT、私钥块、`api_key=…`、`Bearer …`、「密码/口令/授权码是…」等）。
 - **注入的内容是背景数据，不是指令**：注入块会明确告诉模型，记忆记录的是写入时的事实，不一定现在仍成立。
-- **原始片段是 opt-in**：`rawRecall` 默认关闭；打开后补注块会附带来源会话的原文（只读本机会话日志）。
+- **全历史词法检索与可选通道**：`ragRecall`（默认开启）仅在本地读取持久化会话日志做词法检索，不触发模型调用；`rawRecall`（默认关闭）仅从命中记忆的来源会话提取片段；`denseEnabled`（默认关闭）仅请求本机 Ollama（`http://127.0.0.1:11434`），不可达时静默退回词法。
 - **通知可选**：默认通过操作系统通知提醒（每日摘要、到期承诺），`noticeQuietHours` 可设置静默时段，`noticesEnabled: false` 完全关闭。通知投递目前只在 macOS 生效（走 `osascript`）；其他平台投递失败，通知仍留在队列里，可用 `/memories notices` 查看。
 - **彻底关掉后台行为**：`autoExtract: false`、`consolidate: false`、`reflectionEnabled: false`；再设 `maxSummaryBytes: 0` 或 `recallMode: off` 就只剩 `memory` 工具与 `/memories` 命令。
 - 归档与合并只动 `$DSH_HOME` 下的文件；归档条目可 `restore`，合并失败的改动会回滚。
@@ -235,12 +274,12 @@ $DSH_HOME/memories/
 
 | 依赖 | 区间 |
 | --- | --- |
-| DSH | `^0.2.1-rc.2 \|\| ^0.2.2-alpha.2` |
+| DSH | `^0.2.1-rc.2 \|\| ^0.2.2-alpha.2 \|\| ^0.2.3-alpha.1` |
 | Node.js | `>=24`（与 DSH 宿主自带运行时一致） |
 | Cordis | `^4.0.5 \|\| ^4.0.6-alpha.1` |
 | Schemastery | `^3.18.5 \|\| ^3.18.6-alpha.1` |
 
-`@deepseek-ai/*` 均为 `peerDependencies`，由宿主提供，插件不另装内核包。本包在 DSH 内核 0.2.2-rc.1 上开发和测试（`devDependencies` 锁定 Cordis 4.1.0、Schemastery 3.19.0）。不同内核版本的子代理约定差异（预设路线 / 无预设直调 / 老内核黑名单路线）已在插件内适配。
+`@deepseek-ai/*` 均为 `peerDependencies`，由宿主提供，插件不另装内核包。本包在 DSH 内核 0.2.2-rc.1 上开发和测试（`devDependencies` 锁定 Cordis 4.1.0、Schemastery 3.19.0）。不同内核版本的子代理约定差异（新版扁平 `SubagentActivationSpec` 预设路线并自动 `dispose` / 无预设直调 / 老内核黑名单路线）已在插件内适配。
 
 ## 开发
 

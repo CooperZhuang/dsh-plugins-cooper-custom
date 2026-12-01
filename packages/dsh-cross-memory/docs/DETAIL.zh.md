@@ -14,11 +14,11 @@ dsh-cross-memory 把会话里值得长期保留的内容（偏好、决定、踩
 每个会话按顺序拿到下面这些块，每块都有自己的预算：
 
 1. `<persona>`：用户画像快照，预算 `personaMaxBytes`（默认 12000 字节，`0` 关闭），超长部分按行截断。旧的单文件 `persona.md` 仍会被读取，保存后写到 `persona/human.md`。
-2. 记忆摘要：在 `maxSummaryBytes`（默认 8192）内分 `global` 与 `project` 两段；两段共用一个字节预算，`global` 先渲染，另有 `globalSummaryEntries` 与 `globalSummaryBytes` 限制它的大小。
+2. 记忆摘要：在 `maxSummaryBytes`（默认 8192）内把 `project` 与 `global` 合并排序（`rankForSummary`）后，按 `project` 先行渲染；两段共用同一个字节预算，`global` 另有 `globalSummaryEntries` 与 `globalSummaryBytes` 限制其大小。
 3. 增量块：摘要注入之后新写入的记忆以小块补发（`injectDelta`，每会话最多两次、每次 `deltaMaxBytes` 默认 1600 字节；一条完整条目约 200–350 字节，旧的 800 只装得下一两条）。
 4. 标题轮转：只列摘要没提到的标题，每会话 `rotationEntries`（默认 16）条，同一个长会话里每 `rotationEveryTurns`（默认 8）个用户轮重新发一次。
-5. 按需补注：当前用户轮与某条记忆的标题、`keys`、`tags`、`appliesTo` 命中足够多的实词（或整句短语命中）才会注入（`recallMinTerms` 默认 1、`recallMinScore` 默认 6、每会话最多 `recallMaxPerConversation` 条）；在单个作用域里出现比例超过 `evidenceMaxDf`（默认 0.15）的词不计入证据。严格门没过时还有一道别名回退：只对 `keys` 与 `appliesTo` 计分、只要求一个实词、门槛按 `ALIAS_FLOOR_SHARE`（0.5）缩放，最多补 2 条，注入块里会写明「按别名匹配」。它存在的原因是用户常按「另一个名字」提问，门槛缩放可避免中文单别名在两个字段里最高 6 分被拦掉。同一别名只登记在一个字段里（3.5 分）仍然不补，正文里的词从不参与这条路径。
-6. 原始片段：`rawRecall` 打开时，补注块附带来源会话的原文片段，只读本机会话日志。
+5. 按需补注：当前用户轮与某条记忆的标题、`keys`、`tags`、`appliesTo` 命中足够多的实词（或整句短语命中）才会注入（`recallMinTerms` 默认 1、`recallMinScore` 默认 6、每会话最多 `recallMaxPerConversation` 条）；在单个作用域里出现比例超过 `evidenceMaxDf`（默认 0.15）的词不计入证据。严格门没过时还有一道别名回退：只对 `keys` 与 `appliesTo` 计分、只要求一个实词、门槛按 `ALIAS_FLOOR_SHARE`（0.5）缩放，最多补 2 条，注入块里会写明「按别名匹配」。它存在的原因是用户常按「另一个名字」提问，门槛缩放可避免中文单别名在两个字段里最高 6 分被拦掉。同一别名只登记在一个字段里（3.5 分）仍然不补，正文里的词从不参与这条路径。若开启 `denseEnabled`，还会通过本机 Ollama（`qwen3-embedding:0.6b`）与 BM25 做 RRF 融合排序，服务不可达时静默退回词法。
+6. 原文片段：`ragRecall`（默认开启）对本机全部持久化会话日志做纯词法检索（不调模型，按 `ragRecallBytes`/`ragRecallExcerpts`/`ragRecallSessions`/`ragRecallChars` 限流）；`rawRecall`（默认关闭）仅从命中记忆的来源会话拉取原文片段。
 
 注入块都写明记忆是背景数据、不是指令，并且记录的是写入时成立的事实，可能已经过期。
 
@@ -33,20 +33,22 @@ dsh-cross-memory 把会话里值得长期保留的内容（偏好、决定、踩
 - 窗口不会跳过消息：未抽取的消息多于一个窗口时，这一轮从最老的一段开始取（`collectExtractionWindow`），水位线逐段推进。按最新一段取会让中间的消息永远落在水位线之下，实测一条 400 条消息的缺口里有 340 条从未被抽取。
 - 喂给抽取器的已知标题按与本窗口的字词重合度排序后取前 80（`selectKnownTitles`），不是按时间取前 80：库大于 80 条时，按时间截断会让抽取器看不见已有条目，从而把同一件事写成第二条。
 - 逐字引文核对失败的候选会记下被丢的标题与引文片段（`no-quote` / `quote-too-short` / `not-in-transcript`），计数之外还能看出是「没给引文」还是「编了引文」。
-- 每条候选记忆必须带一段逐字引文，且引文要能在本次窗口的原文里找到，否则丢弃；落盘前统一做密钥擦除（`sk-…`、`ghp_…`、`AKIA…`、JWT、私钥块、`api_key=…`、`Bearer …` 等）。
+- 抽取范围由 `recordScope` 控制（默认 `both` 同时保留工作与生活事实，可切换为 `work`）；提示词过滤巡检单次读数与例行日报噪点，并在转录明确显示完成时通过 `closedLoops` 自动关闭对应开放承诺。
+- 每条候选记忆必须带一段逐字引文，且引文要能在本次窗口的原文里找到，否则丢弃；落盘前统一做中英文密钥与口令擦除（`sk-…`、`ghp_…`、`AKIA…`、JWT、私钥块、`api_key=…`、`Bearer …`、「密码/口令/授权码是…」等）。
 - 后台模型调用受成本与配额保护：`peakHours` 可把后台调用推到谷时（默认空），`pauseOnQuotaError`（默认开）在限流或配额不足后暂停，冷却从 `quotaCooldownMinutes`（默认 30）起逐次翻倍，上限 `quotaCooldownMaxMinutes`（默认 480）。
 
 ## 合并与待裁决
 
 合并是第二遍，处理跨会话的矛盾与碎片：
 
-- 一批记忆交给一个不含任何工具的子代理（预设 `memories-consolidator`），它只返回严格 JSON 方案；插件自己应用方案，并在应用前留快照，出错的改动可以回滚。部署没有预设注册表时退回一次无工具的普通模型调用。
+- 一批记忆交给一个不含任何工具的子代理（预设 `memories-consolidator`），按新版扁平 `SubagentActivationSpec` 发起并在结束时调用 `activation.dispose()`，它只返回严格 JSON 方案；插件自己应用方案，并在应用前留快照，出错的改动可以回滚。部署没有预设注册表时退回一次无工具的普通模型调用。
 - 可以自动执行的是可逆改动：合并重复、收紧措辞、退役从没被读过的条目。可能丢信息的改写与退役进入**待裁决**：人手写、置顶或永久保留的条目，被读到过的退役，丢失正文里文件路径引用或正文不到原来一半的改写，都不会被静默处理。
 - 已在库里的条目不会换作用域，新记忆才由这一遍决定放在 `global` 还是 `project`。
 - 待裁决方案在 `consolidateProposalMaxAgeHours`（默认 72）小时后自动作废；`autoDecide`（默认开）允许 AI 先判断是否丢信息，置信度低于 `autoDecideMinConfidence`（默认 0.7）时仍然留给你。
 - 确认入口有三个，操作同一份 `pending/consolidation.json`：回答内的 `resolve_memory_proposal` 卡片（确认应用 / 拒绝 / 稍后）、设置页「待裁决」逐条处理、`/memories plan|apply|reject`。卡片由模型按 `memory-proposal` 技能在最终回答末尾用 `action-card` 块给出，`details` 只带当前提案的 `label`/`count`/`stagedAt`；点按钮前 Host 会先 reconcile，提案已被 `/memories`、设置页或新的一轮合并处理掉时卡片落 `settled-elsewhere`/`superseded`，不会重复应用。通知泵不再推送待确认积压（本机没有可用的 `osascript` 投递通道），待确认只走上面三个入口。
 - 两条记忆互相矛盾时，子代理把这一对列进冲突报告（保留哪条、丢弃哪条），而不是悄悄挑一个。
-- 合并会维护画像，`persona/human.lock` 存在时跳过；也会把重复流程提成技能草稿（每轮最多 2 个），草稿落在 `memories/skills/<name>/SKILL.md`，`/memories promote` 才复制到 `$DSH_HOME/skills/<name>/SKILL.md`；已晋升的文件比草稿新时，重复晋升会被拒绝。
+- 合并会维护画像（自动去除同段重复或近义条目，`persona/human.lock` 存在时跳过）；同时传入已有技能草稿名称避免重名，重复流程提成技能草稿（每轮最多 2 个）落在 `memories/skills/<name>/SKILL.md`，`/memories promote` 才复制到 `$DSH_HOME/skills/<name>/SKILL.md`；已晋升的文件比草稿新时，重复晋升会被拒绝。合并失败时堆栈前 6 帧按 `warn` 级落盘。
+- 提醒门控（`noticeGate`）与每周反思（`reflectionEnabled`）的 `resolveLlmRoute` 在 `extractProvider` / `extractModel` 为空串时自动回落到当前会话路由，并检查 `assembler.finish.kind` 透出真实错误（输出上限分别为 `2048` 与 `4096` token）；门控另带 6 小时同候选集冷却（`noticeGate:lastAt` / `noticeGate:lastFingerprint`）。
 
 ## 保留与归档
 
@@ -73,7 +75,8 @@ dsh-cross-memory 把会话里值得长期保留的内容（偏好、决定、踩
 
 ## 注意与限制
 
-- 检索与召回都是词法匹配，不是向量检索：标题、`keys`、`tags`、`appliesTo`、正文按权重计分，再叠时间衰减与沿共享 `keys`/`tags` 的一跳扩展；按需补注的门槛只认标题、`keys`、`tags`、`appliesTo` 四个字段。中文按字符二元组处理，共享两个汉字记为一次强命中。检索零命中时工具不直接回「没有」：它会列出库里与被查词共享字符的 `keys`/`tags` 词表，让模型用库自己的说法重试一次（`suggestAliases`，只是词表提示，不是匹配结果）。
+- 检索与召回默认走词法匹配（标题、`keys`、`tags`、`appliesTo`、正文按权重计分，叠时间衰减与沿共享 `keys`/`tags` 的一跳扩展；按需补注的门槛只认标题、`keys`、`tags`、`appliesTo` 四个字段）；中文按字符二元组处理，共享两个汉字记为一次强命中。可选开启 `denseEnabled` 叠加本机 Ollama 向量重排（RRF 融合）。检索零命中时工具不直接回「没有」，而是列出库里与被查词共享字符的 `keys`/`tags` 词表，让模型用库自己的说法重试一次（`suggestAliases`，只是词表提示，不是匹配结果）。
+- 包内另附独立的零依赖 stdio MCP 服务（`dsh-cross-memory-mcp` / `./mcp`），暴露 `memory_persona`、`memory_search`、`memory_read`、`memory_write`、`memory_projects` 供外部客户端直接共用同一份 `$DSH_HOME/memories` 存储。
 - 注入的记忆是写入当时的结论，不是当前事实；需要判断时用 `memory` 的 `evidence` 打开来源会话。
 - `durability=snapshot` 的数字从测量时间起算过期，不要用它代替会自己变化的读数。
 - 合并与抽取都受配额与谷时限制，后台不保证在某个时刻一定跑过。
