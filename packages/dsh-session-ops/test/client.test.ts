@@ -534,7 +534,17 @@ function fakeDocument() {
     return el
   }
   const body = element('body')
-  return { body, createElement: element }
+  const doc = { body, createElement: element, listeners: {} }
+  doc.addEventListener = (type, listener) => {
+    ;(doc.listeners[type] ??= []).push(listener)
+  }
+  doc.removeEventListener = (type, listener) => {
+    doc.listeners[type] = (doc.listeners[type] ?? []).filter((item) => item !== listener)
+  }
+  doc.dispatch = (type, event = {}) => {
+    for (const listener of [...(doc.listeners[type] ?? [])]) listener({ preventDefault() {}, ...event })
+  }
+  return doc
 }
 
 /** 深度收集某个 tag 的所有后代（文档序）。 */
@@ -591,7 +601,7 @@ test('浏览器半边不再调用 window.prompt / window.confirm（Electron 不�
   assert.match(source, /alertdialog/, '确认卡片是页面里自己画的')
 })
 
-test('删除确认卡片：输入「删除」后按钮才可用，确认后真的删掉', async () => {
+test('删除确认卡片：弹出来点一次「删除」就删掉，不用输入确认词', async () => {
   const previous = globalThis.document
   const doc = fakeDocument()
   globalThis.document = doc
@@ -603,17 +613,12 @@ test('删除确认卡片：输入「删除」后按钮才可用，确认后真�
 
     const running = remove.run()
     await new Promise((resolve) => setTimeout(resolve, 0))
-    const input = collect(doc.body, 'input')[0]
-    assert.ok(input, '确认卡片要有输入框')
-    const buttons = collect(doc.body, 'button')
+    assert.equal(collect(doc.body, 'input').length, 0, '确认卡片不再要输入确认词')
     const accept = () => collect(doc.body, 'button').find((button) => button.textContent === '删除')
-    assert.equal(buttons.length, 2, '卡片里只有取消与删除两个动作')
-    assert.equal(accept().disabled, true, '没打出确认词之前删除按钮是禁用的')
-    assert.match(input.placeholder, /删除/)
-
-    input.value = '删除'
-    input.dispatch('input')
-    assert.equal(accept().disabled, false, '打出确认词后删除按钮才可用')
+    const dismiss = () => collect(doc.body, 'button').find((button) => button.textContent === '取消')
+    assert.ok(accept(), '确认卡片要有删除按钮')
+    assert.ok(dismiss(), '确认卡片要有取消按钮')
+    assert.equal(accept().disabled, false, '删除按钮直接可点，不用先打字')
 
     requests = []
     accept().dispatch('click')
@@ -622,6 +627,30 @@ test('删除确认卡片：输入「删除」后按钮才可用，确认后真�
     assert.equal(state.notifications[0].success, true)
     assert.equal(doc.body.children.length, 0, '卡片用完自己退出，不残留')
     assert.equal(requests.filter((entry) => entry.method === 'delete').length, 1, '真删只发一次')
+  } finally {
+    globalThis.document = previous
+  }
+})
+
+test('删除确认卡片：点「取消」一个会话都不删', async () => {
+  const previous = globalThis.document
+  const doc = fakeDocument()
+  globalThis.document = doc
+  try {
+    apiReplies = deleteReplies()
+    configReply = { headerDeleteButton: false }
+    const { state } = await mount()
+    const remove = (await resolveSessionMenu(state.menus)).find((action) => action.id === 'delete-session')
+
+    requests = []
+    const running = remove.run()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const dismiss = collect(doc.body, 'button').find((button) => button.textContent === '取消')
+    dismiss.dispatch('click')
+    await running
+    assert.equal(state.notifications.length, 0, '取消不弹提示')
+    assert.equal(requests.filter((entry) => entry.method === 'delete').length, 0, '没发真删')
+    assert.equal(doc.body.children.length, 0, '卡片关掉了')
   } finally {
     globalThis.document = previous
   }
@@ -640,8 +669,7 @@ test('删除确认卡片：Esc 取消后一个会话都不删', async () => {
     requests = []
     const running = remove.run()
     await new Promise((resolve) => setTimeout(resolve, 0))
-    const input = collect(doc.body, 'input')[0]
-    input.dispatch('keydown', { key: 'Escape' })
+    doc.dispatch('keydown', { key: 'Escape' })
     await running
     assert.equal(state.notifications.length, 0, '取消不弹提示')
     assert.equal(requests.filter((entry) => entry.method === 'delete').length, 0, '没发真删')
