@@ -33,8 +33,16 @@ The plugin row is declared in the bundled `cordis.patch.yml`; its entry id is `s
 - `<DSH_HOME>/rewind-snapshots/<session-id>/` (rewind snapshots, if present)
 
 All three are removed from disk, and project directories left empty are cleaned up. **There is no
-trash and no undo.** Back up `$DSH_HOME` yourself; the panel provides a dry run and two
-confirmations, but the operator owns the outcome.
+trash and no undo.** Back up `$DSH_HOME` yourself; the panel provides a dry run and an in-page
+confirmation card, but the operator owns the outcome.
+
+The context-menu row resolves through a **single-session probe** (`/session-admin/api/probe`): a
+menu `resolve` gets a 1 s budget (`resolutionTimeoutMs`, and a timed-out provider is dropped), while
+a table-wide dry run measures every session directory (≈3.6 s for 391 sessions here) — so the row
+used to appear only sometimes. The probe skips byte measurement and shares the exact guard chain
+with `delete`; it only decides whether the row is enabled, and `delete` re-checks every guard. The
+confirmation card is drawn in the page (never `window.confirm` / `window.prompt`: Electron throws
+`prompt() is not supported.`), and its delete button stays disabled until 删除 is typed.
 
 Safe defaults (configurable): `allowWorkspaceSessions=false`, `allowLiveSessions=false`,
 `refuseRunning=true` — workspace sessions, live sessions and mid-turn moves are refused by default.

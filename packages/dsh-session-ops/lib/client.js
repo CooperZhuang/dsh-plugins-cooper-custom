@@ -869,6 +869,21 @@
         }
         /** 当前选中的会话 id；拿不到（没有会话服务 / 老外壳）时为 undefined。 */
         function currentSessionId(ctx) {
+            /*
+             * 0.2.3 起 `ctx.sessions.list.getSnapshot().current` 没了：`SessionListState` 只剩
+             * `ids` / `byId` / `phase` / `projectionsBySession`，当前选中会话搬到
+             * `ctx.uiSession.adapter.current`（`StandardSourceBinding`，值里带 sessionId）。
+             * 之前只读旧字段，于是标题栏垃圾桶永远报「没有选中会话」。
+             */
+            try {
+                const binding = ctx?.uiSession?.adapter?.current?.getSnapshot?.();
+                const id = binding?.sessionId ?? binding?.owner?.sessionId;
+                if (typeof id === 'string' && id !== '')
+                    return id;
+            }
+            catch {
+                /* 换下一个来源 */
+            }
             try {
                 return ctx.sessions.list.getSnapshot().current;
             }
@@ -883,6 +898,19 @@
          * 目录重新写日志——那正是「无头日志」的由来，而删除守卫正是为了避免它。
          */
         function leaveDeletedSession(ctx) {
+            /*
+             * 0.2.3 的 `ctx.sessions` 没有 `create()`：新会话入口在 `ctx.uiWorkspace`
+             * （`startSession` / `connectWorkspace`）。先试新入口，旧宿主退回 `sessions.create`。
+             */
+            try {
+                if (typeof ctx?.uiWorkspace?.startSession === 'function') {
+                    ctx.uiWorkspace.startSession();
+                    return;
+                }
+            }
+            catch {
+                /* 退到旧入口 */
+            }
             try {
                 ctx.sessions.create();
                 return;
@@ -896,6 +924,38 @@
             catch {
                 /* 已经无可挽回，界面刷新失败也不影响数据层 */
             }
+        }
+        /**
+         * 单条删除预演：优先 Host 的 `probe`，老宿主退回整表 dryRun。
+         *
+         * 为什么不是直接 dryRun：`delete` 的 dryRun 要把每个会话目录的体积都走一遍
+         * （本机 391 条约 3.6 s），而菜单的 `resolve` 只有 1 s 预算，超时整项被丢弃，
+         * 表现就是「删除会话…」在右键菜单里时有时无；确认卡片也要等这 3.6 s 才出现。
+         * `probe`（0.2.8 起）只做无体积统计的扫描 + 同一份守卫判定，毫秒级。
+         *
+         * 老宿主没有这个方法（404 / bad-request），退回 dryRun —— 慢，但判定同样权威，
+         * 且这条路径上的失败会照旧抛给调用方。
+         *
+         * @param api - Host API 客户端。
+         * @param sessionId - 目标会话 id。
+         * @param signal - 菜单关闭时作废在途请求。
+         * @returns `{ removable, reason? }`，与 `delete` 的逐条结果同义。
+         */
+        async function probeDeletion(api, sessionId, signal = undefined) {
+            const scope = { includeWorkspace: true, includeArchived: true, includeSubagent: true };
+            try {
+                const verdict = await api.call('probe', { sessionId, ...scope }, signal);
+                if (typeof verdict?.removable === 'boolean')
+                    return verdict;
+            }
+            catch (error) {
+                // 被取消（菜单关了）就不再发第二个请求。
+                if (signal?.aborted === true)
+                    throw error;
+            }
+            const report = await api.call('delete', { sessionIds: [sessionId], dryRun: true, ...scope }, signal);
+            const row = report?.results?.[0];
+            return { sessionId, removable: report?.removed > 0, reason: row?.reason };
         }
         /**
          * 删除一个会话的整条流程：预演 → 输入确认词 → 删除。
@@ -920,10 +980,10 @@
                 includeArchived: true,
                 includeSubagent: true,
             };
-            const probe = await api.call('delete', { ...target, dryRun: true });
-            const entry = probe.results[0];
-            if (probe.removed === 0) {
-                return { ok: false, note: REASONS[entry?.reason] ?? entry?.reason ?? '无法删除' };
+            // 预演只判「现在能不能删」；预演不是执行许可，下面那次 delete 会重新过守卫。
+            const verdict = await probeDeletion(api, sessionId);
+            if (verdict?.removable !== true) {
+                return { ok: false, note: REASONS[verdict?.reason] ?? verdict?.reason ?? '无法删除' };
             }
             if (!(await confirmDeletion(`永久删除会话 ${sessionId}？`)))
                 return { ok: false };
@@ -943,11 +1003,13 @@
         function createHeaderButton(React, ctx, api) {
             const h = React.createElement;
             const TrashIcon = createTrashIcon(React);
-            return function SessionAdminHeaderButton() {
+            return function SessionAdminHeaderButton(props) {
                 const [busy, setBusy] = React.useState(false);
                 const [note, setNote] = React.useState(undefined);
                 async function onClick() {
-                    const id = currentSessionId(ctx);
+                    // 标题栏这一格由外壳按会话挂载，`sessionId` 是外壳给的标准 props（最权威）；
+                    // 老外壳没有这个 prop 时才回落到「当前选中会话」的查询。
+                    const id = props?.sessionId ?? currentSessionId(ctx);
                     if (id === undefined) {
                         setNote('没有选中会话');
                         return;
@@ -1028,13 +1090,7 @@
                 };
                 let probe;
                 try {
-                    probe = await api.call('delete', {
-                        sessionIds: [sessionId],
-                        dryRun: true,
-                        includeWorkspace: true,
-                        includeArchived: true,
-                        includeSubagent: true,
-                    }, signal);
+                    probe = await probeDeletion(api, sessionId, signal);
                 }
                 catch (error) {
                     // 菜单在请求途中被关掉了：静默作废（registry 会丢弃这份结果）。
@@ -1048,9 +1104,8 @@
                         },
                     ];
                 }
-                const entry = probe?.results?.[0];
-                if (!(probe?.removed > 0)) {
-                    const why = REASONS_SHORT[entry?.reason] ?? entry?.reason ?? '现在不能删';
+                if (probe?.removable !== true) {
+                    const why = REASONS_SHORT[probe?.reason] ?? probe?.reason ?? '现在不能删';
                     return [{ ...base, label: `删除会话…（${why}）`, disabled: true }];
                 }
                 return [{ ...base, label: '删除会话…', run }];

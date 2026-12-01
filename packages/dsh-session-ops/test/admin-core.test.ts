@@ -190,6 +190,45 @@ describe('dsh-session-admin core', () => {
     assert.equal(result.removed, 0)
   })
 
+  it('probe 与 remove 的守卫逐条一致（菜单预演不能比真删宽松）', async () => {
+    // 同一条会话、同一套选项：probe 的结论必须与 remove 逐条结果对得上。
+    const live = new Set(['session-ungrouped'])
+    const cases = [
+      ['session-in-workspace', {}],
+      ['session-archived', {}],
+      ['session-child', {}],
+      ['session-ungrouped', { live }],
+      ['session-ungrouped', {}],
+      ['nope', {}],
+      ['session-in-workspace', { includeWorkspace: true }],
+      ['session-archived', { includeArchived: true }],
+      ['session-child', { includeSubagent: true }],
+      ['session-ungrouped', { callerSessionId: 'session-ungrouped' }],
+    ]
+    for (const [id, options] of cases) {
+      const verdict = admin.probe(id, options)
+      const report = await admin.remove([id], { ...options, dryRun: true })
+      const row = report.results[0]
+      assert.equal(verdict.sessionId, id)
+      if (row.status === 'would-remove') {
+        assert.equal(verdict.removable, true, `${id} ${JSON.stringify(options)} 应可删`)
+        assert.equal(verdict.reason, undefined)
+      } else {
+        assert.equal(verdict.removable, false, `${id} ${JSON.stringify(options)} 应被拒`)
+        assert.equal(verdict.reason, row.reason, `${id} ${JSON.stringify(options)} 的理由要一致`)
+      }
+    }
+  })
+
+  it('probe 只读：不落任何改动', () => {
+    const before = admin.scan().map((record) => `${record.id}:${record.files}`).join(',')
+    admin.probe('session-ungrouped', {})
+    admin.probe('nope', {})
+    const afterProbe = admin.scan().map((record) => `${record.id}:${record.files}`).join(',')
+    assert.equal(afterProbe, before)
+    assert.equal(existsSync(join(home, 'sessions', '--proj-a--', 'session-ungrouped')), true)
+  })
+
   it('拒绝删除调用方自己的会话', async () => {
     const result = await admin.remove(['session-ungrouped'], { callerSessionId: 'session-ungrouped' })
     assert.equal(result.results[0].reason, 'caller-session')

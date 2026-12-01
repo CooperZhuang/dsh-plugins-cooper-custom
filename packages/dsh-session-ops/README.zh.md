@@ -30,6 +30,8 @@ dsh plugin --profile <profile> add dsh-session-ops
 
 删除后顺手清理因此变空的项目目录。没有回收站，删了无法恢复；删除前请自行备份 `$DSH_HOME`。面板提供预演与确认卡片（输入「删除」才能继续），但最终责任在操作者。
 
+右键菜单的「删除会话…」用**单条预演**（`/session-admin/api/probe`）决定能不能点：菜单的 `resolve` 只有 1 s 预算（`resolutionTimeoutMs`，超时整项被丢弃），而整表 dryRun 要把每个会话目录的体积都走一遍（本机 391 条约 3.6 s），结果就是这一项在菜单里时有时无。`probe` 只做无体积统计的扫描 + 与 `delete` **同一份**守卫判定，毫秒级返回 `{removable, reason}`；它只管菜单显示，真删时 `delete` 会重新过一遍守卫。确认卡片是页面里自己画的（不用 `window.confirm` / `window.prompt`——Electron 里 `window.prompt` 直接抛 `prompt() is not supported.`），输入「删除」之前删除按钮一直禁用。
+
 默认安全边界（可在配置里改）：`allowWorkspaceSessions=false`、`allowLiveSessions=false`、`refuseRunning=true`。工作区会话、正在跑的会话、运行中的搬迁默认都被拒绝。
 
 搬迁不是删除：日志目录从旧 project 目录整体移到新目录，`header.cwd` 改写，工作区成员表跟着变。内核 0.2.2+ 的会话目录里有 `session.lock`，搬迁时会一起搬走（inode 不变）；目标目录已有租约时直接拒绝，不会留下「锁在旧目录、日志在新目录」的半套状态。

@@ -287,6 +287,70 @@ export function createSessionAdmin(options = {}) {
         });
     }
     /**
+     * 一条会话现在不能删的理由；能删返回 `undefined`。
+     *
+     * `remove()`（真删）与 `probe()`（菜单预演）共用这一处判定，顺序也一致：
+     * 两处若各写一遍，「菜单里显示可删、点下去却被拒」就会成为常态。
+     *
+     * `live` 是「**正在跑**」的集合，不是「Host 仍挂着」的集合。这个区分是必需的：
+     *
+     * 会话在创建 agent 时被 enter（dsh-agent-loop/index.js:1714），而 agent 只在被
+     * dispose 时才 detach —— 长期运行的 `dsh web` 里，只要碰过就基本一直挂着。若把
+     * 「挂着」当作不可删，删除功能（以及待删除队列）在真实使用中会永久失效。
+     *
+     * 那为什么删「挂着但空闲」的是安全的？因为删除会移除**整个会话目录**，而持久化
+     * 的追加写是 `open(path, "a")`（dsh-session-persistence-jsonl/index.js:3049）：
+     * 它只在文件不存在时创建文件，**不会创建父目录**。目录已经没了，于是后续写入直接
+     * 拿到 ENOENT 并失败——一个响亮、局部的错误，而不是生成一个「无头日志」把整个
+     * profile 的启动搞崩（那才是真正要避免的结局）。已实测该 open 语义。
+     *
+     * @param record - 目标会话的扫描记录。
+     * @param id - 目标会话 id。
+     * @param live - 正在跑一轮的会话集合。
+     * @param options2 - 同一份 `RemoveOptions`（放行开关与 `callerSessionId`）。
+     * @param removed - 本批已经删掉多少条（只为 `batch-limit`）。
+     * @returns 拒绝理由，或 `undefined` 表示可删。
+     */
+    function refusalOf(record, id, live, options2, removed) {
+        if (options2.callerSessionId !== undefined && id === options2.callerSessionId)
+            return 'caller-session';
+        if (live.has(id) && options2.includeLive !== true)
+            return 'running-session';
+        if (record.workspaceId !== null && options2.includeWorkspace !== true)
+            return 'workspace-session';
+        if (record.archived && options2.includeArchived !== true)
+            return 'archived-session';
+        if (record.subagent && options2.includeSubagent !== true)
+            return 'subagent-session';
+        if (removed >= (options2.maxBatch ?? 200))
+            return 'batch-limit';
+        // 目录穿越防线：会话目录必须真的在 sessions/ 里。
+        if (!isInside(sessionsRoot, record.dir))
+            return 'outside-sessions-root';
+        return undefined;
+    }
+    /**
+     * 单条会话的删除预演：只读、毫秒级。
+     *
+     * 为什么要有它：菜单的 `resolve` 有 1 s 预算（`resolutionTimeoutMs`，超时整项被丢弃）。
+     * 用整表 `delete` dryRun 做预演，要把每个会话目录的体积都走一遍（本机 391 条 ≈ 3.6 s），
+     * 于是「删除会话…」在菜单里时有时无。这里只做 `scan({ measure: false })`（readdir +
+     * 已缓存的会话头），毫秒级完成，判定与 `remove()` 逐条一致。
+     *
+     * 真正的删除仍然在 `remove()` 里重新过一遍守卫：预演不是执行许可。
+     *
+     * @param id - 目标会话 id。
+     * @param options2 - 放行开关、正在跑的集合与 `callerSessionId`（与 `remove` 同形）。
+     * @returns 可删与否，以及不能删的理由。
+     */
+    function probe(id, options2 = {}) {
+        const record = scan({ measure: false }).find((entry) => entry.id === id);
+        if (record === undefined)
+            return { sessionId: id, removable: false, reason: 'not-found' };
+        const reason = refusalOf(record, id, options2.live ?? new Set(), options2, 0);
+        return reason === undefined ? { sessionId: id, removable: true } : { sessionId: id, removable: false, reason };
+    }
+    /**
      * 删除若干会话的持久化数据。
      *
      * 每条要么被删掉，要么带着一个明确的拒绝理由留下——调用方拿到的是逐条的账，
@@ -316,46 +380,9 @@ export function createSessionAdmin(options = {}) {
                 results.push({ id, status: 'skipped', reason: 'not-found' });
                 continue;
             }
-            if (options2.callerSessionId !== undefined && id === options2.callerSessionId) {
-                results.push({ id, status: 'skipped', reason: 'caller-session' });
-                continue;
-            }
-            /*
-             * `live` 是「**正在跑**」的集合，不是「Host 仍挂着」的集合。这个区分是必需的：
-             *
-             * 会话在创建 agent 时被 enter（dsh-agent-loop/index.js:1714），而 agent 只在被
-             * dispose 时才 detach —— 长期运行的 `dsh web` 里，只要碰过就基本一直挂着。若把
-             * 「挂着」当作不可删，删除功能（以及待删除队列）在真实使用中会永久失效。
-             *
-             * 那为什么删「挂着但空闲」的是安全的？因为删除会移除**整个会话目录**，而持久化
-             * 的追加写是 `open(path, "a")`（dsh-session-persistence-jsonl/index.js:3049）：
-             * 它只在文件不存在时创建文件，**不会创建父目录**。目录已经没了，于是后续写入直接
-             * 拿到 ENOENT 并失败——一个响亮、局部的错误，而不是生成一个「无头日志」把整个
-             * profile 的启动搞崩（那才是真正要避免的结局）。已实测该 open 语义。
-             */
-            if (live.has(id) && options2.includeLive !== true) {
-                results.push({ id, status: 'skipped', reason: 'running-session' });
-                continue;
-            }
-            if (record.workspaceId !== null && options2.includeWorkspace !== true) {
-                results.push({ id, status: 'skipped', reason: 'workspace-session' });
-                continue;
-            }
-            if (record.archived && options2.includeArchived !== true) {
-                results.push({ id, status: 'skipped', reason: 'archived-session' });
-                continue;
-            }
-            if (record.subagent && options2.includeSubagent !== true) {
-                results.push({ id, status: 'skipped', reason: 'subagent-session' });
-                continue;
-            }
-            if (removed >= maxBatch) {
-                results.push({ id, status: 'skipped', reason: 'batch-limit' });
-                continue;
-            }
-            // 目录穿越防线：会话目录必须真的在 sessions/ 里。
-            if (!isInside(sessionsRoot, record.dir)) {
-                results.push({ id, status: 'skipped', reason: 'outside-sessions-root' });
+            const refused = refusalOf(record, id, live, { ...options2, maxBatch }, removed);
+            if (refused !== undefined) {
+                results.push({ id, status: 'skipped', reason: refused });
                 continue;
             }
             if (dryRun) {
@@ -444,7 +471,7 @@ export function createSessionAdmin(options = {}) {
         }
         return pruned;
     }
-    return { home, sessionsRoot, projcacheRoot, rewindRoot, scan, select, remove };
+    return { home, sessionsRoot, projcacheRoot, rewindRoot, scan, select, remove, probe };
 }
 /** 拆 `host[:port]`（支持 `[::1]:3080` 形态）。 */
 function parseAuthority(value) {
@@ -744,6 +771,29 @@ function buildApi(admin, config, log, holds, health) {
                 matched: admin.select(records, payload).length,
                 scope: payload?.scope ?? 'all',
             };
+        },
+        /**
+         * 单条会话的删除预演（右键菜单用）。
+         *
+         * 菜单的 `resolve` 有 1 s 预算（`resolutionTimeoutMs`，超时整项被丢弃）。整表
+         * `delete` dryRun 要把每个会话目录的体积都走一遍（本机 391 条 ≈ 3.6 s），于是
+         * 「删除会话…」在菜单里时有时无。这个方法只做无体积统计的扫描 + 同一份守卫判定，
+         * 毫秒级返回 `{removable, reason}`，判定与 `delete` 逐条一致。
+         *
+         * 它**不是执行许可**：`delete` 会重新过一遍守卫。
+         */
+        async probe(payload) {
+            const sessionId = payload?.sessionId;
+            if (typeof sessionId !== 'string' || sessionId === '')
+                throw new Error('sessionId is required');
+            return admin.probe(sessionId, {
+                includeWorkspace: payload?.includeWorkspace === true || config.allowWorkspaceSessions,
+                includeArchived: payload?.includeArchived === true,
+                includeSubagent: payload?.includeSubagent === true,
+                includeLive: payload?.includeLive === true || config.allowLiveSessions,
+                live: holds.running(),
+                callerSessionId: typeof payload?.callerSessionId === 'string' ? payload.callerSessionId : undefined,
+            });
         },
         /** 扫描会话并按范围返回。 */
         async list(payload) {

@@ -362,13 +362,20 @@ const moveListReply = (overrides = {}) => ({
   ],
 })
 
-/** 预演「可删」的应答（`/session-admin/api/delete` 的 dryRun 形状）。 */
-const deleteProbeReply = (overrides = {}) => ({
-  dryRun: true,
+/** 单条预演的应答（`/session-admin/api/probe` 的形状）：菜单 resolve 用它，毫秒级。 */
+const probeReply = (overrides = {}) => ({
+  sessionId: sessionTarget.sessionId,
+  removable: true,
+  ...overrides,
+})
+
+/** 真删的应答（`/session-admin/api/delete` 的形状）。 */
+const deleteReply = (overrides = {}) => ({
+  dryRun: false,
   removed: 1,
   reclaimed: 0,
   pruned: [],
-  results: [{ id: sessionTarget.sessionId, status: 'would-remove', bytes: 0 }],
+  results: [{ id: sessionTarget.sessionId, status: 'removed', bytes: 0 }],
   ...overrides,
 })
 
@@ -381,7 +388,7 @@ async function resolveSessionMenu(menus) {
 }
 
 test('右键菜单：两半各注册一个 target=session 的贡献，resolve 合起来两项（移动 / 删除）', async () => {
-  apiReplies = { delete: deleteProbeReply(), list: moveListReply() }
+  apiReplies = { probe: probeReply(), list: moveListReply() }
   configReply = { headerDeleteButton: false }
   const { state } = await mount()
 
@@ -410,13 +417,7 @@ test('右键菜单：两半各注册一个 target=session 的贡献，resolve �
 
 test('菜单打开时给出 disabled 理由：运行中的会话既不能搬也不能删', async () => {
   apiReplies = {
-    delete: {
-      dryRun: true,
-      removed: 0,
-      reclaimed: 0,
-      pruned: [],
-      results: [{ id: sessionTarget.sessionId, status: 'skipped', reason: 'running-session' }],
-    },
+    probe: probeReply({ removable: false, reason: 'running-session' }),
     list: moveListReply({ running: 'running', movable: false }),
   }
   configReply = { headerDeleteButton: false }
@@ -435,32 +436,24 @@ test('菜单打开时给出 disabled 理由：运行中的会话既不能搬也�
 })
 
 test('删除动作的 run 重新预演：打开菜单时能删、点下去时已跑起来，就不再删', async () => {
-  apiReplies = { delete: deleteProbeReply(), list: moveListReply() }
+  apiReplies = { probe: probeReply(), list: moveListReply() }
   configReply = { headerDeleteButton: false }
   const { state } = await mount()
   const remove = (await resolveSessionMenu(state.menus)).find((action) => action.id === 'delete-session')
   assert.equal(typeof remove.run, 'function')
 
   // 菜单开着的时候会话跑起来了：run 里的预演必须把它拦下来（不弹确认框、不发真删除）。
-  apiReplies = {
-    delete: {
-      dryRun: true,
-      removed: 0,
-      reclaimed: 0,
-      pruned: [],
-      results: [{ id: sessionTarget.sessionId, status: 'skipped', reason: 'running-session' }],
-    },
-  }
+  apiReplies = { probe: probeReply({ removable: false, reason: 'running-session' }) }
   fetched = []
   await remove.run()
   assert.equal(state.notifications.length, 1)
   assert.equal(state.notifications[0].success, false)
   assert.match(state.notifications[0].text, /运行中/)
-  assert.deepEqual(fetched, ['/session-admin/api/delete'], '只发了一次预演就停手')
+  assert.deepEqual(fetched, ['/session-admin/api/probe'], '只发了一次单条预演就停手')
 })
 
 test('移动动作的 run 重新读状态后打开既有搬迁面板（不重写搬迁逻辑）', async () => {
-  apiReplies = { delete: deleteProbeReply(), list: moveListReply() }
+  apiReplies = { probe: probeReply(), list: moveListReply() }
   configReply = { headerDeleteButton: false }
   const { state } = await mount()
   const move = (await resolveSessionMenu(state.menus)).find((action) => action.id === 'move-session')
@@ -475,7 +468,7 @@ test('移动动作的 run 重新读状态后打开既有搬迁面板（不重写
 })
 
 test('移动动作的 run 也重校验：菜单打开后会话跑起来了就只提示、不打开面板', async () => {
-  apiReplies = { delete: deleteProbeReply(), list: moveListReply() }
+  apiReplies = { probe: probeReply(), list: moveListReply() }
   configReply = { headerDeleteButton: false }
   const { state } = await mount()
   const move = (await resolveSessionMenu(state.menus)).find((action) => action.id === 'move-session')
@@ -553,19 +546,42 @@ function collect(node, tag, out = []) {
   return out
 }
 
-/** 删除接口的两段应答：预演「可删」，真删「removed」。 */
+/** 删除流程的两段应答：单条预演「可删」，真删「removed」。 */
 const deleteReplies = () => ({
-  delete: async (init) => {
-    if (JSON.parse(init.body).dryRun === true) return deleteProbeReply()
-    return {
-      dryRun: false,
+  probe: probeReply(),
+  delete: deleteReply(),
+  list: moveListReply(),
+})
+
+test('老宿主没有 probe：菜单预演退回整表 dryRun，而不是整项消失', async () => {
+  fetched = []
+  requests = []
+  apiReplies = {
+    probe: () => {
+      throw new Error('unknown method probe')
+    },
+    delete: {
+      dryRun: true,
       removed: 1,
       reclaimed: 0,
       pruned: [],
-      results: [{ id: sessionTarget.sessionId, status: 'removed', bytes: 0 }],
-    }
-  },
-  list: moveListReply(),
+      results: [{ id: sessionTarget.sessionId, status: 'would-remove', bytes: 0 }],
+    },
+    list: moveListReply(),
+  }
+  configReply = { headerDeleteButton: false }
+  const { state } = await mount()
+
+  const actions = await resolveSessionMenu(state.menus)
+  const remove = actions.find((action) => action.id === 'delete-session')
+  assert.ok(remove, '退路可用，删除项不该从菜单里消失')
+  assert.equal(remove.disabled, undefined)
+  assert.equal(remove.label, '删除会话…')
+  assert.deepEqual(
+    fetched.filter((url) => url.endsWith('/probe') || url.endsWith('/delete')).sort(),
+    ['/session-admin/api/delete', '/session-admin/api/probe'],
+    '先问 probe，失败后退回 delete dryRun',
+  )
 })
 
 test('浏览器半边不再调用 window.prompt / window.confirm（Electron 不支持宿主对话框）', async () => {
@@ -605,7 +621,7 @@ test('删除确认卡片：输入「删除」后按钮才可用，确认后真�
     assert.equal(state.notifications.length, 1, `应当只发出一条通知：${JSON.stringify(state.notifications)}`)
     assert.equal(state.notifications[0].success, true)
     assert.equal(doc.body.children.length, 0, '卡片用完自己退出，不残留')
-    assert.equal(requests.filter((entry) => JSON.parse(entry.body).dryRun !== true).length, 1, '真删只发一次')
+    assert.equal(requests.filter((entry) => entry.method === 'delete').length, 1, '真删只发一次')
   } finally {
     globalThis.document = previous
   }
@@ -628,7 +644,7 @@ test('删除确认卡片：Esc 取消后一个会话都不删', async () => {
     input.dispatch('keydown', { key: 'Escape' })
     await running
     assert.equal(state.notifications.length, 0, '取消不弹提示')
-    assert.equal(requests.filter((entry) => JSON.parse(entry.body).dryRun !== true).length, 0, '没发真删')
+    assert.equal(requests.filter((entry) => entry.method === 'delete').length, 0, '没发真删')
     assert.equal(doc.body.children.length, 0, '卡片关掉了')
   } finally {
     globalThis.document = previous

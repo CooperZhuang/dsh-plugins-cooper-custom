@@ -117,6 +117,16 @@ export interface RemoveReport {
     pruned: string[];
     results: RemoveResult[];
 }
+/**
+ * {@link SessionAdmin.probe} 的结论：一条会话现在能不能删、不能删的理由。
+ *
+ * `reason` 与 {@link RemoveResult.reason} 同一套取值，客户端直接用同一张文案表。
+ */
+export interface ProbeVerdict {
+    sessionId: string;
+    removable: boolean;
+    reason?: string;
+}
 /** {@link createSessionAdmin} 的选项。 */
 export interface CreateSessionAdminOptions {
     /** DSH 主目录（默认 `dshHome()`）。 */
@@ -135,6 +145,7 @@ export interface SessionAdmin {
     scan(options?: ScanOptions): SessionRecord[];
     select(records: SessionRecord[], query?: SelectQuery): SessionRecord[];
     remove(ids: string[], options?: RemoveOptions): Promise<RemoveReport>;
+    probe(id: string, options?: RemoveOptions): ProbeVerdict;
 }
 /**
  * 构造一个会话管理员。所有根目录都可注入，便于在测试里指向沙箱。
