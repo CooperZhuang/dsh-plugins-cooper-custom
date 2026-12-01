@@ -1,0 +1,23 @@
+# The dsh-refusal-guard bundle patch: one row over the profile root.
+#
+# The row name resolves from the profile's own node_modules, where a linked
+# checkout or an installed package provides this package.
+#
+# Every knob is optional and every row config replaces this whole block, so a
+# profile-level `- id: refusal-guard` entry must repeat the values it keeps.
+#
+#   enabled            true   mount the listener; false mounts it inert
+#   code               CONTENT_REFUSED   failure code to react to
+#   maxRetries         2      same-step retries before a continuation
+#   initialDelayMs     800    first backoff, doubled per retry
+#   maxDelayMs         6000   upper bound for one backoff wait
+#   maxAutoContinuations 2    continuations one session may receive
+#   continuePrompt     …      model-facing text of the queued continuation
+#
+- insert:
+    - id: refusal-guard
+      name: dsh-refusal-guard
+      config:
+        enabled: true
+        maxRetries: 2
+        maxAutoContinuations: 2

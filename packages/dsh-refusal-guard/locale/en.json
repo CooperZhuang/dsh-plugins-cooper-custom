@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Refusal guard",
+    "description": "When DeepSeek refuses a request under its content safety review, retries it and then queues one continuation so the work does not stop.",
+    "detail": "docs/DETAIL.md"
+  }
+}

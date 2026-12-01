@@ -1,0 +1,46 @@
+{
+  "name": "dsh-refusal-guard",
+  "version": "0.1.0",
+  "description": "DSH 插件：DeepSeek 以内容安全审查拒答（CONTENT_REFUSED）时自动重试同一请求，仍被拒就给会话排一条续跑消息让工作继续。Retries a refused model request and, when it keeps refusing, queues one continuation so the work continues by itself.",
+  "private": true,
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=24",
+    "dsh": "^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "icon": "./icon.svg",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "cordis-plugin",
+    "refusal",
+    "content-refused",
+    "retry"
+  ],
+  "license": "MIT"
+}

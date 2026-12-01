@@ -4,7 +4,7 @@
 
 插件代码（宿主半边、浏览器半边、测试、构建与评测脚本）默认是 TypeScript：宿主 `src/` 经 `tsc` 编译到 `lib/`，浏览器半边在 `client/`，测试是 `test/*.test.ts`，构建脚本是 `scripts/*.mts`。只有 `lib/` 下的运行产物是 JavaScript；`dsh-open-in-dsh` 另有 PowerShell / shell / VBScript 写的系统菜单安装器。
 
-例外：`@cooper-zhuang/dsh-workspace-sort`（目录 `packages/dsh-workspace-sort`）是手写 JavaScript + 15 行拼装脚本（`scripts/build-client.mjs`），没有 `tsc` 步骤。它只做一件事（按活动重排工作区顺序），不引内核包、不装依赖，读起来比编译产物短。
+例外：`@cooper-zhuang/dsh-workspace-sort`（目录 `packages/dsh-workspace-sort`）是手写 JavaScript + 15 行拼装脚本（`scripts/build-client.mjs`），没有 `tsc` 步骤。它只做一件事（按活动重排工作区顺序），不引内核包、不装依赖，读起来比编译产物短。`dsh-refusal-guard` 同理是手写 JavaScript：只挂一个 `agent/request-error` 监听器，没有类型与构建步骤，也就不需要 `tsc`。
 
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](#许可证)
 
@@ -16,6 +16,7 @@
 | [`dsh-folder-path`](packages/dsh-folder-path) | [![npm](https://img.shields.io/npm/v/dsh-folder-path.svg)](https://www.npmjs.com/package/dsh-folder-path) | 粘贴文件夹时插入完整路径，而不是尝试上传 | Windows / macOS |
 | [`dsh-open-in-dsh`](packages/dsh-open-in-dsh) | [![npm](https://img.shields.io/npm/v/dsh-open-in-dsh.svg)](https://www.npmjs.com/package/dsh-open-in-dsh) | 从系统里用 DSH 打开文件夹（资源管理器 / Finder / QSpace） | Windows / macOS |
 | [`@cooper-zhuang/dsh-workspace-sort`](packages/dsh-workspace-sort) | [![npm](https://img.shields.io/npm/v/@cooper-zhuang/dsh-workspace-sort.svg)](https://www.npmjs.com/package/@cooper-zhuang/dsh-workspace-sort) | 侧栏工作区按最近一次人工提问排序，顺序写进宿主 | 全平台 |
+| [`dsh-refusal-guard`](packages/dsh-refusal-guard) | — | DeepSeek 内容审查拒答时自动重试，仍被拒就排一条续跑消息让工作继续 | 全平台 |
 
 ## 快速开始
 
@@ -75,6 +76,12 @@ dsh plugin --profile desktop add dsh-cross-memory
 - 侧栏「视图选项 → 最近更新」只排每个工作区内部的会话；工作区本身的顺序只有拖拽。本插件补这一层：按最近一次人工提问排序、容器目录按子树汇总、可置顶、可选运行中优先。
 - 排序走官方 `workspaces.insertBefore`，写进宿主持久顺序（与拖拽等价）；手动拖拽优先到下一次提问。面板挂在 `sidebar.footer.action` + `shell.overlay` 两个官方 Slot 上，不查 DOM 类名。
 - 只做排序：没有路径迁移、没有移除工作区、没有打开目录、不起子进程。置顶与开关存 `$DSH_HOME/workspace-sort/prefs.json`（桌面端端口随机，localStorage 会丢）。
+
+### dsh-refusal-guard
+
+- DeepSeek 以内容安全审查拒答（`CONTENT_REFUSED`）时先重试同一步（默认 2 次，指数退避）。
+- 重试仍被拒：通过 `Agent.followup()` 排一条带 `cordis-host-runner` source 的续跑消息，这一轮以错误结束，下一轮自动接着干。
+- 只认这一个失败码，不改请求内容、不绕过内容审查；每会话续跑次数有上限，防止卡死话题打转。
 
 ## 在插件市场里
 
@@ -155,6 +162,7 @@ packages/
   dsh-folder-path/      文件夹路径粘贴（TS；src/ + client/ -> lib/）
   dsh-open-in-dsh/      系统右键/服务项集成（TS；另含 PowerShell / shell / VBScript 安装器）
   dsh-workspace-sort/   工作区侧栏按人工提问重排（@cooper-zhuang/dsh-workspace-sort，手写 JS）
+  dsh-refusal-guard/    内容审查拒答自动重试 + 续跑（手写 JS）
 scripts/
   verify-profile-links.mts   profile 硬链接一致性校验
   patches/                   本地补丁与操作记录（dsh-better-sidebar 会话行尾图标）

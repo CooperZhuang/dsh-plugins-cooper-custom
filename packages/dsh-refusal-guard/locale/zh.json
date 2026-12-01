@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "拒答守护",
+    "description": "DeepSeek 因内容安全审查拒答时先自动重试同一请求，仍被拒就排一条续跑消息，让工作不会因为一次拒答停住。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}
