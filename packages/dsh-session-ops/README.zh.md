@@ -28,7 +28,7 @@ dsh plugin --profile <profile> add dsh-session-ops
 - `<DSH_HOME>/storages/session_projcache/sessions/<session-id>.json`：投影缓存
 - `<DSH_HOME>/rewind-snapshots/<session-id>/`：回退快照（若有）
 
-删除后顺手清理因此变空的项目目录。没有回收站，删了无法恢复；删除前请自行备份 `$DSH_HOME`。面板提供预演与二次确认，但最终责任在操作者。
+删除后顺手清理因此变空的项目目录。没有回收站，删了无法恢复；删除前请自行备份 `$DSH_HOME`。面板提供预演与确认卡片（输入「删除」才能继续），但最终责任在操作者。
 
 默认安全边界（可在配置里改）：`allowWorkspaceSessions=false`、`allowLiveSessions=false`、`refuseRunning=true`。工作区会话、正在跑的会话、运行中的搬迁默认都被拒绝。
 
@@ -56,7 +56,7 @@ DSH 0.2.2-rc.3 起，会话标题栏的「会话面板」里会出现本插件�
 | `root` | `''` | 会话根目录；空则取 `sessionPersistence.root`（jsonl 后端为 `$DSH_HOME/sessions`） |
 | `adminAllowHosts` | `[]` | 删除半边的 LAN 信任列表（按 `Host` 头解析 `host` 或 `host:port`） |
 | `moveAllowHosts` | `[]` | 搬迁半边的 LAN 信任列表（按 `Host` 头完整值精确匹配） |
-| `headerDeleteButton` | `true` | 会话标题栏垃圾桶图标（图标 + 两步确认） |
+| `headerDeleteButton` | `true` | 会话标题栏垃圾桶图标（图标 + 输入确认词的确认卡片） |
 | `allowWorkspaceSessions` | `false` | 允许删除已归属工作区的会话 |
 | `allowLiveSessions` | `false` | 允许删除宿主里驻留的会话 |
 | `maxBatch` | `200` | 单次批量删除上限 |

@@ -489,6 +489,154 @@ test('移动动作的 run 也重校验：菜单打开后会话跑起来了就只
 
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 删除确认卡片（0.2.6 修）：Electron 里 `window.prompt` 不受支持，确认必须自己画
+//
+// 旧实现是 `window.confirm` + `window.prompt` 两步确认。DSH Desktop 跑在 Electron 里，
+// `window.prompt` 直接抛 `prompt() is not supported.`，于是删除永远停在确认那一步，
+// 界面上只剩一句「删除失败：prompt() is not supported.」。下面用最小 DOM 桩把新卡片
+// 跑一遍，并守住「不再调用宿主对话框」这条线。
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** 最小 DOM 桩：只实现确认卡片用到的那几个原生能力（没有 jsdom 依赖）。 */
+function fakeDocument() {
+  function element(tag) {
+    const el = {
+      tag,
+      style: {},
+      attributes: {},
+      children: [],
+      parentNode: null,
+      listeners: {},
+      textContent: '',
+      value: '',
+      type: '',
+      placeholder: '',
+      autocomplete: '',
+      disabled: false,
+      setAttribute(name, value) {
+        el.attributes[name] = value
+      },
+      appendChild(child) {
+        el.children.push(child)
+        child.parentNode = el
+        return child
+      },
+      removeChild(child) {
+        el.children = el.children.filter((item) => item !== child)
+        child.parentNode = null
+      },
+      addEventListener(type, listener) {
+        ;(el.listeners[type] ??= []).push(listener)
+      },
+      removeEventListener(type, listener) {
+        el.listeners[type] = (el.listeners[type] ?? []).filter((item) => item !== listener)
+      },
+      focus() {},
+      dispatch(type, event = {}) {
+        for (const listener of [...(el.listeners[type] ?? [])]) {
+          listener({ target: el, preventDefault() {}, ...event })
+        }
+      },
+    }
+    return el
+  }
+  const body = element('body')
+  return { body, createElement: element }
+}
+
+/** 深度收集某个 tag 的所有后代（文档序）。 */
+function collect(node, tag, out = []) {
+  for (const child of node.children ?? []) {
+    if (child.tag === tag) out.push(child)
+    collect(child, tag, out)
+  }
+  return out
+}
+
+/** 删除接口的两段应答：预演「可删」，真删「removed」。 */
+const deleteReplies = () => ({
+  delete: async (init) => {
+    if (JSON.parse(init.body).dryRun === true) return deleteProbeReply()
+    return {
+      dryRun: false,
+      removed: 1,
+      reclaimed: 0,
+      pruned: [],
+      results: [{ id: sessionTarget.sessionId, status: 'removed', bytes: 0 }],
+    }
+  },
+  list: moveListReply(),
+})
+
+test('浏览器半边不再调用 window.prompt / window.confirm（Electron 不支持宿主对话框）', async () => {
+  const fs = await import('node:fs')
+  const source = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(source, /window\.(prompt|confirm)\s*\(/, '确认不能再走宿主对话框，否则删除在桌面端必挂')
+  assert.match(source, /alertdialog/, '确认卡片是页面里自己画的')
+})
+
+test('删除确认卡片：输入「删除」后按钮才可用，确认后真的删掉', async () => {
+  const previous = globalThis.document
+  const doc = fakeDocument()
+  globalThis.document = doc
+  try {
+    apiReplies = deleteReplies()
+    configReply = { headerDeleteButton: false }
+    const { state } = await mount()
+    const remove = (await resolveSessionMenu(state.menus)).find((action) => action.id === 'delete-session')
+
+    const running = remove.run()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const input = collect(doc.body, 'input')[0]
+    assert.ok(input, '确认卡片要有输入框')
+    const buttons = collect(doc.body, 'button')
+    const accept = () => collect(doc.body, 'button').find((button) => button.textContent === '删除')
+    assert.equal(buttons.length, 2, '卡片里只有取消与删除两个动作')
+    assert.equal(accept().disabled, true, '没打出确认词之前删除按钮是禁用的')
+    assert.match(input.placeholder, /删除/)
+
+    input.value = '删除'
+    input.dispatch('input')
+    assert.equal(accept().disabled, false, '打出确认词后删除按钮才可用')
+
+    requests = []
+    accept().dispatch('click')
+    await running
+    assert.equal(state.notifications.length, 1, `应当只发出一条通知：${JSON.stringify(state.notifications)}`)
+    assert.equal(state.notifications[0].success, true)
+    assert.equal(doc.body.children.length, 0, '卡片用完自己退出，不残留')
+    assert.equal(requests.filter((entry) => JSON.parse(entry.body).dryRun !== true).length, 1, '真删只发一次')
+  } finally {
+    globalThis.document = previous
+  }
+})
+
+test('删除确认卡片：Esc 取消后一个会话都不删', async () => {
+  const previous = globalThis.document
+  const doc = fakeDocument()
+  globalThis.document = doc
+  try {
+    apiReplies = deleteReplies()
+    configReply = { headerDeleteButton: false }
+    const { state } = await mount()
+    const remove = (await resolveSessionMenu(state.menus)).find((action) => action.id === 'delete-session')
+
+    requests = []
+    const running = remove.run()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const input = collect(doc.body, 'input')[0]
+    input.dispatch('keydown', { key: 'Escape' })
+    await running
+    assert.equal(state.notifications.length, 0, '取消不弹提示')
+    assert.equal(requests.filter((entry) => JSON.parse(entry.body).dryRun !== true).length, 0, '没发真删')
+    assert.equal(doc.body.children.length, 0, '卡片关掉了')
+  } finally {
+    globalThis.document = previous
+  }
+})
+
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 会话面板 section（DSH 0.2.2-rc.3+）：`conversation.session.panel.section`
 //
 // 面板渲染由内核的 ui-session-panel 负责，这里只验证本插件注册了什么、数据面

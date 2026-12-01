@@ -21,7 +21,7 @@
  *     与 `dsh-session-move:panel`（+`…:panel-via-better-sidebar`），标题分别是
  *     「会话管理」「会话归位」，角标语义不变（删除半边：未分组条数；搬迁半边：无）；
  *   - 会话标题栏垃圾桶的 id `dsh-session-admin:delete-current`（仍然是**图标**，
- *     开关由 Host 的 `headerDeleteButton` 决定，默认开启，删除要两步确认）；
+ *     开关由 Host 的 `headerDeleteButton` 决定，默认开启，删除要在卡片里输入确认词）；
  *   - 数据面仍然只打各自的前缀：`/session-admin/api` 与 `/session-move/api`。
  *
  * ## 统一右键菜单（DSH 0.2.2-rc.1 起）
@@ -32,7 +32,7 @@
  *   - 「移动会话到工作区…」（搬迁半边，order 500）：菜单里只判断能不能搬并写出理由，
  *     点下去时重新读一次 Host 状态，然后打开既有右栏「会话归位」面板并选中这条会话；
  *   - 「删除会话…」（删除半边，order 620，`afterContent` 与原生「归档」同区）：与标题栏
- *     垃圾桶**共用** `deleteSessionFlow`（预演 → 二次确认 → 删除），`run` 里会再预演
+ *     垃圾桶**共用** `deleteSessionFlow`（预演 → 输入确认词 → 删除），`run` 里会再预演
  *     一次，所以菜单打开到点下去之间状态变了也不会绕过守卫。
  *
  * 两项的图标注册在 `contextMenu.icon` 的 keyed slot 上；没有 `contextMenus` 服务
@@ -149,29 +149,151 @@
     return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`
   }
 
+  /** 同一时刻只留一张确认卡片；重入按取消处理，不叠第二张。 */
+  let confirmDeletionOpen = false
+
   /**
-   * 删除的二次确认。
+   * 删除确认：画在页面里的确认卡片，`Promise<boolean>`。
    *
-   * 两步，且第二步必须**动手输入**：
-   *   1. `confirm` 说明到底要删什么（条数、体积、会话 id）；
-   *   2. `prompt` 要求输入确认词。
+   * **不能用 `window.prompt` / `window.confirm`**：DSH Desktop 跑在 Electron 里，
+   * `window.prompt` 直接抛 `prompt() is not supported.`（0.2.3-alpha.3 实测），旧实现
+   * 因此永远卡在「输入确认词」那一步，界面上只剩一句
+   * `删除失败：prompt() is not supported.`——功能看起来像坏了，其实一次都没删过。
+   * 卡片挂在 `document.body` 上，不依赖宿主对话框，桌面端与浏览器行为一致。
    *
-   * 只弹一个 confirm 不够——那个对话框可以被回车或连点顺手确认掉，而这正是上次
-   * 「防止误删」担心的事。输入确认词要求的是一次有意的动作，手滑触发不了。
-   * @param summary - 这次删除的对象描述。
+   * 防误删的口径没降：确认按钮在输入框里打出「删除」之前一直禁用——要求一次有意的
+   * 动作，回车或连点顺手确认不掉。
+   * @param summary - 这次删除的对象描述（条数、体积或会话 id）。
    * @returns 用户是否确认删除。
    */
   function confirmDeletion(summary) {
-    if (
-      !window.confirm(
-        `${summary}\n\n这会移除会话日志、投影缓存与回退快照，没有撤销、没有回收站。继续？`,
-      )
-    ) {
-      return false
-    }
-    const typed = window.prompt(`最后一步：输入「删除」以确认\n\n${summary}`, '')
-    if (typed === null) return false
-    return typed.trim() === '删除'
+    if (confirmDeletionOpen) return Promise.resolve(false)
+    confirmDeletionOpen = true
+    return new Promise((resolve) => {
+      const overlay = document.createElement('div')
+      overlay.style.position = 'fixed'
+      overlay.style.inset = '0'
+      overlay.style.zIndex = '2147483000'
+      overlay.style.display = 'flex'
+      overlay.style.alignItems = 'center'
+      overlay.style.justifyContent = 'center'
+      overlay.style.padding = '24px'
+      overlay.style.background = 'rgba(0, 0, 0, 0.42)'
+
+      const card = document.createElement('div')
+      card.setAttribute('role', 'alertdialog')
+      card.setAttribute('aria-modal', 'true')
+      card.style.width = '100%'
+      card.style.maxWidth = '420px'
+      card.style.boxSizing = 'border-box'
+      card.style.display = 'flex'
+      card.style.flexDirection = 'column'
+      card.style.gap = '10px'
+      card.style.padding = '16px'
+      card.style.borderRadius = '12px'
+      card.style.border = '1px solid var(--dsw-alias-border-l2, var(--dsh-border, #d0d5dd))'
+      card.style.background = 'var(--dsw-alias-bg-overlay, var(--dsh-surface, #fff))'
+      card.style.color = 'inherit'
+      card.style.boxShadow = '0 12px 32px rgba(0, 0, 0, 0.28)'
+
+      const what = document.createElement('div')
+      what.style.fontSize = '13px'
+      what.style.lineHeight = '1.55'
+      what.textContent = summary
+
+      const note = document.createElement('div')
+      note.style.fontSize = '12px'
+      note.style.lineHeight = '1.5'
+      note.style.color = 'var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.95))'
+      note.textContent = '会话日志、投影缓存与回退快照一并移除，无法撤销。'
+
+      const input = document.createElement('input')
+      input.type = 'text'
+      input.autocomplete = 'off'
+      input.placeholder = '输入「删除」以确认'
+      input.style.padding = '6px 9px'
+      input.style.fontSize = '12.5px'
+      input.style.borderRadius = '8px'
+      input.style.border = '1px solid var(--dsw-alias-border-l2, var(--dsh-border, #d0d5dd))'
+      input.style.background = 'transparent'
+      input.style.color = 'inherit'
+
+      const bar = document.createElement('div')
+      bar.style.display = 'flex'
+      bar.style.gap = '8px'
+      bar.style.justifyContent = 'flex-end'
+
+      const dismiss = document.createElement('button')
+      dismiss.type = 'button'
+      dismiss.textContent = '取消'
+      dismiss.style.cssText =
+        'padding:5px 12px;font-size:12.5px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2, #d0d5dd);background:transparent;color:inherit;cursor:pointer'
+
+      const accept = document.createElement('button')
+      accept.type = 'button'
+      accept.textContent = '删除'
+      accept.style.cssText =
+        'padding:5px 12px;font-size:12.5px;border-radius:8px;border:1px solid transparent;background:var(--dsw-alias-state-error-primary, #d92d20);color:#fff'
+
+      /** 输入框内容 → 确认按钮可用性（唯一判据：整串等于「删除」）。 */
+      function syncAccept() {
+        const ready = input.value.trim() === '删除'
+        accept.disabled = !ready
+        accept.style.opacity = ready ? '1' : '0.45'
+        accept.style.cursor = ready ? 'pointer' : 'default'
+      }
+
+      let settled = false
+      function finish(confirmed) {
+        if (settled) return
+        settled = true
+        confirmDeletionOpen = false
+        input.removeEventListener('input', syncAccept)
+        input.removeEventListener('keydown', onKey)
+        dismiss.removeEventListener('click', onDismiss)
+        accept.removeEventListener('click', onAccept)
+        overlay.removeEventListener('mousedown', onBackdrop)
+        if (overlay.parentNode !== null) overlay.parentNode.removeChild(overlay)
+        resolve(confirmed)
+      }
+      function onDismiss() {
+        finish(false)
+      }
+      function onAccept() {
+        if (accept.disabled !== true) finish(true)
+      }
+      function onBackdrop(event) {
+        if (event.target === overlay) finish(false)
+      }
+      function onKey(event) {
+        if (event.key === 'Escape') {
+          if (typeof event.preventDefault === 'function') event.preventDefault()
+          finish(false)
+          return
+        }
+        if (event.key === 'Enter' && input.value.trim() === '删除') {
+          if (typeof event.preventDefault === 'function') event.preventDefault()
+          finish(true)
+        }
+      }
+
+      input.addEventListener('input', syncAccept)
+      input.addEventListener('keydown', onKey)
+      dismiss.addEventListener('click', onDismiss)
+      accept.addEventListener('click', onAccept)
+      overlay.addEventListener('mousedown', onBackdrop)
+
+      card.appendChild(what)
+      card.appendChild(note)
+      card.appendChild(input)
+      bar.appendChild(dismiss)
+      bar.appendChild(accept)
+      card.appendChild(bar)
+      overlay.appendChild(card)
+      syncAccept()
+      document.body.appendChild(overlay)
+      if (typeof input.focus === 'function') input.focus()
+    })
   }
 
   /** 时间戳 → `MM-DD HH:mm`。 */
@@ -649,7 +771,7 @@
         if (ids.length === 0) return
         const bytes = rows.filter((r) => selected.has(r.id)).reduce((sum, r) => sum + (r.bytes ?? 0), 0)
         if (dryRun !== true) {
-          if (!confirmDeletion(`将永久删除 ${ids.length} 个会话（约 ${human(bytes)}）。`)) return
+          if (!(await confirmDeletion(`将永久删除 ${ids.length} 个会话（约 ${human(bytes)}）。`))) return
         }
         setBusy(true)
         setFailure(undefined)
@@ -842,7 +964,7 @@
         h(
           'div',
           { style: S.muted },
-          'DSH 只能「归档」（隐藏）会话；这里做的是把会话的持久化数据真正从磁盘移除。删除需要二次确认，不可恢复。',
+          'DSH 只能「归档」（隐藏）会话；这里做的是把会话的持久化数据真正从磁盘移除。删除要在确认卡片里输入「删除」，不可恢复。',
         ),
         head,
         pathBar,
@@ -940,7 +1062,7 @@
   }
 
   /**
-   * 删除一个会话的整条流程：预演 → 二次确认 → 删除。
+   * 删除一个会话的整条流程：预演 → 输入确认词 → 删除。
    *
    * 标题栏垃圾桶与右键菜单共用这一段：两处删的是同一个东西，只是入口不同，守卫与
    * 确认必须逐字一致，否则「从菜单删」就等于绕开「从图标删」的那些检查。
@@ -967,7 +1089,7 @@
     if (probe.removed === 0) {
       return { ok: false, note: REASONS[entry?.reason] ?? entry?.reason ?? '无法删除' }
     }
-    if (!confirmDeletion(`永久删除会话 ${sessionId}？`)) return { ok: false }
+    if (!(await confirmDeletion(`永久删除会话 ${sessionId}？`))) return { ok: false }
     const value = await api.call('delete', target)
     const outcome = value.results[0]
     if (outcome?.status !== 'removed') {
@@ -979,7 +1101,7 @@
   /**
    * 会话标题栏的垃圾桶图标：删除当前会话。
    *
-   * 形态是「图标 + 二次确认」而不是带字面标签的按钮：标签会招来点击，而这里删的
+   * 形态是「图标 + 确认卡片」而不是带字面标签的按钮：标签会招来点击，而这里删的
    * 正是你正在用的会话。图标不占字面位置，误点最多弹出一个确认框。
    */
   function createHeaderButton(React, ctx, api) {
@@ -1159,7 +1281,7 @@
         key: 'headerDeleteButton',
         kind: 'boolean',
         label: '标题栏删除图标',
-        hint: '在会话标题栏显示垃圾桶图标（默认开启）。它是图标而不是按钮，且删除要两步确认。改完刷新页面生效。',
+        hint: '在会话标题栏显示垃圾桶图标（默认开启）。它是图标而不是按钮，且删除要在卡片里输入确认词。改完刷新页面生效。',
       },
       {
         key: 'allowLiveSessions',
