@@ -63,8 +63,9 @@ shows the current Session's durable artifact:
 - the log file's **directory** (the full file path is in the row's tooltip);
 - whether the Session is resident in the Host process and mid-turn, plus its workspace.
 
-The section also carries an **打开目录** button: one click opens that directory in the OS file
-manager (Finder / Explorer / xdg-open). It sends only the Session id to
+The **directory line is the action**: clicking it opens that directory in the OS file manager
+(Finder / Explorer / xdg-open). There is no separate button — the section stays one row of
+badges plus one clickable path. The click sends only the Session id to
 `/session-admin/api/openDir`; the Host derives the directory from its own
 `sessionPersistence.stat(sessionId)` result, so the browser never gets a generic
 "open any folder" capability. A failed open is reported inline instead of throwing.

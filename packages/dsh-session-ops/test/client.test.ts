@@ -833,7 +833,7 @@ test('会话日志 section 渲染：docked 显示大小/格式/压缩/路径/运
 })
 
 
-test('会话日志 section：显示目录，点「打开目录」只把 sessionId 交给 Host', async () => {
+test('会话日志 section：目录本身就是入口，点它只把 sessionId 交给 Host', async () => {
   fetched = []
   requests = []
   const dir = '/very/long/path/--proj--/session-b'
@@ -861,13 +861,14 @@ test('会话日志 section：显示目录，点「打开目录」只把 sessionI
   const docked = textOf(tree)
   assert.ok(docked.includes(dir), '界面显示的是目录，不是整条文件路径')
   assert.doesNotMatch(docked, /session\.v3\.jsonl\.zstd/, '文件路径放进 title，不再占一行')
-  assert.match(docked, /打开目录/)
+  assert.doesNotMatch(docked, /打开目录/, '不再单独画一颗「打开目录」按钮')
   assert.doesNotMatch(docked, /刷新/, '只读面板不再有「刷新」按钮')
 
-  // 点按钮：走 Host 的 openDir，载荷只有 sessionId（路径由 Host 推导）。
-  const button = flatten(tree).find((node) => node.type === 'button' && textOf(node.children) === '打开目录')
-  assert.ok(button, '缺少「打开目录」按钮')
-  button.props.onClick()
+  // 点目录：走 Host 的 openDir，载荷只有 sessionId（路径由 Host 推导）。
+  const dirButton = flatten(tree).find((node) => node.type === 'button' && textOf(node.children) === dir)
+  assert.ok(dirButton, '目录本身要可点')
+  assert.match(String(dirButton.props.title), /打开此目录/, '悬停提示说明点它会发生什么')
+  dirButton.props.onClick()
   await new Promise((resolve) => setTimeout(resolve, 0))
   const opens = requests.filter((entry) => entry.method === 'openDir')
   assert.equal(opens.length, 1)

@@ -116,9 +116,11 @@
     // 「会话日志」section：只读的一小块元数据，没有表单与列表。
     log: { display: 'flex', flexDirection: 'column', gap: 5, minWidth: 0 },
     logRow: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', minWidth: 0 },
-    logRefresh: { marginLeft: 'auto', flex: 'none' },
     logPath: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 11, lineHeight: 1.4, opacity: 0.62, wordBreak: 'break-all' },
     logPathDense: { whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', wordBreak: 'normal' },
+    // 目录本身就是「打开」的入口：不额外占一行、不再画一颗按钮，悬停时用下划线提示可点。
+    logPathAction: { display: 'block', width: '100%', textAlign: 'left', padding: 0, border: 'none', background: 'none', color: 'inherit', cursor: 'pointer' },
+    logPathHover: { opacity: 0.95, textDecoration: 'underline' },
   }
 
   /**
@@ -533,30 +535,15 @@
 
       const entry = health.entryOf(sessionId)
       const [openState, setOpenState] = React.useState({ kind: 'idle', message: '' })
+      const [openHover, setOpenHover] = React.useState(false)
       React.useEffect(() => {
         setOpenState({ kind: 'idle', message: '' })
       }, [sessionId])
-      // 失败/读取中只给「重试」；有数据时给「打开目录」——刷新按钮对只读面板没有意义。
+      // 失败/读取中只给「重试」；有数据时目录本身就是打开入口——刷新按钮对只读面板没有意义。
       const retryButton = h(
         'button',
         { type: 'button', style: S.button, onClick: () => void health.refresh(sessionId) },
         '重试',
-      )
-      const openButton = h(
-        'button',
-        {
-          type: 'button',
-          style: S.button,
-          onClick: () => {
-            const targetId = sessionId
-            setOpenState({ kind: 'opening', message: '' })
-            void health.openDir(targetId).then((result) => {
-              if (result?.ok === true) setOpenState({ kind: 'opened', message: '已在文件管理器中打开' })
-              else setOpenState({ kind: 'error', message: describeOpenFailure(result?.reason) })
-            })
-          },
-        },
-        '打开目录',
       )
 
       if (entry === undefined || entry.state === 'error') {
@@ -597,20 +584,48 @@
       if (value.resident === true) badges.push(h('span', { key: 'resident', style: S.badge }, '驻留'))
       if (entry.state === 'loading') badges.push(h('span', { key: 'loading', style: S.muted }, '刷新中…'))
 
-      // 界面上直接给「目录」而不是长文件路径：一键打开的就是这个目录。
+      // 界面上直接给「目录」而不是长文件路径：点目录就是在文件管理器里打开它。
+      // 不再单独画一颗按钮——一行元信息 + 一行可点的目录就是这个 section 的全部内容。
       const dir = typeof value.dir === 'string' ? value.dir : value.path === null ? null : dirOfFile(value.path)
+      const openDir = () => {
+        if (dir === null || openState.kind === 'opening') return
+        const targetId = sessionId
+        setOpenState({ kind: 'opening', message: '' })
+        void health.openDir(targetId).then((result) => {
+          if (result?.ok === true) setOpenState({ kind: 'opened', message: '已在文件管理器中打开' })
+          else setOpenState({ kind: 'error', message: describeOpenFailure(result?.reason) })
+        })
+      }
       const feedback =
         openState?.kind === 'opened' || openState?.kind === 'error'
           ? h('div', { style: openState.kind === 'error' ? S.error : S.muted }, openState.message)
           : null
+      const dirAction =
+        dir === null
+          ? null
+          : h(
+              'button',
+              {
+                type: 'button',
+                title: `点击在文件管理器中打开此目录\n${value.path ?? dir}`,
+                style: {
+                  ...S.logPath,
+                  ...S.logPathAction,
+                  ...(dense ? S.logPathDense : null),
+                  ...(openHover ? S.logPathHover : null),
+                },
+                onMouseEnter: () => setOpenHover(true),
+                onMouseLeave: () => setOpenHover(false),
+                onClick: openDir,
+              },
+              dir,
+            )
 
       return h(
         'div',
         { style: S.log },
-        h('div', { style: S.logRow }, badges, h('span', { style: S.logRefresh }, openButton)),
-        dir === null
-          ? null
-          : h('div', { style: dense ? { ...S.logPath, ...S.logPathDense } : S.logPath, title: value.path ?? undefined }, dir),
+        h('div', { style: S.logRow }, badges),
+        dirAction,
         feedback,
       )
     }
