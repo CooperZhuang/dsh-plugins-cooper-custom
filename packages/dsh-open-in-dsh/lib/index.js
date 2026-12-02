@@ -559,17 +559,19 @@ export function startHandoffSocket(ctx, hub, allowNonLoopback, socketPath) {
         // Probe before unlinking: only a stale dead socket file may be replaced.
         if (error?.code === 'EADDRINUSE' && !replaced) {
             const probe = createConnection(path);
+            if (typeof probe.unref === 'function')
+                probe.unref();
             let handled = false;
             probe.once('connect', () => {
                 if (handled)
                     return;
                 handled = true;
-                probe.destroy();
+                probe.end();
                 if (closed)
                     return;
                 ctx.logger?.warn?.('dsh-open-in-dsh: handoff socket already active (%s)', path);
             });
-            probe.once('error', (probeError) => {
+            probe.on('error', (probeError) => {
                 if (handled)
                     return;
                 handled = true;

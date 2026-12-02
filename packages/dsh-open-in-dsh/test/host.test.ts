@@ -134,7 +134,10 @@ test('startHandoffSocket does not unlink an active socket on EADDRINUSE', async 
   if (process.platform === 'win32') return
   const dir = mkdtempSync(join(tmpdir(), 'dsh-sock-probe-'))
   const sockPath = join(dir, 'active.sock')
-  const owner = createNetServer((conn) => conn.end('ok'))
+  const owner = createNetServer((conn) => {
+    conn.on('error', () => {})
+    conn.end('ok')
+  })
   await new Promise((resolve) => owner.listen(sockPath, resolve))
   t.after(async () => {
     await new Promise((resolve) => owner.close(resolve))
