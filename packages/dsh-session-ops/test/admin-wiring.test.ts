@@ -401,3 +401,25 @@ test('合并后的 apply 同时注册两条路由与三个工具（前缀与名�
     }
   })
 })
+
+test('session_admin 拒绝未知 action（即使 confirm=true 也不得删除）', async () => {
+  await inSandbox(async ({ home, sessionDirOf }) => {
+    writeSession(home, '--proj--', 'session-unknown-act', { cwd: '/tmp/unlisted-work', title: '未知动作保护' })
+    const mounted = await mount(fakeRegistry(sessionDirOf, []))
+    try {
+      const tool = mounted.tools.find((entry) => entry.name === 'session_admin')
+      assert.ok(tool)
+      const result = (await tool.execute({
+        action: 'purge',
+        sessionIds: ['session-unknown-act'],
+        confirm: true,
+        dryRun: false,
+      })) as { ok: boolean; error?: string }
+      assert.equal(result.ok, false)
+      assert.match(String(result.error ?? ''), /Unsupported action/u)
+      assert.equal(existsSync(sessionDirOf('session-unknown-act')), true)
+    } finally {
+      await mounted.close()
+    }
+  })
+})

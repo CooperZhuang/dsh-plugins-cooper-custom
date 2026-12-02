@@ -62,7 +62,7 @@ import { MemoryLog, createFileSink, createLogExporter, pluginLogger } from './lo
 import { collectExtractionWindow, collectWindow, resolveLlmRoute, runExtraction, selectKnownTitles } from './extract.js'
 import { collectExcerpts, collectRagExcerpts } from './raw-recall.js'
 import type { ExtractionRoute, KnownTitleCandidate } from './extract.js'
-import { decodeSessionLog, findSessionLogs, parseSessionLog, planWindows, zstdAvailable } from './backfill.js'
+import { decodeSessionLogAsync, findSessionLogs, parseSessionLog, planWindows, zstdAvailable } from './backfill.js'
 import type { BackfillLog, BackfillWindow } from './backfill.js'
 import { backgroundDelayMs, cappedBackoffMs, extractionDelayMs, formatDelay, parsePeakHours, peakDelayMs } from './schedule.js'
 import { CONSOLIDATE_PRESET_ID, adjudicateDisputes, applyPlan, applyVerdicts, classifyPlan, clearPendingPlan, conflictDisputes, denyToolsFor, hasApplicableFragment, mergePendingPlan, pinExistingScopes, proposalIsFresh, readPendingPlan, runConsolidation, runConsolidationDirect, selectForConsolidation, writePendingPlan } from './consolidate.js'
@@ -287,6 +287,12 @@ interface ScopeState {
 type Credited = MatchCredit & { entry: MemoryEntry; bm25: number }
 
 
+/** Whether a session is a subagent rather than an interactive top-level session. */
+export function isSubagentSession(session: Session): boolean {
+  if (session.header.origin === 'subagent') return true
+  return session.header.delegationDepth !== undefined && session.header.delegationDepth > 0
+}
+
 /**
  * The memory runtime: one instance per plugin mount, shared by the tool, the
  * injector, the extractor, and the command handler.
@@ -341,6 +347,8 @@ export class MemoriesRuntime {
   private readonly injected = new WeakSet<Session>()
   /** Recall deltas already injected into each conversation. */
   private readonly recallCounts = new WeakMap<Session, number>()
+  /** Latest human user turn id/seq whose full-history RAG excerpts were already injected. */
+  private readonly lastRagTurn = new WeakMap<Session, string | number>()
   /** Late memory blocks already injected into each conversation. */
   private readonly deltaCounts = new WeakMap<Session, number>()
   /** The user-turn number at which each conversation last emitted a rotation block. */
@@ -482,6 +490,10 @@ export class MemoriesRuntime {
   dispose(): void {
     this.stopPeriodicExtraction()
     this.storeSync.stop()
+    if (this.exitFlushInstalled) {
+      process.off('beforeExit', this.exitFlush)
+      this.exitFlushInstalled = false
+    }
     this.lifecycle.abort(new Error('dsh-cross-memory disposed'))
     this.state.close()
   }
@@ -1268,10 +1280,7 @@ export class MemoriesRuntime {
   private openingQuery(session: Session): string | undefined {
     try {
       for (const message of session.deriveMessages()) {
-        if (message.role !== 'user') continue
-        // 0.2.0 起 MessageSource 只剩 'user' | 'model' | 'tool' | 'system-prompt'，
-        // 不再有 'plugin'（dsh-llm/lib/types/message.d.ts:19/23/28/103）。原先那句
-        // `source.kind === 'plugin'` 已成为不可能的窄化，TS2367 报错，故删除。
+        if (message.role !== 'user' || message.source.kind !== 'user') continue
         const blocks = message.content as readonly { type: string; text?: string }[]
         const text = blocks
           .filter((block) => block.type === 'text' && typeof block.text === 'string')
@@ -1292,6 +1301,7 @@ export class MemoriesRuntime {
   resetInjection(session: Session): void {
     this.injected.delete(session)
     this.recallCounts.delete(session)
+    this.lastRagTurn.delete(session)
     this.deltaCounts.delete(session)
     this.rotationAt.delete(session)
     this.surfacedIds.delete(session)
@@ -1444,16 +1454,18 @@ export class MemoriesRuntime {
     const remaining = this.settings.recallMaxPerConversation - used
     if (remaining <= 0) return undefined
     if (this.sessionOff(session)) return undefined
-    const query = this.latestUserText(session)
-    // The full-history channel is computed before the eligibility gate: a turn
-    // with no matching memory still has its original conversation in the logs,
-    // and the gate returning nothing must not hide that.
-    const ragExcerpts = query !== undefined && this.settings.ragRecall && this.settings.ragRecallBytes > 0
+    const latestTurn = this.latestUserTurn(session)
+    if (latestTurn === undefined) return undefined
+    const query = latestTurn.text
+    // A one-word acknowledgement has nothing a memory could be about; skipping it
+    // before scanning session logs also avoids wasted work on every "好".
+    if (!isSubstantiveTurn(query)) return undefined
+    // Per-turn dedup for full-history RAG: tool-call steps within the same turn
+    // or a host-runner continuation turn must not re-inject the same 12 KB RAG block.
+    const ragAlreadyInjected = this.lastRagTurn.get(session) === latestTurn.key
+    const ragExcerpts = !ragAlreadyInjected && this.settings.ragRecall && this.settings.ragRecallBytes > 0
       ? await this.ragExcerpts(query, session.id)
       : []
-    // A one-word acknowledgement has nothing a memory could be about; skipping it
-    // also avoids a full store scan on every "好" the user types.
-    if (query === undefined || !isSubstantiveTurn(query)) return undefined
     const seen = this.seenIds(session)
     const states = await this.allScopes(session)
     // Resolved once for the turn: this loop scores every entry in the store.
@@ -1520,6 +1532,7 @@ export class MemoriesRuntime {
         const text = renderRecall([], this.settings.recallMaxBytes + this.settings.ragRecallBytes, [], ragExcerpts)
         if (text !== undefined) {
           this.recallCounts.set(session, used + 1)
+          this.lastRagTurn.set(session, latestTurn.key)
           this.log.info('dsh-cross-memory: session %s recalled no memory, used %d raw excerpt(s) from the full history',
             session.id, ragExcerpts.length)
           return createUserMessage({
@@ -1634,6 +1647,7 @@ export class MemoriesRuntime {
     // still decides what may be recalled, so this cannot admit an entry the
     // lexical gate refused. When the service is unreachable, `denseScores`
     // returns an empty map and the lexical order stands.
+    let rerankedByDense = false
     if (this.settings.denseEnabled && eligible.length > 1) {
       const dense = await denseScores(
         eligible.map((item) => item.entry),
@@ -1645,9 +1659,11 @@ export class MemoriesRuntime {
         const semantic = [...dense.entries()].sort((left, right) => right[1] - left[1]).map(([id]) => id)
         const fused = rrf([lexical, semantic])
         eligible.sort((left, right) => (fused.get(right.entry.id) ?? 0) - (fused.get(left.entry.id) ?? 0))
+        rerankedByDense = true
         this.log.info('dsh-cross-memory: session %s recall re-ranked by the dense channel (%d candidates)', session.id, eligible.length)
       }
-    } else {
+    }
+    if (!rerankedByDense) {
       eligible.sort(byStrength)
     }
     // The one-hop neighbours go in after the seeds and carry no lexical
@@ -1659,25 +1675,23 @@ export class MemoriesRuntime {
       eligible.slice(0, EXPAND_SEEDS).map((item) => ({ entry: item.entry, score: item.score })),
       { exclude: new Set([...seen, ...eligible.map((item) => item.entry.id)]), limit: remaining },
     )
-    for (const hit of related) {
-      eligible.push({
-        entry: hit.entry,
-        about: true,
-        distinctive: false,
-        credited: false,
-        relevance: 0,
-        score: hit.score,
-        best: '',
-        bm25: 0,
-        evidence: { strongTerms: 0, phrase: false },
-      })
-    }
+    const relatedCandidates: Credited[] = related.map((hit) => ({
+      entry: hit.entry,
+      about: true,
+      distinctive: false,
+      credited: false,
+      relevance: 0,
+      score: hit.score,
+      best: '',
+      bm25: 0,
+      evidence: { strongTerms: 0, phrase: false },
+    }))
+    relatedCandidates.sort(byStrength)
+    // Append neighbors AFTER direct hits so their relevance-0 ordering never
+    // overwrites the dense RRF ranking of the direct hits.
+    eligible.push(...relatedCandidates)
     /** Which of the candidates arrived over a hop, and from which seed, for the log line below. */
     const relatedVia = new Map(related.map((hit) => [hit.entry.id, hit.via ?? '']))
-    // The neighbours carry relevance 0, so this second sort is what keeps them
-    // behind every memory the turn actually matched without relying on the order
-    // `relatedHits` happened to return.
-    eligible.sort(byStrength)
     const picked: Credited[] = []
     for (const candidate of eligible) {
       if (picked.length >= remaining) break
@@ -1718,13 +1732,20 @@ export class MemoriesRuntime {
     const extras = `${window === undefined ? '' : `, window ${window.label}`}`
       + `${hopped.length === 0 ? '' : `, +${hopped.length} related via ${[...new Set(hopped.map((item) => relatedVia.get(item.entry.id)))].join(',')}`}`
       + `${excerpts.length === 0 ? '' : `, raw +${excerpts.length}`}`
+    const top = picked[0]
     this.log.info('dsh-cross-memory: session %s recalled %s (relevance %s, score %s%s, via %s)',
-      session.id, picked.map((item) => item.entry.id).join(', '),
-      picked[0]!.relevance.toFixed(1), picked[0]!.score.toFixed(1), extras,
-      JSON.stringify((picked[0]!.best ?? '').slice(0, 80)))
-    this.recallCounts.set(session, used + picked.length)
-    await this.markSurfaced(session, picked.map((item) => item.entry))
-    this.recordInjection(session, picked.map((item) => item.entry.id))
+      session.id,
+      picked.length > 0 ? picked.map((item) => item.entry.id).join(', ') : '(raw-only)',
+      top !== undefined ? top.relevance.toFixed(1) : '0.0',
+      top !== undefined ? top.score.toFixed(1) : '0.0',
+      extras,
+      JSON.stringify((top?.best ?? '').slice(0, 80)))
+    this.recallCounts.set(session, used + Math.max(picked.length, ragExcerpts.length > 0 ? 1 : 0))
+    if (ragExcerpts.length > 0) this.lastRagTurn.set(session, latestTurn.key)
+    if (picked.length > 0) {
+      await this.markSurfaced(session, picked.map((item) => item.entry))
+      this.recordInjection(session, picked.map((item) => item.entry.id))
+    }
     return createUserMessage({
       content: [{ type: 'text', text }],
       // The same form as the summary block; `carriesRecall` tells them apart by
@@ -1998,7 +2019,7 @@ export class MemoriesRuntime {
    * @param session - session to read.
    * @returns the text, or `undefined` when no user message is on the surface.
    */
-  private latestUserText(session: Session): string | undefined {
+  private latestUserTurn(session: Session): { key: string | number; text: string } | undefined {
     try {
       const messages = session.deriveMessages()
       for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -2012,12 +2033,24 @@ export class MemoriesRuntime {
           .join('\n')
           .trim()
         if (text.length < this.settings.recallMinQueryChars) return undefined
-        if (text.length > 0) return text.slice(0, 2_000)
+        if (text.length > 0) {
+          const key = typeof message.id === 'string' && message.id.length > 0 ? message.id : index
+          return { key, text: text.slice(0, 2_000) }
+        }
       }
     } catch {
       return undefined
     }
     return undefined
+  }
+
+  private latestUserText(session: Session): string | undefined {
+    return this.latestUserTurn(session)?.text
+  }
+
+  /** Clean up per-session maps when an agent disposes. */
+  forgetSession(sessionId: string): void {
+    this.capped.delete(sessionId)
   }
 
   /** Whether memory is switched off for one session. */
@@ -2143,10 +2176,12 @@ export class MemoriesRuntime {
    * @param delayMs - how long to wait.
    */
   private armTimer(agent: Agent, delayMs: number): void {
+    if (this.lifecycle.signal.aborted) return
     const existing = this.idleTimers.get(agent)
     if (existing !== undefined) clearTimeout(existing)
     const timer = setTimeout(() => {
       this.idleTimers.delete(agent)
+      if (this.lifecycle.signal.aborted) return
       // Still inside a peak window? Wait for it to end rather than spending now —
       // the settle clock keeps running, so the pass runs as soon as it is cheap.
       const penalty = peakDelayMs(this.settings.peakHours, new Date())
@@ -2214,10 +2249,13 @@ export class MemoriesRuntime {
     // tick. Skipped under the test runner, which tears its temp dirs down faster
     // than this delayed write would fire.
     if (process.env['NODE_TEST_CONTEXT'] === undefined) {
+      if (this.bootNoticeTimer !== undefined) clearTimeout(this.bootNoticeTimer)
       const boot = setTimeout(() => {
+        this.bootNoticeTimer = undefined
         void this.pumpNotices().catch(() => undefined)
       }, 15_000)
       boot.unref?.()
+      this.bootNoticeTimer = boot
     }
     const minutes = this.settings.extractIntervalMinutes
     if (!(minutes > 0)) return
@@ -2235,6 +2273,8 @@ export class MemoriesRuntime {
 
   /** Stop the periodic check, if one is running. */
   stopPeriodicExtraction(): void {
+    if (this.bootNoticeTimer !== undefined) clearTimeout(this.bootNoticeTimer)
+    this.bootNoticeTimer = undefined
     if (this.periodicTimer !== undefined) clearInterval(this.periodicTimer)
     this.periodicTimer = undefined
   }
@@ -2254,6 +2294,8 @@ export class MemoriesRuntime {
     this.storeSync.markChanged()
   }
 
+  /** The boot notice check's timer, when one is armed. */
+  private bootNoticeTimer: NodeJS.Timeout | undefined
   /** The periodic check's timer, when one is armed. */
   private periodicTimer: NodeJS.Timeout | undefined
 
@@ -2557,8 +2599,13 @@ export class MemoriesRuntime {
   }
 
   /** Remember an agent so a process exit can still mine it. */
+  private readonly trackedAgents = new WeakSet<Agent>()
+
   private track(agent: Agent): void {
-    this.tracked.add(new WeakRef(agent))
+    if (!this.trackedAgents.has(agent)) {
+      this.trackedAgents.add(agent)
+      this.tracked.add(new WeakRef(agent))
+    }
     this.installExitFlush()
   }
 
@@ -2939,7 +2986,7 @@ export class MemoriesRuntime {
       let log: BackfillLog | undefined
       try {
         const buffer = await readFile(entry.file)
-        log = parseSessionLog(decodeSessionLog(buffer), entry.file, entry.modifiedAt)
+        log = parseSessionLog(await decodeSessionLogAsync(buffer), entry.file, entry.modifiedAt)
       } catch (error) {
         skippedEmpty += 1
         this.log.warn('dsh-cross-memory: could not read backfill log %s: %o', entry.file, error)
@@ -3162,6 +3209,8 @@ export class MemoriesRuntime {
     // A paused account skips the pass and leaves the job in place: the cooldown
     // is the right place to retry, not this turn.
     if (this.backgroundPaused()) {
+      const { lease: _lease, ...unleased } = job
+      this.state.putJob({ ...unleased, leaseUntil: 0 })
       this.consolidateSkip = 'background passes are paused by a provider quota cooldown'
       return undefined
     }
@@ -3374,6 +3423,7 @@ export class MemoriesRuntime {
     const now = Date.now()
     try {
       let queue = pruneNotices(await readNotices(dir), now)
+      const before = JSON.stringify(queue)
       const policy = {
         now,
         quietHours: this.settings.noticeQuietHours,
@@ -3403,7 +3453,7 @@ export class MemoriesRuntime {
       // 2. Open loops whose deadline has passed. This is the trigger that makes
       // the assistant pro-active rather than reactive: it needs no question to
       // answer, only a promise the user made and has not closed.
-      const loopNow = pruneLoops(await readLoops(dir), now)
+      let loopNow = pruneLoops(await readLoops(dir), now)
       const raised: string[] = []
       for (const loop of dueLoops(loopNow, now)) {
         const admitted = admitNotice(queue, {
@@ -3431,6 +3481,7 @@ export class MemoriesRuntime {
           if (loop !== undefined) ledger = withLoop(ledger, id, { remindedAt: now, remindCount: (loop.remindCount ?? 0) + 1 })
         }
         await writeLoops(dir, ledger)
+        loopNow = ledger
       }
       // 4. Judgement notices: a note with no deadline that has been sitting for
       // days. There is no rule that says it is worth an interruption, so the
@@ -3492,14 +3543,13 @@ export class MemoriesRuntime {
       } else if (!this.settings.noticeGate && loopNow.loops.some((loop) => loop.state === 'open' && loop.dueAt === undefined)) {
         this.log.decision('dsh-cross-memory: notice gate is off, undated loops stay silent')
       }
-      const before = JSON.stringify(queue)
       // 5. Deliver what is due. The only channel is the operating system's
       // notification: this plugin used to hand the sentence to a desktop pet, and
       // that dependency is gone — a notice is worth having only if it arrives
       // without a second plugin being installed and configured correctly.
       let next = queue
       for (const notice of dueNotices(queue, now)) {
-        if (systemNotification('dsh-cross-memory', notice.title)) {
+        if (await systemNotification('dsh-cross-memory', notice.title)) {
           next = withNotice(next, { ...notice, state: 'delivered', deliveredAt: now })
           this.log.info('dsh-cross-memory: notice delivered via system notification: %s', notice.title)
         } else {
@@ -3609,7 +3659,7 @@ export class MemoriesRuntime {
    * @returns whether the operating system accepted it.
    */
   async probeNotification(): Promise<{ ok: boolean; reason?: string }> {
-    const sent = systemNotification('dsh-cross-memory', '测试通知：看到这条说明通知通道正常。')
+    const sent = await systemNotification('dsh-cross-memory', '测试通知：看到这条说明通知通道正常。')
     return sent ? { ok: true } : { ok: false, reason: 'osascript was rejected or unavailable' }
   }
 
@@ -3738,8 +3788,8 @@ export class MemoriesRuntime {
     for (const dispute of flagged) {
       const verdict: DisputeVerdict | undefined = byId.get(dispute.id)
       if (verdict === undefined) continue
-      this.log.info('dsh-cross-memory: auto-decide %s %s/%s (confidence %.2f): %s',
-        verdict.accept ? 'accepted' : 'rejected', dispute.scope, dispute.id, verdict.confidence, verdict.reason)
+      this.log.info('dsh-cross-memory: auto-decide %s %s/%s (confidence %s): %s',
+        verdict.accept ? 'accepted' : 'rejected', dispute.scope, dispute.id, verdict.confidence.toFixed(2), verdict.reason)
     }
     if (remaining.length > 0) {
       this.log.info('dsh-cross-memory: %d decision(s) still need a person after auto-decide', remaining.length)
@@ -4515,13 +4565,16 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
    * The runtime is assigned below; the callback reaches it only when a write
    * actually fails.
    */
-  let runtime!: MemoriesRuntime
+  let runtime: MemoriesRuntime | undefined
+  let pendingLogSinkError: string | undefined
   const sink = createFileSink(deployment.logFile, undefined, (reason) => {
     // A failed write is the one failure the log file cannot report about itself:
     // the very channel is broken. Record it on the runtime so `/memories stats`
     // (and the settings card, which reads the same field) can say the file is
     // stale instead of leaving a user to trust something that stopped growing.
-    runtime.logSinkError = `write failed: ${reason}`
+    const message = `write failed: ${reason}`
+    if (runtime !== undefined) runtime.logSinkError = message
+    else pendingLogSinkError = message
   })
   if (sink !== undefined) {
     ctx.logger.exporter(createLogExporter(sink, () => current.logLevel))
@@ -4529,7 +4582,7 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
     // Recorded on the runtime rather than only logged: this very message cannot
     // reach the file that failed to open, and the host's own sink is a ring
     // buffer that a stock profile never reads. `stats` is where a user looks.
-    runtime.logSinkError = `unwritable: ${deployment.logFile}`
+    pendingLogSinkError = `unwritable: ${deployment.logFile}`
     log.warn('dsh-cross-memory: could not open the log file %s', deployment.logFile)
   }
   // The Memories page is this plugin's own, so the settings domain is asked not
@@ -4547,8 +4600,10 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
     onSettingsCommit()
   })
 
-  runtime = new MemoriesRuntime(ctx, config, read)
-  ctx.effect(() => () => runtime.dispose(), 'dsh-cross-memory.lifecycle')
+  const activeRuntime = new MemoriesRuntime(ctx, config, read)
+  runtime = activeRuntime
+  if (pendingLogSinkError !== undefined) activeRuntime.logSinkError = pendingLogSinkError
+  ctx.effect(() => () => activeRuntime.dispose(), 'dsh-cross-memory.lifecycle')
   // A staged consolidation proposal can also wait as an answer-embedded action
   // card: the model offers it from its skill, and the buttons apply or discard
   // the whole batch. Both services are optional, and an older action-card
@@ -4567,16 +4622,16 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
     }
     const seam: ProposalCardRuntime = {
       pending: async () => {
-        const pending = await readPendingPlan(runtime.store.memoriesDir).catch(() => undefined)
+        const pending = await readPendingPlan(activeRuntime.store.memoriesDir).catch(() => undefined)
         return pending === undefined
           ? undefined
           : { label: pending.label, count: pending.disputes.length, stagedAt: pending.at }
       },
       apply: async (agent) => {
-        const result = await runtime.applyPendingPlan(agent)
+        const result = await activeRuntime.applyPendingPlan(agent)
         return result === undefined ? undefined : { written: result.written, retired: result.retired }
       },
-      reject: () => runtime.rejectPendingPlan(),
+      reject: () => activeRuntime.rejectPendingPlan(),
     }
     child.effect(() => registerProposalCard(actionCards, skills, seam), 'dsh-cross-memory.proposalCard')
   })
@@ -4599,7 +4654,7 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
       description: '合并与重整记忆时使用的子代理组成：不含任何工具，只能返回 JSON 方案。',
       plugins: [],
     }).then((unregister) => {
-      runtime.markConsolidatePresetReady(true)
+      activeRuntime.markConsolidatePresetReady(true)
       child.effect(() => () => { void unregister() }, 'dsh-cross-memory.consolidatePreset')
       log.info('dsh-cross-memory: registered the tool-free preset %s for the consolidation child', CONSOLIDATE_PRESET_ID)
     }, (error: unknown) => {
@@ -4608,13 +4663,13 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
     })
   })
   onSettingsCommit = () => {
-    runtime.startPeriodicExtraction()
-    runtime.startPeriodicSync()
-    runtime.reportSettingsIssues()
+    activeRuntime.startPeriodicExtraction()
+    activeRuntime.startPeriodicSync()
+    activeRuntime.reportSettingsIssues()
   }
-  runtime.startPeriodicExtraction()
-  runtime.startPeriodicSync()
-  runtime.reportSettingsIssues()
+  activeRuntime.startPeriodicExtraction()
+  activeRuntime.startPeriodicSync()
+  activeRuntime.reportSettingsIssues()
 
   // The Memories page reads and edits memories through the Typert gateway, so
   // registering the invocation manifest and providing the `memories` service
@@ -4633,10 +4688,10 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
       const withdraw = typert.register(REMOTE_CONTRIBUTION)
       child.effect(() => withdraw, 'dsh-cross-memory.remoteContribution')
       const service = createRemoteService({
-        store: runtime.store,
+        store: activeRuntime.store,
         dshHome: deployment.dshHome,
-        disputes: () => runtime.disputes(),
-        resolveDispute: (id, decision) => runtime.resolveDispute(id, decision),
+        disputes: () => activeRuntime.disputes(),
+        resolveDispute: (id, decision) => activeRuntime.resolveDispute(id, decision),
       })
       // Provided on the plugin's own context, not the child's: the gateway is a
       // sibling scope and resolves the service as a peer.
@@ -4652,7 +4707,7 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   })
   // Import (and remove) a pre-SQLite watermark file once, so upgrading does not
   // re-mine conversations that were already processed.
-  void importLegacyState(runtime.state, runtime.store.memoriesDir).then((imported) => {
+  void importLegacyState(activeRuntime.state, activeRuntime.store.memoriesDir).then((imported) => {
     if (imported === undefined) return
     log.info('dsh-cross-memory: imported %d watermarks from the legacy state file', imported)
   }).catch((error: unknown) => {
@@ -4661,7 +4716,7 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   // The first sweep runs here rather than waiting for a session to settle: a
   // process that starts and stops (a script, a one-shot task) then still gets
   // the periodic cleanup it would otherwise never reach.
-  void runtime.sweepIfDue().catch((error: unknown) => {
+  void activeRuntime.sweepIfDue().catch((error: unknown) => {
     log.warn('dsh-cross-memory: startup sweep failed: %o', error)
   })
   // Activation facts belong at `debug`, not at the file's default verbosity: a
@@ -4670,16 +4725,16 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   // `/memories stats` reports the same facts on demand.
   log.debug(
     'dsh-cross-memory: store at %s autoExtract=%s idle=%d log=%s',
-    runtime.store.memoriesDir,
-    String(runtime.settings.autoExtract),
-    runtime.settings.autoExtractIdleMs,
-    deployment.logFile.length > 0 ? `${deployment.logFile} (${runtime.settings.logLevel})` : 'off',
+    activeRuntime.store.memoriesDir,
+    String(activeRuntime.settings.autoExtract),
+    activeRuntime.settings.autoExtractIdleMs,
+    deployment.logFile.length > 0 ? `${deployment.logFile} (${activeRuntime.settings.logLevel})` : 'off',
   )
 
   // `enableTool`/`enableCommand` are live: each registration is torn down and
   // re-created when the toggle flips, so the model's catalog follows the entry
   // config without a restart.
-  const registerTool = (): (() => void) => registerMemoryTool(ctx, runtime)
+  const registerTool = (): (() => void) => registerMemoryTool(ctx, activeRuntime)
   const registerCommand = (): (() => void) => ctx.commands.register({
     name: 'memories',
     description: 'Inspect and manage cross-session memories',
@@ -4690,10 +4745,10 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
     // Every failure inside this plugin becomes an error RESULT instead.
     handler: async (invocation: CommandInvocation) => {
       try {
-        return await handleCommand(runtime, invocation)
+        return await handleCommand(activeRuntime, invocation)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        runtime.noteCommandFailure(invocation.rawInput.trim().split(/\s+/u)[0] ?? 'memories', error)
+        activeRuntime.noteCommandFailure(invocation.rawInput.trim().split(/\s+/u)[0] ?? 'memories', error)
         return { kind: 'error' as const, text: `dsh-cross-memory: ${message}` }
       }
     },
@@ -4701,13 +4756,13 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   let toolDisposer: (() => void) | undefined
   let commandDisposer: (() => void) | undefined
   const syncRegistrations = (): void => {
-    const wantTool = runtime.settings.enableTool
+    const wantTool = activeRuntime.settings.enableTool
     if (wantTool && toolDisposer === undefined) toolDisposer = registerTool()
     else if (!wantTool && toolDisposer !== undefined) {
       toolDisposer()
       toolDisposer = undefined
     }
-    const wantCommand = runtime.settings.enableCommand
+    const wantCommand = activeRuntime.settings.enableCommand
     if (wantCommand && commandDisposer === undefined) commandDisposer = registerCommand()
     else if (!wantCommand && commandDisposer !== undefined) {
       commandDisposer()
@@ -4722,23 +4777,25 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   }, 'dsh-cross-memory.registrations')
 
   ctx.on('agent/status', ({ agent, status }) => {
-    if (status === 'idle') runtime.scheduleExtraction(agent)
-    else runtime.cancelExtraction(agent)
+    if (isSubagentSession(agent.session)) return
+    if (status === 'idle') activeRuntime.scheduleExtraction(agent)
+    else activeRuntime.cancelExtraction(agent)
     // Record real activity on every transition, so `maxAgeDays` judges a
     // session by when it was last USED rather than by when it was last mined —
     // a session that is never mined would otherwise look infinitely young.
-    runtime.recordActivity(agent.session)
+    activeRuntime.recordActivity(agent.session)
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
-    runtime.cancelExtraction(agent)
+    activeRuntime.cancelExtraction(agent)
+    activeRuntime.forgetSession(agent.session.id)
     // A short-lived process may exit before the idle timer ever fires; the
     // disposal boundary is the last moment an extraction can still run.
     // `flushExit` is declared async, but the registry wraps every listener and
     // reports anything it throws as "agent/disposed listener threw". Normalise
     // the return value first: a `.catch` on a non-promise is exactly the failure
     // the host logged in 2026-11-22..26, and disposal must never be the raiser.
-    Promise.resolve(runtime.flushExit()).catch(() => undefined)
+    Promise.resolve(activeRuntime.flushExit()).catch(() => undefined)
   })
 
   // 0.1.7-rc.1 起宿主把 `agent/session-start` 改名为 `agent/created`（公告见 v0.1.7-rc.1
@@ -4750,7 +4807,7 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
     // `clear`/`compact` replace the conversation, so the summary the model saw
     // is gone: forget it and let the next pre-step re-inject. Fresh and resumed
     // sessions need no work here — the first step of the first turn injects.
-    if (source === 'clear' || source === 'compact') runtime.resetInjection(agent.session)
+    if (source === 'clear' || source === 'compact') activeRuntime.resetInjection(agent.session)
     // 返回 undefined（而不是 void）：0.2.0 的 'agent/created' 监听器签名要求
     // `Promise<undefined> | undefined`，隐式 void 会报 TS2345。
     return undefined
@@ -4759,30 +4816,31 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   ctx.on('agent/pre-step', async ({ agent }, next) => {
     const decision = await next()
     if (decision.kind === 'reject') return decision
+    if (isSubagentSession(agent.session)) return decision
     // Memory is an enhancement, never a precondition: this seam runs on every
     // step of every turn, and an exception here fails the user's turn. Contain
     // everything and fall through to the unmodified decision instead.
     try {
       const addition: UserMessage[] = []
-      const summary = await runtime.injectionFor(agent)
+      const summary = await activeRuntime.injectionFor(agent)
       if (summary !== undefined) addition.push(summary)
       // Titles of what the summary had no room for: one small block per
       // conversation, so the store becomes discoverable instead of only the
       // same dozen entries ever being shown.
-      const rotation = await runtime.rotationFor(agent)
+      const rotation = await activeRuntime.rotationFor(agent)
       if (rotation !== undefined) addition.push(rotation)
       // Credit the memories the block already handed over and this turn is now
       // actually about. Without it the only "demand" signal the ranking has is a
       // search hit, which measures lookup-style knowledge and misses the memory
       // that was injected and used.
-      await runtime.creditInjectedUse(agent)
+      await activeRuntime.creditInjectedUse(agent)
       // The on-demand delta is a second, independent decision: a conversation can
       // already carry the summary and still meet a memory that only matters now.
-      const delta = await runtime.recallFor(agent)
+      const delta = await activeRuntime.recallFor(agent)
       if (delta !== undefined) addition.push(delta)
       // A third, independent decision: the conversation already carries the
       // summary and may still have had memories written after it.
-      const late = await runtime.deltaFor(agent)
+      const late = await activeRuntime.deltaFor(agent)
       if (late !== undefined) addition.push(late)
       const fresh = addition.filter((message) => !decision.messages.some((existing) => existing.id === message.id))
       if (fresh.length === 0) return decision
@@ -4793,7 +4851,7 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
       // reason; see the "前缀缓存约束" section of README.md before changing this.
       return { ...decision, messages: [...decision.messages, ...fresh] }
     } catch (error) {
-      runtime.notePreStepFailure(agent.session.id, error)
+      activeRuntime.notePreStepFailure(agent.session.id, error)
       return decision
     }
   })

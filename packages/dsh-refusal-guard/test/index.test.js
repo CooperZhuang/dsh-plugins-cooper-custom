@@ -6,6 +6,7 @@ import {
   continuationMessage,
   DEFAULT_CONTINUE_PROMPT,
   delay,
+  isSubagent,
   normalizeConfig,
   SOURCE
 } from '../index.js'
@@ -13,7 +14,7 @@ import {
 /** A mounted plugin plus the fake Host context and Agent it registered against. */
 function harness(config) {
   const lines = []
-  let handler
+  const listeners = new Map()
   const followups = []
   const ctx = {
     logger: {
@@ -22,10 +23,9 @@ function harness(config) {
       error: (message) => lines.push(['error', message])
     },
     on(event, listener) {
-      assert.equal(event, 'agent/request-error')
-      handler = listener
+      listeners.set(event, listener)
       return () => {
-        handler = undefined
+        if (listeners.get(event) === listener) listeners.delete(event)
       }
     }
   }
@@ -42,7 +42,10 @@ function harness(config) {
     agent,
     dispose,
     get handler() {
-      return handler
+      return listeners.get('agent/request-error')
+    },
+    emitDisposed(target) {
+      return listeners.get('agent/disposed')?.({ agent: target })
     }
   }
 }
@@ -211,4 +214,55 @@ void test('config normalization clamps and defaults', () => {
   const zero = normalizeConfig({ maxRetries: 0, initialDelayMs: 500, maxDelayMs: 100 })
   assert.equal(zero.maxRetries, 0)
   assert.equal(zero.maxDelayMs, 500)
+})
+
+void test('subagent can retry same step but skips auto-continuation', async () => {
+  const mounted = harness({ initialDelayMs: 0, maxRetries: 1 })
+  const followups = []
+  const sub = {
+    id: 'sub-1',
+    session: { header: { origin: 'subagent', delegationDepth: 1 } },
+    followup(message) {
+      followups.push(message)
+    }
+  }
+  assert.equal(isSubagent(sub), true)
+  assert.equal(isSubagent(mounted.agent), false)
+  const next = async () => undefined
+  assert.deepEqual(await mounted.handler(payload(sub), next), { kind: 'retry' })
+  assert.equal(await mounted.handler(payload(sub), next), undefined)
+  assert.deepEqual(followups, [])
+  assert.ok(mounted.lines.some(([, line]) => /skipping auto-continuation/.test(line)))
+})
+
+void test('continuation budget resets after a non-consecutive turn and agent/disposed cleans state', async () => {
+  const mounted = harness({ initialDelayMs: 0, maxRetries: 0, maxAutoContinuations: 1 })
+  const next = async () => undefined
+  await mounted.handler(payload(mounted.agent, { turn: 1, step: 1 }), next)
+  await mounted.handler(payload(mounted.agent, { turn: 2, step: 1 }), next)
+  assert.equal(mounted.followups.length, 1)
+
+  // Turn 4 means turn 3 succeeded without refusal, so episode budget resets.
+  await mounted.handler(payload(mounted.agent, { turn: 4, step: 1 }), next)
+  assert.equal(mounted.followups.length, 2)
+
+  // Disposing the agent also clears continuation state.
+  mounted.emitDisposed(mounted.agent)
+  await mounted.handler(payload(mounted.agent, { turn: 5, step: 1 }), next)
+  assert.equal(mounted.followups.length, 3)
+})
+
+void test('provider retryPolicy listing the refusal code suppresses duplicate retries', async () => {
+  const mounted = harness({ initialDelayMs: 0, maxRetries: 2 })
+  const result = await mounted.handler(
+    payload(mounted.agent, { retryPolicy: { retryableCodes: ['CONTENT_REFUSED'] } }),
+    async () => undefined
+  )
+  assert.equal(result, undefined)
+  assert.equal(mounted.followups.length, 1)
+})
+
+void test('mounted log uses failureCode instead of code to avoid log scrubbing', () => {
+  const mounted = harness()
+  assert.ok(mounted.lines.some(([, line]) => /failureCode=CONTENT_REFUSED/.test(line)))
 })

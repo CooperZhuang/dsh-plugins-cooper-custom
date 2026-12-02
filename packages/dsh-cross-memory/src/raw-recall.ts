@@ -193,8 +193,19 @@ export function windowAroundQuote(
 /** Cache of parsed transcripts, keyed by sessions dir + session id. */
 const transcriptCache = new Map<string, { at: number; messages: readonly BackfillMessage[] | undefined }>()
 const CACHE_TTL_MS = 10 * 60_000
+const MAX_TRANSCRIPT_CACHE = 128
 const INDEX_TTL_MS = 60_000
 const indexCache = new Map<string, { at: number; files: Map<string, { file: string; modifiedAt: number }> }>()
+
+function setTranscriptCache(key: string, entry: { at: number; messages: readonly BackfillMessage[] | undefined }): void {
+  if (transcriptCache.has(key)) transcriptCache.delete(key)
+  transcriptCache.set(key, entry)
+  while (transcriptCache.size > MAX_TRANSCRIPT_CACHE) {
+    const oldest = transcriptCache.keys().next().value
+    if (oldest === undefined) break
+    transcriptCache.delete(oldest)
+  }
+}
 
 /** Normalize a log directory name and a session id to the same form. */
 function normalizeSession(id: string): string {
@@ -236,14 +247,14 @@ export async function readTranscript(
   try {
     const log = (await logIndex(sessionsDir, now)).get(normalizeSession(sessionId))
     if (log === undefined) {
-      transcriptCache.set(key, { at: now, messages: undefined })
+      setTranscriptCache(key, { at: now, messages: undefined })
       return undefined
     }
     const parsed = await readSessionLog(log.file, log.modifiedAt)
-    transcriptCache.set(key, { at: now, messages: parsed?.messages })
+    setTranscriptCache(key, { at: now, messages: parsed?.messages })
     return parsed?.messages
   } catch {
-    transcriptCache.set(key, { at: now, messages: undefined })
+    setTranscriptCache(key, { at: now, messages: undefined })
     return undefined
   }
 }
@@ -309,7 +320,7 @@ export async function collectRagExcerpts(
     if (excludeSessionId !== undefined && sessionId === normalizeSession(excludeSessionId)) continue
     const messages = await readTranscript(sessionsDir, sessionId)
     if (messages === undefined) continue
-    for (const chunk of turnChunks(messages)) turns.push({ sessionId, chunk })
+    for (const chunk of turnChunks(messages)) turns.push({ sessionId, chunk: { ...chunk, sessionId } })
   }
   // Document frequency across every turn in this history, so the scorer can tell
   // a word that appears everywhere from a word that names the thing.
@@ -319,8 +330,7 @@ export async function collectRagExcerpts(
   }
   const candidates: { excerpt: RawExcerpt; score: number }[] = []
   for (const item of selectTurnExcerpts(turns.map((turn) => turn.chunk), query, df, { maxExcerpts, maxChars, maxBytes })) {
-    const turn = turns.find((candidate) => candidate.chunk.seq === item.excerpt.seq)
-    candidates.push({ excerpt: { ...item.excerpt, sessionId: turn?.sessionId ?? '' }, score: item.score })
+    candidates.push({ excerpt: item.excerpt, score: item.score })
   }
   // Merge across sessions by score: one conversation that happens to hold several
   // matching turns must not crowd out the conversation that holds the answer.
@@ -343,6 +353,7 @@ export async function collectRagExcerpts(
 
 /** One user turn and the assistant turns that answered it. */
 export interface TurnChunk {
+  readonly sessionId?: string
   readonly seq: number
   readonly text: string
 }
@@ -412,7 +423,7 @@ function selectTurnExcerpts(
   return scored.map((item) => {
     const window = bestWindow(item.turn.text.trim(), queryTokens, maxChars)
     const text = redactSecrets(window.text.trim()).replace(/\s+/gu, ' ').slice(0, maxChars)
-    return { excerpt: { sessionId: '', seq: item.turn.seq, role: 'assistant' as const, text }, score: item.score }
+    return { excerpt: { sessionId: item.turn.sessionId ?? '', seq: item.turn.seq, role: 'assistant' as const, text }, score: item.score }
   }).filter((item) => item.excerpt.text.length >= 24)
 }
 

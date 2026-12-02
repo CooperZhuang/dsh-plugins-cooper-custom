@@ -6,22 +6,28 @@
  * forgets a cold-start request, a rewind that swallows later ones) and the
  * `%V` forms Explorer hands over.
  */
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createConnection, createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { createHub, directoryPath, expectsPage } from '../lib/index.js'
+import { createHub, directoryPath, expectsPage, startHandoffSocket } from '../lib/index.js'
 
 /** A fake SSE response: records frames and can be closed like a socket. */
 function fakeStream() {
   const frames = []
-  return {
+  const stream = {
     frames,
+    ended: false,
     write: (text) => frames.push(text),
+    end: () => {
+      stream.ended = true
+    },
     on: () => {},
   }
+  return stream
 }
 
 test('a published request reaches a subscribed page and the replay window', () => {
@@ -69,12 +75,14 @@ test('the backlog is bounded, keeping the newest requests', () => {
   assert.equal(pending.at(-1).path, 'C:\\p39')
 })
 
-test('closing detaches every follower', () => {
+test('closing detaches and ends every follower', () => {
   const hub = createHub({ now: () => 1000 })
-  hub.subscribe(fakeStream())
+  const stream = fakeStream()
+  hub.subscribe(stream)
   assert.equal(hub.clients(), 1)
   hub.close()
   assert.equal(hub.clients(), 0)
+  assert.equal(stream.ended, true)
 })
 
 test('the sequence is exposed for the hello frame that detects a host restart', () => {
@@ -117,4 +125,43 @@ test('directoryPath accepts the %V forms Explorer passes and rejects the rest', 
   assert.equal(directoryPath(undefined), null)
   assert.equal(directoryPath(file), null)
   assert.equal(directoryPath(join(root, 'missing')), null)
+  assert.equal(directoryPath('.'), null)
+  assert.equal(directoryPath('relative/dir'), null)
+  assert.equal(directoryPath(`${nested}\0evil`), null)
+})
+
+test('startHandoffSocket does not unlink an active socket on EADDRINUSE', async (t) => {
+  if (process.platform === 'win32') return
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-sock-probe-'))
+  const sockPath = join(dir, 'active.sock')
+  const owner = createNetServer((conn) => conn.end('ok'))
+  await new Promise((resolve) => owner.listen(sockPath, resolve))
+  t.after(async () => {
+    await new Promise((resolve) => owner.close(resolve))
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const warnings = []
+  const hub = createHub({ now: () => 1000 })
+  const dispose = startHandoffSocket(
+    { logger: { info() {}, debug() {}, warn: (...args) => warnings.push(args.join(' ')) } },
+    hub,
+    false,
+    sockPath,
+  )
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  dispose()
+  hub.close()
+
+  // The active owner must still be reachable and unchanged.
+  const reply = await new Promise((resolve, reject) => {
+    const client = createConnection(sockPath)
+    let buf = ''
+    client.setEncoding('utf8')
+    client.on('data', (chunk) => { buf += chunk })
+    client.on('end', () => resolve(buf))
+    client.on('error', reject)
+  })
+  assert.equal(reply, 'ok')
+  assert.ok(warnings.some((line) => line.includes('already active')))
 })

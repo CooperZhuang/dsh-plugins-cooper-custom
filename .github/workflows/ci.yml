@@ -28,8 +28,10 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # dsh-cross-memory 的 lib/ 是构建产物（不入库），测试前先构建。
+      # dsh-cross-memory 的 lib/ 是构建产物（不入库），测试前先构建并做类型检查。
       - run: pnpm run build
+
+      - run: pnpm run typecheck
 
       - run: pnpm run test
 

@@ -250,6 +250,8 @@ window.__ModuleLoader__.load({
          * @param files - the non-directory files from the same paste.
          */
         async function resolveAndInsert(root, directories, files) {
+            var hrefBefore = typeof location === 'object' && location !== null ? location.href : '';
+            var activeBefore = typeof document.activeElement !== 'undefined' ? document.activeElement : null;
             var result;
             try {
                 result = await requestPaths(directories);
@@ -258,12 +260,23 @@ window.__ModuleLoader__.load({
                 result = { paths: [], reason: 'host-unreachable' };
             }
             if (result.paths.length === 0) {
-                toast(failureText(result.reason));
+                if (result.reason !== 'http-404')
+                    toast(failureText(result.reason));
                 forwardFiles(root, files);
+                return;
+            }
+            var hrefNow = typeof location === 'object' && location !== null ? location.href : '';
+            if (hrefNow !== hrefBefore) {
+                toast('页面已切换，路径没有插入：' + result.paths.join('、'));
                 return;
             }
             if (!root.isConnected) {
                 toast('输入框已经关闭，路径没有插入：' + result.paths.join('、'));
+                return;
+            }
+            var activeNow = typeof document.activeElement !== 'undefined' ? document.activeElement : null;
+            if (activeBefore !== null && activeNow !== null && activeNow !== activeBefore && !root.contains(activeNow)) {
+                toast('焦点已离开输入框，路径没有插入：' + result.paths.join('、'));
                 return;
             }
             insertText(root, result.paths.join('\n'));
@@ -307,6 +320,13 @@ window.__ModuleLoader__.load({
                 insert: insertText,
                 classify: classifyPayload,
             };
+            ctx.effect(function () {
+                return function () {
+                    if (typeof window !== 'undefined' && '__dshFolderPath' in window) {
+                        delete window.__dshFolderPath;
+                    }
+                };
+            }, 'dsh-folder-path: debug hook');
         }
         return { apply: apply };
     }

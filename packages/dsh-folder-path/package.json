@@ -1,6 +1,6 @@
 {
   "name": "dsh-folder-path",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "DSH 插件：粘贴（复制来的）文件夹时不再尝试上传，而是把它的完整路径作为文本插入输入框（Windows / macOS）。Paste a copied folder and get its full path as text instead of a failed upload (Windows and macOS).",
   "private": false,
   "publishConfig": {
@@ -16,14 +16,14 @@
     "./client": {
       "default": "./lib/client.js"
     },
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
     "lib/index.js",
     "lib/types",
     "lib/client.js",
-    "client",
-    "scripts",
     "cordis.patch.yml",
     "README.md",
     "README_EN.md",
@@ -74,6 +74,9 @@
     "client": {
       "platform": "web"
     }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.5 || ^3.18.6-alpha.1"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",

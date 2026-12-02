@@ -31,6 +31,7 @@
 import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { basename } from 'node:path';
+import z from '@deepseek-ai/schemastery';
 /** Cordis plugin name; the profile row's `id` is independent of it. */
 export const name = 'folder-path';
 /**
@@ -45,6 +46,14 @@ const DEFAULT_TIMEOUT_MS = 5000;
 const MAX_REQUEST_BYTES = 64 * 1024;
 /** Hosts whose clipboard can answer this route. */
 const DESKTOP_PLATFORMS = new Set(['win32', 'darwin']);
+/** The host's config schema, exposed so Settings -> Plugins can inspect defaults. */
+export const Config = z.object({
+    enabled: z.boolean().default(true),
+    timeoutMs: z.number().default(DEFAULT_TIMEOUT_MS),
+    powershell: z.string(),
+    osascript: z.string(),
+    allowNonLoopback: z.boolean().default(false),
+});
 /**
  * Windows PowerShell probe. Emits base64(UTF-8 JSON) on stdout so a Chinese path
  * can never be mangled by the console code page of a redirected Windows
@@ -61,7 +70,8 @@ const WINDOWS_PROBE_SCRIPT = [
     '  $full = [string]$raw',
     '  if ([string]::IsNullOrWhiteSpace($full)) { continue }',
     '  $trimmed = $full.TrimEnd([char]92, [char]47)',
-    '  $name = if ($trimmed.Length -gt 0) { [System.IO.Path]::GetFileName($trimmed) } else { $full }',
+    "  $candidate = if ($trimmed.Length -gt 0) { [System.IO.Path]::GetFileName($trimmed) } else { '' }",
+    '  $name = if ([string]::IsNullOrEmpty($candidate)) { $full } else { $candidate }',
     '  $items += [pscustomobject]@{',
     '    path = $full',
     '    name = $name',
@@ -124,11 +134,16 @@ const DARWIN_PROBE_SCRIPT = [
  * @param config - the profile row's `config` block.
  * @returns nothing; the route is registered once `webServer` appears.
  */
+/** Normalize the clipboard probe timeout, rejecting non-finite or non-positive values. */
+export function resolveTimeoutMs(value) {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) && numeric > 0 ? numeric : DEFAULT_TIMEOUT_MS;
+}
 export function apply(ctx, config = {}) {
     if (config?.enabled === false)
         return;
     const probe = {
-        timeoutMs: Number(config?.timeoutMs) > 0 ? Number(config.timeoutMs) : DEFAULT_TIMEOUT_MS,
+        timeoutMs: resolveTimeoutMs(config?.timeoutMs),
         powershell: firstString(config?.powershell) || firstString(process.env.DSH_FOLDER_PATH_POWERSHELL) || 'powershell.exe',
         osascript: firstString(config?.osascript) || firstString(process.env.DSH_FOLDER_PATH_OSASCRIPT) || '/usr/bin/osascript',
     };
@@ -319,8 +334,7 @@ async function probeWindowsClipboard(probe) {
 async function probeMacClipboard(probe) {
     const stdout = await runProbe(probe.osascript, ['-l', 'JavaScript', '-e', DARWIN_PROBE_SCRIPT], probe.timeoutMs);
     const paths = parseProbePaths(stdout);
-    const entries = [];
-    for (const path of paths) {
+    return Promise.all(paths.map(async (path) => {
         let isDirectory = false;
         try {
             isDirectory = (await stat(path)).isDirectory();
@@ -328,9 +342,8 @@ async function probeMacClipboard(probe) {
         catch {
             isDirectory = false;
         }
-        entries.push({ path, name: basename(path), isDirectory });
-    }
-    return entries;
+        return { path, name: basename(path), isDirectory };
+    }));
 }
 /**
  * Read a JSON request body.

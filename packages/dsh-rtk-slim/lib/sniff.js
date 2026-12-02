@@ -19,10 +19,28 @@ const BARE_LINE = /^\S+$/;
  * @param re - pattern to count (compiled global).
  * @returns number of matching lines.
  */
-function countLines(text, re) {
-    const global = new RegExp(re.source, 'gm');
-    const found = text.match(global);
-    return found === null ? 0 : found.length;
+const SNIFF_SAMPLE_CHARS = 64 * 1024;
+function sampleOf(text) {
+    return text.length <= SNIFF_SAMPLE_CHARS ? text : text.slice(0, SNIFF_SAMPLE_CHARS);
+}
+function countLines(text, re, target = Number.POSITIVE_INFINITY) {
+    const sample = sampleOf(text);
+    let count = 0;
+    let start = 0;
+    while (start <= sample.length) {
+        const nl = sample.indexOf('\n', start);
+        const end = nl === -1 ? sample.length : nl;
+        const line = sample.slice(start, end);
+        if (re.test(line)) {
+            count += 1;
+            if (count >= target)
+                return count;
+        }
+        if (nl === -1)
+            break;
+        start = nl + 1;
+    }
+    return count;
 }
 /** Ordered families; first match wins. */
 export const FAMILIES = [
@@ -39,18 +57,18 @@ export const FAMILIES = [
     {
         id: 'git-log',
         filter: 'git-log',
-        test: (text) => countLines(text, GIT_ONELINE) >= 5 || GIT_COMMIT.test(text),
+        test: (text) => countLines(text, GIT_ONELINE, 5) >= 5 || GIT_COMMIT.test(sampleOf(text)),
     },
     {
         id: 'grep',
         filter: 'grep',
-        test: (text) => countLines(text, GREP_LINE) >= 5,
+        test: (text) => countLines(text, GREP_LINE, 5) >= 5,
     },
     {
         id: 'find',
         filter: 'find',
         test: (text) => {
-            const bare = text.split('\n').filter((line) => BARE_LINE.test(line));
+            const bare = sampleOf(text).split('\n').filter((line) => BARE_LINE.test(line));
             if (bare.length < 10)
                 return false;
             return bare.every((line) => line.includes('/')) && bare.every((line) => !line.includes(':'));

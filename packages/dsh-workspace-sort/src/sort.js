@@ -38,14 +38,30 @@
  * @param paths - absolute directories of every registered Workspace.
  * @returns the ancestor's registered path, or `undefined` for a root.
  */
+function normalizePathForMatch(p) {
+  let out = p.replace(/\\/gu, '/')
+  if (/^[A-Za-z]:\//u.test(out)) out = out[0].toLowerCase() + out.slice(1)
+  if (out.length > 1 && out !== '/' && !/^[a-z]:\/$/u.test(out)) {
+    out = out.replace(/\/+$/u, '')
+  }
+  return out
+}
+
 export function owningParent(path, paths) {
   if (typeof path !== 'string' || path.length === 0) return undefined
+  const normPath = normalizePathForMatch(path)
   let best
+  let bestLen = -1
   for (const candidate of paths) {
-    if (typeof candidate !== 'string' || candidate === path) continue
-    const prefix = candidate.endsWith('/') ? candidate : `${candidate}/`
-    if (!path.startsWith(prefix)) continue
-    if (best === undefined || candidate.length > best.length) best = candidate
+    if (typeof candidate !== 'string' || candidate.length === 0) continue
+    const normCand = normalizePathForMatch(candidate)
+    if (normCand === normPath) continue
+    const prefix = normCand.endsWith('/') ? normCand : `${normCand}/`
+    if (!normPath.startsWith(prefix)) continue
+    if (normCand.length > bestLen) {
+      best = candidate
+      bestLen = normCand.length
+    }
   }
   return best
 }

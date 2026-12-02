@@ -27,14 +27,46 @@ export interface SplitMarkers {
  */
 export function splitTailMarkers(text: string): SplitMarkers {
   if (text.length === 0) return { body: '', tail: '' }
-  const lines = text.split('\n')
-  let cut = lines.length
-  // The promoted-to-background shape is "<marker>\n<guidance>"; consume the
-  // guidance only when a real marker sits directly above it.
-  if (cut > 1 && lines[cut - 1].startsWith(BACKGROUND_GUIDANCE) && MARKER.test(lines[cut - 2])) cut -= 1
-  while (cut > 0 && MARKER.test(lines[cut - 1])) cut -= 1
-  if (cut === lines.length) return { body: text, tail: '' }
-  return { body: lines.slice(0, cut).join('\n'), tail: lines.slice(cut).join('\n') }
+  // Scan backwards from the end so multi-MB outputs are not split into arrays.
+  let end = text.length
+  while (end > 0 && text[end - 1] === '\n') end -= 1
+  if (end === 0) return { body: text, tail: '' }
+
+  const tailLines: string[] = []
+  let pos = end
+  const popLine = (): { line: string; prevEnd: number } | undefined => {
+    if (pos <= 0) return undefined
+    const nl = text.lastIndexOf('\n', pos - 1)
+    const lineStart = nl === -1 ? 0 : nl + 1
+    return { line: text.slice(lineStart, pos), prevEnd: nl }
+  }
+
+  const last = popLine()
+  if (last === undefined) return { body: text, tail: '' }
+
+  let consumedGuidance = false
+  if (last.line.startsWith(BACKGROUND_GUIDANCE) && last.prevEnd > 0) {
+    const prevNl = text.lastIndexOf('\n', last.prevEnd - 1)
+    const prevLine = text.slice(prevNl === -1 ? 0 : prevNl + 1, last.prevEnd)
+    if (MARKER.test(prevLine)) {
+      tailLines.unshift(last.line)
+      pos = last.prevEnd
+      consumedGuidance = true
+    }
+  }
+
+  while (pos > 0) {
+    const cur = popLine()
+    if (cur === undefined || !MARKER.test(cur.line)) break
+    tailLines.unshift(cur.line)
+    pos = cur.prevEnd
+  }
+
+  if (tailLines.length === 0 && !consumedGuidance) return { body: text, tail: '' }
+  const body = pos <= 0 ? '' : text.slice(0, pos)
+  const trailingNewlines = text.slice(end)
+  const tail = `${tailLines.join('\n')}${trailingNewlines}`
+  return { body, tail }
 }
 
 /**

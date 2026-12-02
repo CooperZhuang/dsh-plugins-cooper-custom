@@ -8,7 +8,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { handleMcpRequest } from '../mcp.js'
+import { handleMcpRequest, defaultMcpOptions } from '../mcp.js'
 import type { McpServerOptions } from '../mcp.js'
 import { writePersona } from '../persona.js'
 
@@ -105,4 +105,10 @@ test('MCP server supports initialize, tools/list, persona, write (with redaction
   }, options)
   const projectsText = (projectsRes?.result as { content: { text: string }[] }).content[0]!.text
   assert.match(projectsText, /fake-repo \(1 entries\)/u)
+})
+
+test('defaultMcpOptions keeps dense cache outside memoriesDir', () => {
+  const opts = defaultMcpOptions({ DSH_HOME: '/tmp/fake-dsh' })
+  assert.equal(opts.memoriesDir, '/tmp/fake-dsh/memories')
+  assert.equal(opts.cacheDir, '/tmp/fake-dsh/cache/dsh-cross-memory')
 })

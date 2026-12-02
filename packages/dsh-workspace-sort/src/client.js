@@ -82,8 +82,9 @@ window.__ModuleLoader__.load({
      */
 
     /** Stand-in when the shell did not mount `uiSession` (nothing can be waiting). */
+    const EMPTY_PENDING = new Map()
     const NO_PENDING = Object.freeze({
-      getSnapshot: () => new Map(),
+      getSnapshot: () => EMPTY_PENDING,
       subscribe: () => () => {},
     })
 
@@ -362,6 +363,14 @@ window.__ModuleLoader__.load({
         let busy = false
         /** The Workspace ids of the previous store emission (to see drags apart from add/remove). */
         let knownIds = []
+        /** True while loading initial prefs from the Host, so `prefs.subscribe` doesn't force a pass. */
+        let hydrating = false
+        /** True while `prunePins` updates prefs inside `pass()`, to avoid re-entrant `request(true)`. */
+        let pruningPins = false
+        /** Whether `start()` completed (or confirmed Host unreachable) before pruning persisted pins. */
+        let hydrated = false
+        /** Consecutive `insertBefore` failures; caps infinite retry spam when order cannot be written. */
+        let consecutiveFailures = 0
 
         const prefs = createStore({ ...DEFAULT_PREFS })
         /**
@@ -447,9 +456,17 @@ window.__ModuleLoader__.load({
          * @param workspaceIds - the ids the Host currently reports.
          */
         const prunePins = (workspaceIds) => {
+          if (!hydrated || workspaceIds.length === 0) return
           const pins = prefs.get().pins
           const next = pins.filter((id) => workspaceIds.indexOf(id) !== -1)
-          if (next.length !== pins.length) updatePrefs({ pins: next })
+          if (next.length !== pins.length) {
+            pruningPins = true
+            try {
+              updatePrefs({ pins: next })
+            } finally {
+              pruningPins = false
+            }
+          }
         }
 
         /**
@@ -508,7 +525,7 @@ window.__ModuleLoader__.load({
          */
         const pass = async (manual) => {
           const options = settings.get()
-          if (disposed || options.enabled === false) return false
+          if (disposed || (!manual && options.enabled === false)) return false
           const items = readItems()
           if (items.length < 2) return false
           const byId = readSummaries()
@@ -540,6 +557,7 @@ window.__ModuleLoader__.load({
           if (sameOrder(current, desired)) {
             sorted = true
             manualHold = false
+            consecutiveFailures = 0
             return false
           }
           if (!manual && sorted && manualHold) return false
@@ -547,16 +565,24 @@ window.__ModuleLoader__.load({
           const moves = planMoves(current, desired)
           if (moves.length === 0) {
             sorted = true
+            consecutiveFailures = 0
             return false
           }
           for (const move of moves) {
             // A config change can stop the engine mid-pass; do not keep writing.
-            if (disposed || settings.get().enabled === false) return false
+            if (disposed || (!manual && settings.get().enabled === false)) return false
+            // Re-verify both ids still exist before each await in case a workspace was removed mid-pass.
+            const liveIds = new Set(readItems().map((workspace) => workspace.workspaceId))
+            if (!liveIds.has(move.id) || (move.before !== undefined && !liveIds.has(move.before))) {
+              schedule(SETTLE_MS)
+              return false
+            }
             selfWriteAt = Date.now()
             await ctx.workspaces.insertBefore(move.id, move.before)
           }
           sorted = true
           manualHold = false
+          consecutiveFailures = 0
           report({ current, desired, moves, newest, waiting, manual: manual === true })
           return true
         }
@@ -576,6 +602,7 @@ window.__ModuleLoader__.load({
               if (!wanted) break
             }
           } catch (error) {
+            consecutiveFailures += 1
             warn('reorder failed', error)
           } finally {
             busy = false
@@ -598,7 +625,10 @@ window.__ModuleLoader__.load({
          * @param manual - true for a button press.
          */
         const request = (manual) => {
-          if (manual) forced = true
+          if (manual) {
+            consecutiveFailures = 0
+            forced = true
+          }
           schedule(0)
         }
 
@@ -617,19 +647,27 @@ window.__ModuleLoader__.load({
             const response = await fetch(STATE_ROUTE, { headers: { accept: 'application/json' } })
             body = response.ok ? await response.json() : undefined
           } catch (error) {
+            hydrated = true
             warn('host half unreachable; keeping pins in memory', error)
             return
           }
           if (body === undefined || body === null || body.ok !== true) {
+            hydrated = true
             warn('host half did not answer; keeping pins in memory')
             return
           }
           if (body.prefs !== undefined && body.prefs !== null) {
-            prefs.set(sanitizePrefs(body.prefs))
+            hydrating = true
+            try {
+              prefs.set(sanitizePrefs(body.prefs))
+            } finally {
+              hydrating = false
+            }
             capabilities.set({ persist: true })
           }
+          hydrated = true
           report({ hello: true, options: settings.get() })
-          if (settings.get().enabled && settings.get().initialSort) schedule(0)
+          if (settings.get().enabled && settings.get().initialSort && prefs.get().auto) schedule(0)
         }
 
         // ------------------------------------------------------------ styles
@@ -650,7 +688,7 @@ window.__ModuleLoader__.load({
         ctx.effect(
           () =>
             prefs.subscribe(() => {
-              if (capabilities.get().persist) savePrefs(prefs.get())
+              if (!hydrating && capabilities.get().persist) savePrefs(prefs.get())
             }),
           'dsh-workspace-sort: prefs',
         )
@@ -668,6 +706,7 @@ window.__ModuleLoader__.load({
                 const ids = readItems().map((workspace) => workspace.workspaceId)
                 const membershipChanged = ids.length !== knownIds.length || ids.some((id) => knownIds.indexOf(id) === -1)
                 const orderChanged = !membershipChanged && ids.some((id, index) => id !== knownIds[index])
+                if (membershipChanged) consecutiveFailures = 0
                 if (orderChanged && sorted && Date.now() - selfWriteAt > SELF_WRITE_MS) manualHold = true
                 knownIds = ids
               }),
@@ -679,11 +718,17 @@ window.__ModuleLoader__.load({
               ctx.sessions.list.subscribe(() => {
                 const advanced = noteActivity()
                 if (advanced) manualHold = false
+                if (consecutiveFailures >= 3) return
                 if (advanced || (!sorted && prefs.get().auto)) schedule()
               }),
             )
             // A pin or a rule toggle changes the target order: re-sort at once.
-            offs.push(prefs.subscribe(() => request(true)))
+            offs.push(
+              prefs.subscribe(() => {
+                if (hydrating || pruningPins) return
+                request(true)
+              }),
+            )
             // The authoritative "waiting on you" source. Both entering and
             // leaving the state re-sort; the debounce absorbs a request being
             // replaced by the next one. A waiting Session outranks the user's
@@ -787,11 +832,10 @@ window.__ModuleLoader__.load({
         }
 
         /** The panel: rules, a filter, and every Workspace in Host order. */
-        function Panel() {
+        function PanelContent() {
           const [, tick] = React.useState(0)
           React.useEffect(() => ctx.locale.subscribe(() => tick((n) => n + 1)), [])
           const tr = t()
-          const state = useStore(panel)
           const statePrefs = useStore(prefs)
           const capability = useStore(capabilities)
           const options = useStore(settings)
@@ -800,14 +844,12 @@ window.__ModuleLoader__.load({
           const pendingSnapshot = useSnapshot(ctx.uiSession?.pendingInteractions ?? NO_PENDING)
           const [filter, setFilter] = React.useState('')
           React.useEffect(() => {
-            if (!state.open) return undefined
             const onKey = (event) => {
               if (event.key === 'Escape') panel.set({ open: false })
             }
             window.addEventListener('keydown', onKey)
             return () => window.removeEventListener('keydown', onKey)
-          }, [state.open])
-          if (!state.open) return null
+          }, [])
           const items = Array.isArray(workspaceSnapshot.items) ? workspaceSnapshot.items : []
           const needle = filter.trim().toLowerCase()
           const visible = needle.length === 0
@@ -888,6 +930,13 @@ window.__ModuleLoader__.load({
           )
         }
 
+        /** Gate component: subscribes ONLY to `panel` while closed, preventing background store churn. */
+        function Panel() {
+          const state = useStore(panel)
+          if (!state.open) return null
+          return h(PanelContent, null)
+        }
+
         /**
          * The card on this bundle's page in the Plugins view, and the only entry
          * point to the panel — the sidebar deliberately gets no footer icon.
@@ -896,6 +945,8 @@ window.__ModuleLoader__.load({
          * client stores directly.
          */
         function BundleCard() {
+          const [, tick] = React.useState(0)
+          React.useEffect(() => ctx.locale.subscribe(() => tick((n) => n + 1)), [])
           const tr = t()
           const statePrefs = useStore(prefs)
           const rules = []

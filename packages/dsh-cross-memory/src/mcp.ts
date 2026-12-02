@@ -12,7 +12,7 @@
  * @module dsh-cross-memory/mcp
  */
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, denseScores, rrf } from './dense.js'
@@ -31,6 +31,7 @@ const DEFAULT_PROTOCOL_VERSION = '2024-11-05'
 /** Runtime options for the MCP server. */
 export interface McpServerOptions {
   readonly memoriesDir: string
+  readonly cacheDir?: string
   readonly denseEnabled: boolean
   readonly denseUrl: string
   readonly denseModel: string
@@ -133,11 +134,12 @@ export const MCP_TOOLS = [
 export function defaultMcpOptions(env: NodeJS.ProcessEnv = process.env): McpServerOptions {
   const dshHome = env['DSH_HOME']?.trim() || join(homedir(), '.dsh')
   const memoriesDir = resolve(env['DSH_MEMORIES_DIR']?.trim() || join(dshHome, 'memories'))
+  const cacheDir = resolve(env['DSH_MEMORY_CACHE_DIR']?.trim() || join(dshHome, 'cache', 'dsh-cross-memory'))
   const denseEnv = env['DSH_MEMORY_DENSE']?.trim().toLowerCase()
   const denseEnabled = denseEnv === undefined ? true : !(denseEnv === '0' || denseEnv === 'false' || denseEnv === 'off')
   const denseUrl = env['DSH_MEMORY_DENSE_URL']?.trim() || DEFAULT_DENSE_URL
   const denseModel = env['DSH_MEMORY_DENSE_MODEL']?.trim() || DEFAULT_DENSE_MODEL
-  return { memoriesDir, denseEnabled, denseUrl, denseModel }
+  return { memoriesDir, cacheDir, denseEnabled, denseUrl, denseModel }
 }
 
 /** Resolve a workspace root argument from either `projectRoot` or `projectSlug`. */
@@ -152,7 +154,7 @@ async function resolveProjectRoot(
   if (typeof projectSlugArg === 'string' && projectSlugArg.trim().length > 0) {
     const slug = projectSlugArg.trim()
     const descriptor = await store.readProjectDescriptor(slug)
-    return descriptor?.root ?? join(store.memoriesDir, 'projects', slug)
+    return descriptor?.root
   }
   return undefined
 }
@@ -171,10 +173,11 @@ async function maybeDenseRerank(
 ): Promise<readonly MemoryHit[]> {
   if (!options.denseEnabled || hits.length <= 1 || query.trim().length === 0) return hits.slice(0, limit)
   const pool = hits.slice(0, Math.min(hits.length, 32))
+  const cacheDir = options.cacheDir ?? join(dirname(options.memoriesDir), 'cache', 'dsh-cross-memory')
   const scores = await denseScores(
     pool.map((hit) => hit.entry),
     query,
-    { url: options.denseUrl, model: options.denseModel, cacheDir: join(options.memoriesDir, 'cache') },
+    { url: options.denseUrl, model: options.denseModel, cacheDir },
   )
   if (scores.size === 0) return hits.slice(0, limit)
   const lexical = pool.map((hit) => hit.entry.id)
@@ -321,7 +324,7 @@ export async function handleMcpRequest(
       return ok({
         protocolVersion: requested,
         capabilities: { tools: {} },
-        serverInfo: { name: 'dsh-cross-memory', version: '0.2.12' },
+        serverInfo: { name: 'dsh-cross-memory', version: '0.2.14' },
       })
     }
     case 'notifications/initialized':

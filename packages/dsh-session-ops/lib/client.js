@@ -242,6 +242,8 @@
                         return;
                     if (typeof event.preventDefault === 'function')
                         event.preventDefault();
+                    if (typeof event.stopPropagation === 'function')
+                        event.stopPropagation();
                     finish(false);
                 }
                 dismiss.addEventListener('click', onDismiss);
@@ -256,8 +258,8 @@
                 card.appendChild(bar);
                 overlay.appendChild(card);
                 document.body.appendChild(overlay);
-                if (typeof accept.focus === 'function')
-                    accept.focus();
+                if (typeof dismiss.focus === 'function')
+                    dismiss.focus();
             });
         }
         /** 时间戳 → `MM-DD HH:mm`。 */
@@ -537,14 +539,18 @@
                 }, [sessionId]);
                 const entry = health.entryOf(sessionId);
                 const [openState, setOpenState] = React.useState({ kind: 'idle', message: '' });
+                React.useEffect(() => {
+                    setOpenState({ kind: 'idle', message: '' });
+                }, [sessionId]);
                 // 失败/读取中只给「重试」；有数据时给「打开目录」——刷新按钮对只读面板没有意义。
                 const retryButton = h('button', { type: 'button', style: S.button, onClick: () => void health.refresh(sessionId) }, '重试');
                 const openButton = h('button', {
                     type: 'button',
                     style: S.button,
                     onClick: () => {
+                        const targetId = sessionId;
                         setOpenState({ kind: 'opening', message: '' });
-                        void health.openDir(sessionId).then((result) => {
+                        void health.openDir(targetId).then((result) => {
                             if (result?.ok === true)
                                 setOpenState({ kind: 'opened', message: '已在文件管理器中打开' });
                             else
@@ -613,8 +619,13 @@
                 refresh,
                 start() {
                     void refresh();
-                    if (state.timer === undefined)
-                        state.timer = setInterval(() => void refresh(), 120_000);
+                    if (state.timer === undefined) {
+                        state.timer = setInterval(() => {
+                            if (typeof document !== 'undefined' && document.hidden)
+                                return;
+                            void refresh();
+                        }, 120_000);
+                    }
                 },
                 stop() {
                     if (state.timer !== undefined) {
@@ -677,7 +688,9 @@
                 const [failure, setFailure] = React.useState(undefined);
                 const [result, setResult] = React.useState(undefined);
                 const [showAll, setShowAll] = React.useState(false);
+                const loadSeqRef = React.useRef(0);
                 const load = React.useCallback(async () => {
+                    const seq = ++loadSeqRef.current;
                     setBusy(true);
                     setFailure(undefined);
                     try {
@@ -687,19 +700,31 @@
                             cwdPrefix: cwdPrefix === '' ? undefined : cwdPrefix,
                             limit: 2000,
                         });
+                        if (seq !== loadSeqRef.current)
+                            return;
                         setData(value);
                         setSelected(new Set());
                     }
                     catch (error) {
+                        if (seq !== loadSeqRef.current)
+                            return;
                         setFailure(String(error?.message ?? error));
                     }
                     finally {
-                        setBusy(false);
+                        if (seq === loadSeqRef.current)
+                            setBusy(false);
                     }
                 }, [scope, search, cwdPrefix]);
+                const firstLoadRef = React.useRef(true);
                 React.useEffect(() => {
-                    void load();
-                }, [load]);
+                    if (firstLoadRef.current) {
+                        firstLoadRef.current = false;
+                        void load();
+                        return undefined;
+                    }
+                    const timer = setTimeout(() => void load(), search === '' ? 0 : 250);
+                    return () => clearTimeout(timer);
+                }, [load, search]);
                 const rows = data?.sessions ?? [];
                 const visible = showAll ? rows : rows.slice(0, 200);
                 function toggle(id) {
@@ -1220,8 +1245,16 @@
                 // 注册项的 `inject` 把共享表单的 `{ state, mutate }` 作为 `form` 传进来；命名空间
                 // 不是「Host 在服务的设置命名空间」时快照是 undefined（见 dsh-client-ui-settings
                 // 的 ConfigFormController 与 dsh-client-ui-plugin-manager 的 formFor）。
+                const [, setRevisionTick] = React.useState(0);
                 const form = props.form;
-                const snapshot = form !== undefined && form !== null ? form.state : undefined;
+                React.useEffect(() => {
+                    if (typeof form?.subscribe !== 'function')
+                        return undefined;
+                    return form.subscribe(() => setRevisionTick((n) => n + 1));
+                }, [form]);
+                const snapshot = form !== undefined && form !== null
+                    ? (typeof form.getState === 'function' ? form.getState() : form.state)
+                    : undefined;
                 const writable = snapshot !== undefined && snapshot.writable !== false;
                 if (props.view === 'summary')
                     return h('span', null, SUMMARY);
@@ -1394,7 +1427,9 @@
                 // 因为要等一次请求才知道开关，所以注册是异步的；请求失败时按「不渲染」处理
                 // （安全的那一侧），而不是把按钮露出来。
                 let headerButtonDispose;
+                let headerButtonDisposed = false;
                 ctx.effect(() => () => {
+                    headerButtonDisposed = true;
                     try {
                         headerButtonDispose?.();
                     }
@@ -1405,7 +1440,7 @@
                 void api
                     .call('config', {})
                     .then((config) => {
-                    if (config?.headerDeleteButton !== true)
+                    if (headerButtonDisposed || config?.headerDeleteButton !== true)
                         return;
                     headerButtonDispose = ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
                         name: 'conversation.session.header.utilities',
@@ -1553,6 +1588,10 @@
                     inject: () => ({
                         form: {
                             state: configForm.getSnapshot(),
+                            getState: () => configForm.getSnapshot(),
+                            subscribe: typeof configForm.subscribe === 'function'
+                                ? (listener) => configForm.subscribe(listener)
+                                : undefined,
                             mutate: (ops, revision) => configForm.mutate(ops, revision),
                         },
                     }),
@@ -1886,13 +1925,23 @@
          *   工作区登记（客户端服务优先，回落 Host 路由）。
          * @returns 面板组件。
          */
-        function createPanel(React, api, workspaceTools) {
+        function createPanel(React, api, workspaceTools, sessionsList) {
             const h = React.createElement;
             const { pickDirectory, createWorkspaceAt } = workspaceTools;
             return function SessionMovePanel(props) {
                 const fill = props.fill === true;
                 const useSessions = props.useSessions;
-                const store = typeof useSessions === 'function' ? useSessions((snapshot) => snapshot) : undefined;
+                const storeFromHook = typeof useSessions === 'function' ? useSessions((snapshot) => snapshot) : undefined;
+                const [fallbackStore, setFallbackStore] = React.useState(() => typeof useSessions !== 'function' && typeof sessionsList?.getSnapshot === 'function'
+                    ? sessionsList.getSnapshot()
+                    : undefined);
+                React.useEffect(() => {
+                    if (typeof useSessions === 'function' || typeof sessionsList?.subscribe !== 'function')
+                        return undefined;
+                    setFallbackStore(sessionsList.getSnapshot?.());
+                    return sessionsList.subscribe(() => setFallbackStore(sessionsList.getSnapshot?.()));
+                }, [useSessions]);
+                const store = storeFromHook ?? fallbackStore;
                 const byId = store !== undefined && store !== null ? store.byId : undefined;
                 const [snapshot, setSnapshot] = React.useState(null);
                 const [failure, setFailure] = React.useState(null);
@@ -2240,7 +2289,7 @@
                         throw new Error('Host 没有返回工作区记录');
                     return workspace;
                 };
-                const Panel = createPanel(React, api, { pickDirectory, createWorkspaceAt });
+                const Panel = createPanel(React, api, { pickDirectory, createWorkspaceAt }, ctx.sessions?.list);
                 // 右侧面板服务：右键菜单要借它把搬迁页签打开（与删除半边同一套可选注入）。
                 let sidebarRight;
                 ctx.inject(['sidebarRight'], (injected) => {

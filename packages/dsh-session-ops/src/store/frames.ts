@@ -206,17 +206,35 @@ export function readSessionHeader(
   let header: SessionHeader | undefined
   try {
     const raw = readFileSync(path)
-    const text = log.name.endsWith('.zstd')
-      ? zstdDecompress === undefined
-        ? undefined
-        : zstdDecompress(raw).toString('utf8')
-      : raw.toString('utf8')
+    let text: string | undefined
+    if (log.name.endsWith('.zstd')) {
+      if (zstdDecompress !== undefined) {
+        const scan = scanZstdFrames(raw)
+        if (scan.frames.length > 0) {
+          try {
+            const first = scan.frames[0]
+            text = zstdDecompress(raw.subarray(first.start, first.end)).toString('utf8')
+          } catch {
+            text = undefined
+          }
+        }
+        if (text === undefined) {
+          text = zstdDecompress(raw).toString('utf8')
+        }
+      }
+    } else {
+      text = raw.toString('utf8')
+    }
     if (text !== undefined) {
       const end = text.indexOf('\n')
       header = JSON.parse(end === -1 ? text : text.slice(0, end)) as SessionHeader
     }
   } catch {
     header = undefined
+  }
+  if (cache.size >= 2000) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
   }
   cache.set(key, header)
   return header

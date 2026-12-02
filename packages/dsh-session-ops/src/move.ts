@@ -108,14 +108,13 @@ export function isTrustedRequest(req: HttpRequest, allowHosts: string[]): boolea
   const host = String(req.headers?.host ?? '')
   if (!fromLoopback && !(Array.isArray(allowHosts) && allowHosts.includes(host))) return false
 
-  // 3) 带了 Origin 就必须与请求的 authority 同源。
+  // 3) 带了 Origin 就必须与请求的 authority 同源（包含端口）。
   const origin = req?.headers?.origin
   if (origin === undefined) return true
-  const hostname = hostnameOf(host)
-  if (hostname === undefined) return false
+  if (host.length === 0) return false
   try {
     // 头可能是数组（重复头）；`URL` 的入参本来就是字符串，这里按原语义做一次 ToString。
-    return new URL(String(origin)).hostname === hostname
+    return new URL(String(origin)).host.toLowerCase() === host.toLowerCase()
   } catch {
     return false
   }
@@ -276,7 +275,6 @@ function createMover(ctx: MoveContext, config: SessionOpsConfig, log: LogFn): Mo
   const persistence = ctx.sessionPersistence
   const registry = ctx.workspaceRegistry
   const sessionStore = ctx.get('sessions')
-  const agents = ctx.get('agents')
 
   const rootOf = (): string => {
     if (typeof config.root === 'string' && config.root.length > 0) return config.root
@@ -289,7 +287,7 @@ function createMover(ctx: MoveContext, config: SessionOpsConfig, log: LogFn): Mo
   // 下面这几个查询都来自 `lib/store/registry.js`（与删除半边共用一份）：
   // 服务挂在哪、id 怎么比、状态叫什么，规则只写在一个地方。
   const residentIds = () => residentSessionIds(sessionStore)
-  const runningOf = (id: string) => agentSessionStatus(agents, id)
+  const runningOf = (id: string) => agentSessionStatus(ctx.get('agents'), id)
   const writersOf = () => sessionWriteHandles(persistence)
   const ownerOf = (sessionId: string) => workspaceOwningSession(registry.list(), sessionId)
   const resolveWorkspace = (key: unknown) => findWorkspace(registry.list(), key)
@@ -506,26 +504,40 @@ function createMover(ctx: MoveContext, config: SessionOpsConfig, log: LogFn): Mo
       return report
     }
 
-    // 1) 落盘：日志搬家 + header cwd 改写。
+    // 1) 落盘前先 flush 活跃写入句柄，免得 applyPlan 删掉源目录后 flush 撞上 ENOENT。
+    const writers = writersOf()
+    const preHandle = writers?.get(sessionId)
+    let preFlushError: string | undefined
+    if (preHandle !== undefined && preHandle !== null && typeof preHandle.flush === 'function') {
+      try {
+        await preHandle.flush()
+      } catch (error) {
+        preFlushError = messageOf(error)
+      }
+    }
+
+    // 2) 落盘：日志搬家 + header cwd 改写。
     const storage = applyPlan(plan)
     report.storage = storage
     if (storage.ok !== true) {
       throw new Error(`the log was moved to ${plan.targetPath} but the rewritten header did not verify: ${JSON.stringify(storage.verifiedHeader)}`)
     }
 
-    // 2) 内存态：让"以后继续写"落到新位置。
+    // 3) 内存态：让"以后继续写"落到新位置。
     //    写入句柄每次 append 都从自己的 header 重新推 logPath（appendLines → logPath(meta.cwd)），
     //    所以改写 handle.header 就够了；会话对象自身的 header 也同步，供工具解析 cwd；
     //    注册表里的头部缓存也要一起改。三处都在 `lib/store/registry.js`。
     const redirect = await redirectSessionWriters({
-      writers: writersOf(),
+      writers,
       sessions: sessionStore,
       registry,
       sessionId,
       cwd: targetPath,
+      skipFlush: true,
     })
     const live = redirect.liveSession
-    if (redirect.flushError !== undefined) report.handleFlushError = redirect.flushError
+    if (preFlushError !== undefined) report.handleFlushError = preFlushError
+    else if (redirect.flushError !== undefined) report.handleFlushError = redirect.flushError
     if (redirect.writeHandleRedirected) report.writeHandleRedirected = true
     if (redirect.liveHeaderUpdated) report.liveHeaderUpdated = true
     if (redirect.registryHeaderCacheUpdated) report.registryHeaderCacheUpdated = true
@@ -1163,19 +1175,31 @@ export async function sweepForkChildrenOnBoot(
     report.skipped = 'listing-failed'
     return report
   }
-  for (const snapshot of Array.isArray(snapshots) ? snapshots : []) {
+  const forkSnapshots = (Array.isArray(snapshots) ? snapshots : []).filter((snapshot) => {
     const header = snapshot?.header
     const sessionId = String(header?.id ?? snapshot?.id ?? '')
-    if (sessionId.length === 0) continue
-    if (!isForkChild(header)) continue
-    report.checked += 1
-    try {
-      const wasAccounted = repairer.ownerOf(sessionId) !== undefined
-      await repairer.repair(sessionId, header, 'boot-sweep')
-      if (!wasAccounted && repairer.ownerOf(sessionId) !== undefined) report.attached += 1
-    } catch (error) {
-      log('warn', `membership sweep: ${sessionId} failed: ${messageOf(error)}`)
+    return sessionId.length > 0 && isForkChild(header)
+  })
+  report.checked = forkSnapshots.length
+  const failed = new Set<string>()
+  for (let pass = 0; pass < 5; pass += 1) {
+    let progress = false
+    for (const snapshot of forkSnapshots) {
+      const header = snapshot?.header
+      const sessionId = String(header?.id ?? snapshot?.id ?? '')
+      if (failed.has(sessionId) || repairer.ownerOf(sessionId) !== undefined) continue
+      try {
+        await repairer.repair(sessionId, header, 'boot-sweep')
+        if (repairer.ownerOf(sessionId) !== undefined) {
+          report.attached += 1
+          progress = true
+        }
+      } catch (error) {
+        failed.add(sessionId)
+        log('warn', `membership sweep: ${sessionId} failed: ${messageOf(error)}`)
+      }
     }
+    if (!progress) break
   }
   if (report.attached > 0) log('info', `membership sweep: re-attached ${report.attached} of ${report.checked} fork child(ren) that had lost workspace accounting`)
   return report

@@ -34,7 +34,7 @@ const FIELDS = [
   {
     field: 'maxSummaryBytes', kind: 'number', min: 0, step: 256,
     label: { zh: '摘要字节上限', en: 'Summary byte budget' },
-    hint: { zh: '一次会话注入的记忆摘要最大字节数，默认 4096；0 表示关闭注入。', en: 'Bytes of memory summary injected once per conversation, default 4096. 0 disables injection.' },
+    hint: { zh: '一次会话注入的记忆摘要最大字节数，默认 8192；0 表示关闭注入。', en: 'Bytes of memory summary injected once per conversation, default 8192. 0 disables injection.' },
   },
   {
     field: 'maxSummaryEntries', kind: 'number', min: 1, step: 1,
@@ -69,7 +69,7 @@ const FIELDS = [
   {
     field: 'recallMinScore', kind: 'number', min: 0, step: 1,
     label: { zh: '按需注入的相关度下限', en: 'Recall relevance floor' },
-    hint: { zh: '补注需要达到的相关度分数，是一个"更严/更松"的旋钮。真正的精度由下面「补注所需命中词数」把关：中文提问共享两个词大约得 9–12 分，所以默认 9；只共用「日志」这类一个常见词大约 8 分，因此单靠相关度是拦不住的。', en: 'Relevance a memory must reach to be injected on demand. This is a strictness knob; precision comes from the strong-term requirement below. A Chinese paraphrase sharing two bigrams scores about 9-12, and one shared common word about 8, which is why the default sits at 9.' },
+    hint: { zh: '补注需要达到的相关度分数，是一个"更严/更松"的旋钮。真正的精度由下面「补注所需命中词数」把关：中文提问共享两个词大约得 9–12 分，默认 6；只共用「日志」这类一个常见词大约 8 分，因此单靠相关度是拦不住的。', en: 'Relevance a memory must reach to be injected on demand. This is a strictness knob; precision comes from the strong-term requirement below. A Chinese paraphrase sharing two bigrams scores about 9-12, and one shared common word about 8; default is 6.' },
   },
   {
     field: 'recallMaxPerConversation', kind: 'number', min: 0, step: 1,
@@ -99,7 +99,7 @@ const FIELDS = [
   {
     field: 'ragRecall', kind: 'boolean',
     label: { zh: '全量会话原文检索', en: 'Full-history raw retrieval' },
-    hint: { zh: '把「补注带原始会话片段」的来源从「记忆来源会话」扩大到本机全部历史会话：按词法给每段原文打分，取最像的几条注入。零模型调用、只读本机日志。默认关闭，因为它会打开更多 session 日志。', en: 'Widens the raw channel from the memories\' source sessions to every persisted session: scores each passage lexically and injects the best few. Local-only, no model call. Off by default because it opens more session logs.' },
+    hint: { zh: '把「补注带原始会话片段」的来源从「记忆来源会话」扩大到本机全部历史会话：按词法给每段原文打分，取最像的几条注入。零模型调用、只读本机日志。默认开启（若需减少本地日志读取可关闭）。', en: 'Widens the raw channel from the memories\' source sessions to every persisted session: scores each passage lexically and injects the best few. Local-only, no model call. On by default; turn off to avoid scanning local session logs.' },
   },
   {
     field: 'ragRecallBytes', kind: 'number', min: 0, step: 100,

@@ -31,7 +31,7 @@ profile 的 `cordis.patch.yml` 里 `refusal-guard` 这一行。行级 `config` �
 
 每个决定写一行 `[refusal-guard]` 前缀的日志，插件自己的历史在宿主日志里可查：
 
-- `mounted pid=… code=… retries=… continuations=…`
+- `mounted pid=… failureCode=… retries=… continuations=…`
 - `<会话>:<轮>:<步> CONTENT_REFUSED refused; retry 1/2 in 800ms`
 - `<会话>:<轮>:<步> CONTENT_REFUSED refused after 2 retries; queued auto-continuation 1/2 — it opens the next turn`
 

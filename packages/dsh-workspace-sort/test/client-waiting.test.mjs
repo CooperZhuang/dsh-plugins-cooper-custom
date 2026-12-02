@@ -267,3 +267,41 @@ test('re-enabling the live config re-runs a pass', async () => {
     mounted.dispose()
   }
 })
+
+test('initialSort:false is respected even when Host returns persisted prefs', async () => {
+  const plugin = loadPlugin()
+  const calls = []
+  const items = [workspace('b'), workspace('a')]
+  const byId = summaries([['a', 100], ['b', 300]])
+  const workspacesList = store({ items })
+  const sessionsList = store({ byId })
+  const savedFetch = globalThis.fetch
+  const savedDoc = globalThis.document
+  globalThis.document = makeDocument()
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/api/state')) {
+      return { ok: true, json: async () => ({ ok: true, prefs: { auto: true, runningFirst: false, pins: [] } }) }
+    }
+    return { ok: true, json: async () => ({ ok: true }) }
+  }
+  const disposers = []
+  const ctx = {
+    effect(fn) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') disposers.push(cleanup)
+    },
+    locale: { register: () => () => {}, bind: () => (k) => k, subscribe: () => () => {} },
+    slots: { inject: () => () => {}, register: () => () => {} },
+    workspaces: { list: workspacesList, insertBefore: async (id, before) => calls.push({ id, before }) },
+    sessions: { list: sessionsList },
+  }
+  try {
+    plugin.apply(ctx, { enabled: true, aggregate: true, initialSort: false })
+    await new Promise((r) => setTimeout(r, 150))
+    assert.deepEqual(calls, [], 'hydrating prefs from /api/state must not trigger an initial sort when initialSort is false')
+  } finally {
+    for (const d of disposers) d()
+    globalThis.fetch = savedFetch
+    globalThis.document = savedDoc
+  }
+})

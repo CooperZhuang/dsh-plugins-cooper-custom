@@ -41,6 +41,7 @@ import { execFile } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
@@ -98,6 +99,7 @@ export type ReadDirFn = (
 /** What an SSE follower must offer the hub; a `ServerResponse` does. */
 export interface EventStream {
   write(text: string): unknown
+  end?(): unknown
   on(event: string, listener: () => void): unknown
 }
 
@@ -110,11 +112,10 @@ export type WebAuthPolicy = 'anonymous' | 'required' | 'deny'
 /**
  * The exact-route row this plugin registers.
  *
- * Every route here is a loopback-fenced callback for this machine's own
- * launcher scripts (Finder/Explorer, macOS `open` helper) rather than a page
- * fetch, so each one declares `auth: 'anonymous'`: DSH 0.2.2-rc.2 made
- * `required` the default and the TCP launchers have no cookie to present
- * (`401`). The handlers keep their own loopback + same-origin fences.
+ * The launcher callbacks (`/open`, `/status`) declare `auth: 'anonymous'`
+ * because external Finder/Explorer scripts have no browser session cookie.
+ * Browser-only endpoints (`/events`, `/apps`, `/open-with`, `/open-session`)
+ * omit `auth` so DSH 0.2.2-rc.2+'s default `'required'` cookie gate stays active.
  */
 export interface ExactRoute {
   kind: 'exact'
@@ -606,7 +607,6 @@ export function apply(ctx: HostContext, rawConfig: unknown = {}): void {
         host.webServer.register({
           kind: 'exact',
           path: ROUTE_EVENTS,
-          auth: 'anonymous',
           handler: createEventsHandler(ctx, hub, allowNonLoopback),
         }),
       'dsh-open-in-dsh: events route',
@@ -626,7 +626,6 @@ export function apply(ctx: HostContext, rawConfig: unknown = {}): void {
         host.webServer.register({
           kind: 'exact',
           path: ROUTE_APPS,
-          auth: 'anonymous',
           handler: createAppsHandler(allowNonLoopback),
         }),
       'dsh-open-in-dsh: apps route',
@@ -636,7 +635,6 @@ export function apply(ctx: HostContext, rawConfig: unknown = {}): void {
         host.webServer.register({
           kind: 'exact',
           path: ROUTE_OPEN_WITH,
-          auth: 'anonymous',
           handler: createOpenWithHandler(ctx, allowNonLoopback),
         }),
       'dsh-open-in-dsh: open-with route',
@@ -646,7 +644,6 @@ export function apply(ctx: HostContext, rawConfig: unknown = {}): void {
         host.webServer.register({
           kind: 'exact',
           path: ROUTE_OPEN_SESSION,
-          auth: 'anonymous',
           handler: createOpenSessionHandler(ctx, allowNonLoopback, {
             resolveCwd: (sessionId) =>
               resolveSessionCwd(sessionId, { live: createLiveCwdReader(ctx) }),
@@ -687,8 +684,8 @@ export function createHub(options: HubOptions = {}): Hub {
     : DEFAULT_BACKLOG_TTL_MS
   const now = typeof options.now === 'function' ? options.now : () => Date.now()
 
-  /** Live `text/event-stream` responses, each one an open DSH page. */
-  const streams = new Set<EventStream>()
+  /** Live `text/event-stream` responses with their heartbeat/detach disposers. */
+  const streams = new Map<EventStream, () => void>()
   /** Newest-last request rows, bounded and time-filtered on read. */
   const backlog: RequestEntry[] = []
   /** When a page last attached or detached; 0 until the first one ever. */
@@ -707,7 +704,7 @@ export function createHub(options: HubOptions = {}): Hub {
     while (backlog.length > MAX_BACKLOG) backlog.shift()
 
     const frame = sseFrame('request', entry)
-    for (const stream of streams) write(stream, frame)
+    for (const stream of streams.keys()) write(stream, frame)
     return entry
   }
 
@@ -728,7 +725,6 @@ export function createHub(options: HubOptions = {}): Hub {
    * @returns a disposer that detaches and stops the heartbeat.
    */
   function subscribe(response: EventStream): () => void {
-    streams.add(response)
     lastSeenAt = now()
     const beat = setInterval(() => write(response, ': ping\n\n'), HEARTBEAT_MS)
     if (typeof beat.unref === 'function') beat.unref()
@@ -741,6 +737,7 @@ export function createHub(options: HubOptions = {}): Hub {
       streams.delete(response)
       lastSeenAt = now()
     }
+    streams.set(response, stop)
     response.on('close', stop)
     response.on('error', stop)
     return stop
@@ -753,7 +750,12 @@ export function createHub(options: HubOptions = {}): Hub {
 
   /** Drop every follower; called when the plugin unloads. */
   function close(): void {
-    for (const stream of streams) write(stream, '')
+    for (const [stream, stop] of Array.from(streams.entries())) {
+      stop()
+      try {
+        stream.end?.()
+      } catch {}
+    }
     streams.clear()
   }
 
@@ -803,7 +805,7 @@ export function expectsPage(hub: Hub, now: number = Date.now()): boolean {
  * @param socketPath - absolute socket path; empty disables the transport.
  * @returns disposer that closes the server and removes the socket file.
  */
-function startHandoffSocket(
+export function startHandoffSocket(
   ctx: HostContext,
   hub: Hub,
   allowNonLoopback: boolean,
@@ -811,6 +813,7 @@ function startHandoffSocket(
 ): () => void {
   const path = typeof socketPath === 'string' ? socketPath.trim() : ''
   if (path === '') return () => {}
+  if (process.platform === 'win32' && path === DEFAULT_SOCKET_PATH) return () => {}
   if (!isAbsolute(path)) {
     ctx.logger?.warn?.('dsh-open-in-dsh: socketPath is not absolute, handoff socket disabled: %s', path)
     return () => {}
@@ -842,21 +845,41 @@ function startHandoffSocket(
 
   let closed = false
   let replaced = false
+  let listening = false
   server.on('error', (error: NodeJS.ErrnoException) => {
     if (closed) return
-    // A crashed host leaves the file behind. A live one never lets us bind, so
-    // the stale file is safe to replace exactly once.
+    // Probe before unlinking: only a stale dead socket file may be replaced.
     if (error?.code === 'EADDRINUSE' && !replaced) {
-      replaced = true
-      try {
-        unlinkSync(path)
-      } catch {}
-      server.listen(path)
+      const probe = createConnection(path)
+      let handled = false
+      probe.once('connect', () => {
+        if (handled) return
+        handled = true
+        probe.destroy()
+        if (closed) return
+        ctx.logger?.warn?.('dsh-open-in-dsh: handoff socket already active (%s)', path)
+      })
+      probe.once('error', (probeError: NodeJS.ErrnoException) => {
+        if (handled) return
+        handled = true
+        probe.destroy()
+        if (closed) return
+        if (probeError?.code === 'ECONNREFUSED' || probeError?.code === 'ENOENT') {
+          replaced = true
+          try {
+            unlinkSync(path)
+          } catch {}
+          if (!closed) server.listen(path)
+          return
+        }
+        ctx.logger?.warn?.('dsh-open-in-dsh: handoff socket failed (%s): %s', path, messageOf(probeError))
+      })
       return
     }
     ctx.logger?.warn?.('dsh-open-in-dsh: handoff socket failed (%s): %s', path, messageOf(error))
   })
   server.on('listening', () => {
+    listening = true
     try {
       // The file mode is the access policy: only this user may hand paths over.
       chmodSync(path, 0o600)
@@ -878,9 +901,11 @@ function startHandoffSocket(
     try {
       server.close()
     } catch {}
-    try {
-      unlinkSync(path)
-    } catch {}
+    if (listening) {
+      try {
+        unlinkSync(path)
+      } catch {}
+    }
   }
 }
 
@@ -1430,9 +1455,11 @@ function write(stream: EventStream, text: string): void {
  */
 export function directoryPath(value: unknown): string | null {
   if (typeof value !== 'string') return null
+  if (value.includes('\0')) return null
   let text = value.trim().replace(/^"|"$/g, '')
   if (text === '') return null
   if (/^[A-Za-z]:$/.test(text)) text = `${text}\\`
+  if (!isAbsolute(text) && !/^[A-Za-z]:[\\/]/.test(text)) return null
   if (text.length > 3) text = text.replace(/[\\/]+$/, '')
   try {
     if (!statSync(text).isDirectory()) return null

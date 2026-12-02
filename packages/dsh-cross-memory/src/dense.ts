@@ -15,8 +15,8 @@
  *
  * @module dsh-cross-memory/dense
  */
-import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { MemoryEntry } from './types.js'
 
@@ -34,6 +34,8 @@ export interface DenseOptions {
   readonly model: string
   /** Directory holding the JSON vector cache. */
   readonly cacheDir: string
+  /** Optional HTTP request timeout in milliseconds (default 5000). */
+  readonly timeoutMs?: number
 }
 
 /** The searchable text of one entry, the same fields the lexical index reads. */
@@ -72,8 +74,14 @@ function normalize(vector: Float32Array): Float32Array {
   return out
 }
 
+function isConnRefused(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const record = error as { code?: unknown; cause?: { code?: unknown } }
+  return record.code === 'ECONNREFUSED' || record.cause?.code === 'ECONNREFUSED'
+}
+
 /** One embedding call, retried twice: ollama drops the first request after idle. */
-async function callService(url: string, model: string, texts: readonly string[]): Promise<Float32Array[]> {
+async function callService(url: string, model: string, texts: readonly string[], timeoutMs = 5_000): Promise<Float32Array[]> {
   const endpoint = `${url.replace(/\/+$/u, '')}/api/embed`
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
@@ -81,6 +89,7 @@ async function callService(url: string, model: string, texts: readonly string[])
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model, input: texts }),
+        signal: AbortSignal.timeout(timeoutMs),
       })
       if (!response.ok) throw new Error(`embedding service ${response.status}: ${await response.text()}`)
       const payload: unknown = await response.json()
@@ -90,7 +99,7 @@ async function callService(url: string, model: string, texts: readonly string[])
       }
       return vectors.map((vector) => normalize(Float32Array.from(vector)))
     } catch (error) {
-      if (attempt === 2) throw error
+      if (attempt === 2 || isConnRefused(error)) throw error
       await new Promise((resolve) => setTimeout(resolve, 600))
     }
   }
@@ -101,42 +110,69 @@ async function callService(url: string, model: string, texts: readonly string[])
  * Embed texts, reusing the on-disk cache.
  *
  * Failures propagate: the caller decides whether to fall back. The cache is
- * written only after every batch succeeded, so a partial run never poisons it.
+ * written atomically only after every batch succeeded, so a partial run never
+ * poisons it. Ephemeral texts (like one-off queries) can pass `persistCount`
+ * to avoid bloating the on-disk cache with unshared query vectors.
  *
  * @param texts - texts to embed, in order.
  * @param options - service location, model, and cache directory.
+ * @param persistCount - how many leading items belong in the persistent cache (defaults to all).
  * @returns one unit vector per text.
  */
-export async function embed(texts: readonly string[], options: DenseOptions): Promise<Float32Array[]> {
+export async function embed(
+  texts: readonly string[],
+  options: DenseOptions,
+  persistCount = texts.length,
+): Promise<Float32Array[]> {
   const path = `${options.cacheDir}/dense-${options.model.replace(/[^a-z0-9._-]/giu, '_')}.json`
   let cache: CacheFile = { model: options.model, vectors: {} }
   try {
     const parsed = JSON.parse(await readFile(path, 'utf8')) as CacheFile
-    if (parsed.model === options.model && typeof parsed.vectors === 'object') cache = parsed
+    if (parsed.model === options.model && typeof parsed.vectors === 'object' && parsed.vectors !== null) cache = parsed
   } catch {
     cache = { model: options.model, vectors: {} }
   }
-  const missing: { key: string; text: string }[] = []
+  const missing: { key: string; text: string; persist: boolean }[] = []
+  const ephemeral = new Map<string, string>()
   const seen = new Set<string>()
-  for (const text of texts) {
+  for (let index = 0; index < texts.length; index += 1) {
+    const text = texts[index]!
     const key = hashOf(text)
     if (cache.vectors[key] !== undefined || seen.has(key)) continue
     seen.add(key)
-    missing.push({ key, text })
+    missing.push({ key, text, persist: index < persistCount })
   }
   const BATCH = 16
+  let persistedNew = false
   for (let start = 0; start < missing.length; start += BATCH) {
     const batch = missing.slice(start, start + BATCH)
-    const vectors = await callService(options.url, options.model, batch.map((item) => item.text))
+    const vectors = await callService(options.url, options.model, batch.map((item) => item.text), options.timeoutMs)
     for (let index = 0; index < batch.length; index += 1) {
-      cache.vectors[batch[index]!.key] = encode(vectors[index]!)
+      const encoded = encode(vectors[index]!)
+      const item = batch[index]!
+      if (item.persist) {
+        cache.vectors[item.key] = encoded
+        persistedNew = true
+      } else {
+        ephemeral.set(item.key, encoded)
+      }
     }
   }
-  if (missing.length > 0) {
+  if (persistedNew) {
     await mkdir(dirname(path), { recursive: true })
-    await writeFile(path, JSON.stringify(cache))
+    const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await writeFile(tmp, JSON.stringify(cache))
+      await rename(tmp, path)
+    } catch (error) {
+      await unlink(tmp).catch(() => undefined)
+      throw error
+    }
   }
-  return texts.map((text) => decode(cache.vectors[hashOf(text)] ?? ''))
+  return texts.map((text) => {
+    const key = hashOf(text)
+    return decode(cache.vectors[key] ?? ephemeral.get(key) ?? '')
+  })
 }
 
 /**
@@ -164,7 +200,7 @@ export async function denseScores(entries: readonly MemoryEntry[], query: string
   const scores = new Map<string, number>()
   if (entries.length === 0 || query.trim().length === 0) return scores
   try {
-    const vectors = await embed([...entries.map(documentText), query], options)
+    const vectors = await embed([...entries.map(documentText), query], options, entries.length)
     const queryVector = vectors[vectors.length - 1]!
     if (queryVector.length === 0) return scores
     for (let index = 0; index < entries.length; index += 1) {

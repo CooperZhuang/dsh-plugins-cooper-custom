@@ -88,6 +88,8 @@ test('machine state is kept out of the repository', async () => {
   await mkdir(join(base, 'entries'), { recursive: true })
   await writeFile(join(base, 'state.db'), 'binary')
   await writeFile(join(base, 'index.json'), '{}')
+  await mkdir(join(base, 'cache'), { recursive: true })
+  await writeFile(join(base, 'cache', 'dense-test.json'), '{}')
   await writeFile(join(base, 'entries', 'one.md'), entryText('one', 'kept', '2026-02-01T00:00:00.000Z'))
   const sync = new MemorySync({ memoriesDir: base, remote: '', intervalMs: 0, debounceMs: 0, gitTimeoutMs: 20_000, networkTimeoutMs: 20_000, log: quietLog, host: 'test' })
   await sync.init()
@@ -95,6 +97,8 @@ test('machine state is kept out of the repository', async () => {
   assert.ok(tracked.includes('entries/one.md'), 'an entry is tracked')
   assert.ok(!tracked.includes('state.db'), 'the database is not tracked')
   assert.ok(!tracked.includes('index.json'), 'the index cache is not tracked')
+  assert.ok(!tracked.includes('cache/dense-test.json'), 'the dense cache is not tracked')
+  assert.ok(STORE_GITIGNORE.includes('cache/'))
   assert.equal(await readFile(join(base, '.gitignore'), 'utf8'), STORE_GITIGNORE)
 })
 

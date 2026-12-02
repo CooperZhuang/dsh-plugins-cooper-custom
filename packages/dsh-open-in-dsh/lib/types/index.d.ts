@@ -32,6 +32,7 @@ export type ReadDirFn = (path: string, options: {
 /** What an SSE follower must offer the hub; a `ServerResponse` does. */
 export interface EventStream {
     write(text: string): unknown;
+    end?(): unknown;
     on(event: string, listener: () => void): unknown;
 }
 /** One incoming HTTP request handler, as `webServer.register` takes it. */
@@ -41,11 +42,10 @@ export type WebAuthPolicy = 'anonymous' | 'required' | 'deny';
 /**
  * The exact-route row this plugin registers.
  *
- * Every route here is a loopback-fenced callback for this machine's own
- * launcher scripts (Finder/Explorer, macOS `open` helper) rather than a page
- * fetch, so each one declares `auth: 'anonymous'`: DSH 0.2.2-rc.2 made
- * `required` the default and the TCP launchers have no cookie to present
- * (`401`). The handlers keep their own loopback + same-origin fences.
+ * The launcher callbacks (`/open`, `/status`) declare `auth: 'anonymous'`
+ * because external Finder/Explorer scripts have no browser session cookie.
+ * Browser-only endpoints (`/events`, `/apps`, `/open-with`, `/open-session`)
+ * omit `auth` so DSH 0.2.2-rc.2+'s default `'required'` cookie gate stays active.
  */
 export interface ExactRoute {
     kind: 'exact';
@@ -390,6 +390,28 @@ export declare function createHub(options?: HubOptions): Hub;
  * @returns true when the launcher should wait rather than open a window.
  */
 export declare function expectsPage(hub: Hub, now?: number): boolean;
+/**
+ * Serve the launcher's open route on a Unix domain socket.
+ *
+ * Why a second transport: on macOS nothing outside the Electron renderer can
+ * reach the Desktop shell's web server (it rejects those requests before route
+ * matching), and 2.0.19 removed the `--dsh-desktop-workspace` launch argument
+ * that used to carry a folder into the app — passing it now makes Chromium's own
+ * option parser exit with "bad option". A socket owned by this user, mode 0600,
+ * is the one channel the Finder Quick Action shares with the running app.
+ *
+ * The request shape is the HTTP route's on purpose: one handler, two transports,
+ * so the launcher reuses its JSON body and the page never learns which one
+ * delivered the path. A request that arrives after a cold start is still
+ * replayable through the hub's backlog, exactly like the port version.
+ *
+ * @param ctx - host plugin context, for logs.
+ * @param hub - the shared request hub.
+ * @param allowNonLoopback - kept for symmetry; a socket peer is always local.
+ * @param socketPath - absolute socket path; empty disables the transport.
+ * @returns disposer that closes the server and removes the socket file.
+ */
+export declare function startHandoffSocket(ctx: HostContext, hub: Hub, allowNonLoopback: boolean, socketPath: string | undefined): () => void;
 /**
  * Build the menu's availability route.
  *

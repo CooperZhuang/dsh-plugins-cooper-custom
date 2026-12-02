@@ -121,6 +121,7 @@ export const STORE_GITIGNORE = [
   '**/index.json',
   '# a project descriptor records THIS machine\'s checkout path',
   '**/project.json',
+  'cache/',
   'pending/',
   '*.log',
   '.DS_Store',
@@ -480,6 +481,7 @@ export class MemorySync {
   private debounce: NodeJS.Timeout | undefined
   private pushing = false
   private inflight: Promise<SyncOutcome> | undefined
+  private dirtyWhileInflight = false
   private lastOutcome: SyncOutcome | undefined
 
   constructor(options: MemorySyncOptions) {
@@ -577,6 +579,7 @@ export class MemorySync {
    * commit and the network happen later, on the debounce timer.
    */
   queueCommit(): void {
+    if (this.inflight !== undefined) this.dirtyWhileInflight = true
     if (this.debounce !== undefined) return
     this.debounce = setTimeout(() => {
       this.debounce = undefined
@@ -598,9 +601,14 @@ export class MemorySync {
    */
   async run(reason: string): Promise<SyncOutcome> {
     if (this.inflight !== undefined) return await this.inflight
+    this.dirtyWhileInflight = false
     this.inflight = this.flush(reason).finally(() => { this.inflight = undefined })
     const outcome = await this.inflight
     this.lastOutcome = outcome
+    if (this.dirtyWhileInflight && this.debounce === undefined) {
+      this.dirtyWhileInflight = false
+      this.queueCommit()
+    }
     return outcome
   }
 
@@ -622,7 +630,9 @@ export class MemorySync {
       resolvedByTime = pull.resolvedByTime
       mergedByStructure = pull.mergedByStructure
       stoppedBy = pull.stoppedBy
-      pushed = await this.push()
+      if (stoppedBy !== 'rebase-not-started') {
+        pushed = await this.push()
+      }
     }
     if (committed > 0 || pulled > 0 || conflicts > 0 || pushed || stoppedBy !== undefined) {
       this.options.log.info('dsh-cross-memory: 记忆库同步(%s)：提交 %d、拉取 %d、推送 %s、冲突 %d（AI %d / 时间 %d / 结构 %d）%s',

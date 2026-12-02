@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { apply, ROUTE_PATH, matchDirectories, parseProbePaths } from '../lib/index.js'
+import { apply, Config, ROUTE_PATH, matchDirectories, parseProbePaths, resolveTimeoutMs } from '../lib/index.js'
 
 /**
  * Mount the host half against a fake Cordis context and capture its routes.
@@ -260,3 +260,16 @@ test('on macOS a failing probe is reported as clipboard-error', MAC_ONLY, async 
   assert.equal(result.body.ok, false)
   assert.equal(result.body.reason, 'clipboard-error')
 });
+
+test('Config exports schema defaults and resolveTimeoutMs rejects non-finite values', () => {
+  const defaults = Config({})
+  assert.equal(defaults.enabled, true)
+  assert.equal(defaults.timeoutMs, 5000)
+  assert.equal(defaults.allowNonLoopback, false)
+
+  assert.equal(resolveTimeoutMs(undefined), 5000)
+  assert.equal(resolveTimeoutMs(NaN), 5000)
+  assert.equal(resolveTimeoutMs(Infinity), 5000)
+  assert.equal(resolveTimeoutMs(-10), 5000)
+  assert.equal(resolveTimeoutMs('2500'), 2500)
+})

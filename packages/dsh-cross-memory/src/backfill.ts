@@ -16,10 +16,12 @@
 import { createHash } from 'node:crypto'
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
+import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
 
 /** The subset of `node:zlib` this module uses, typed structurally. */
 interface ZstdApi {
+  zstdDecompress?: (buffer: Buffer, cb: (error: Error | null, out: Buffer) => void) => void
   zstdDecompressSync?: (buffer: Buffer) => Buffer
 }
 
@@ -107,6 +109,34 @@ export function decodeSessionLog(buffer: Buffer): string {
     const end = offsets[frame + 1] ?? buffer.length
     try {
       parts.push(decompress(buffer.subarray(start, end)).toString('utf8'))
+    } catch {
+      // Not a standalone frame boundary: skip it.
+    }
+  }
+  return parts.join('')
+}
+
+/**
+ * Async variant of {@link decodeSessionLog}: decompresses frames on libuv's
+ * worker pool so large persisted logs never stall the Host event loop.
+ */
+export async function decodeSessionLogAsync(buffer: Buffer): Promise<string> {
+  const zstd = zlib as unknown as ZstdApi
+  if (typeof zstd.zstdDecompress !== 'function') return decodeSessionLog(buffer)
+  const decompress = promisify(zstd.zstdDecompress)
+  const offsets: number[] = []
+  let index = buffer.indexOf(ZSTD_MAGIC)
+  while (index >= 0) {
+    offsets.push(index)
+    index = buffer.indexOf(ZSTD_MAGIC, index + ZSTD_MAGIC.length)
+  }
+  const parts: string[] = []
+  for (let frame = 0; frame < offsets.length; frame += 1) {
+    const start = offsets[frame]
+    if (start === undefined) continue
+    const end = offsets[frame + 1] ?? buffer.length
+    try {
+      parts.push((await decompress(buffer.subarray(start, end))).toString('utf8'))
     } catch {
       // Not a standalone frame boundary: skip it.
     }
@@ -312,5 +342,5 @@ export async function findSessionLogs(sessionsDir: string): Promise<{ file: stri
  */
 export async function readSessionLog(file: string, modifiedAt: number): Promise<BackfillLog | undefined> {
   const buffer = await readFile(file)
-  return parseSessionLog(decodeSessionLog(buffer), file, modifiedAt)
+  return parseSessionLog(await decodeSessionLogAsync(buffer), file, modifiedAt)
 }

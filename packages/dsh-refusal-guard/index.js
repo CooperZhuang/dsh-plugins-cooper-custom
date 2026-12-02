@@ -151,6 +151,21 @@ export function delay(ms, signal) {
 }
 
 /**
+ * Decide whether an agent belongs to a subagent rather than an interactive main
+ * session. Subagents can safely retry the same step, but must never receive an
+ * interactive user-role continuation prompt via `agent.followup()`.
+ *
+ * @param agent - the agent from `agent/request-error`.
+ * @returns true when the agent is a subagent.
+ */
+export function isSubagent(agent) {
+  const header = agent?.session?.header
+  if (!header) return false
+  if (header.origin === 'subagent') return true
+  return typeof header.delegationDepth === 'number' && header.delegationDepth > 0
+}
+
+/**
  * Mount the plugin.
  *
  * Registration is unconditional for the listener; `enabled: false` mounts the
@@ -159,7 +174,7 @@ export function delay(ms, signal) {
  *
  * @param ctx - the Host context for this profile row.
  * @param config - the row's `config` block.
- * @returns a disposer removing the listener.
+ * @returns a disposer removing the listeners.
  */
 export function apply(ctx, config) {
   const resolved = normalizeConfig(config)
@@ -170,18 +185,48 @@ export function apply(ctx, config) {
   }
   const attempts = new Map()
   const continuations = new Map()
-  const dispose = ctx.on('agent/request-error', async (payload, next) => {
+  const fallbackIds = new WeakMap()
+  let nextFallbackId = 0
+
+  function sessionKeyOf(agent) {
+    if (typeof agent?.id === 'string' && agent.id.length > 0) return agent.id
+    if (agent && typeof agent === 'object') {
+      let synth = fallbackIds.get(agent)
+      if (!synth) {
+        nextFallbackId += 1
+        synth = `anon-${nextFallbackId}`
+        fallbackIds.set(agent, synth)
+      }
+      return synth
+    }
+    return '?'
+  }
+
+  function clearSessionAttempts(session, keepKey) {
+    const prefix = `${session}:`
+    for (const candidate of attempts.keys()) {
+      if (candidate.startsWith(prefix) && candidate !== keepKey) attempts.delete(candidate)
+    }
+  }
+
+  const disposeError = ctx.on('agent/request-error', async (payload, next) => {
     const failure = payload?.failure
     if (!failure || failure.code !== resolved.code) return next()
-    const { agent, turn, step, signal } = payload
-    const key = `${agent?.id ?? '?'}:${turn}:${step}`
+    const { agent, turn, step, signal, retryPolicy } = payload
+    const session = sessionKeyOf(agent)
+    const key = `${session}:${turn}:${step}`
+    clearSessionAttempts(session, key)
+
+    const providerOwnsRetry =
+      Array.isArray(retryPolicy?.retryableCodes) && retryPolicy.retryableCodes.includes(resolved.code)
     const used = attempts.get(key) ?? 0
-    if (used < resolved.maxRetries) {
+    if (!providerOwnsRetry && used < resolved.maxRetries) {
       attempts.set(key, used + 1)
       const wait = Math.min(resolved.initialDelayMs * 2 ** used, resolved.maxDelayMs)
       log('warn', `${key} ${failure.code} refused; retry ${used + 1}/${resolved.maxRetries} in ${wait}ms`)
       await delay(wait, signal)
       if (signal?.aborted) {
+        attempts.delete(key)
         log('warn', `${key} cancelled during backoff`)
         return next()
       }
@@ -193,24 +238,45 @@ export function apply(ctx, config) {
       log('info', `${key} another listener owns recovery; no continuation queued`)
       return downstream
     }
-    const session = String(agent?.id ?? '?')
-    const queued = continuations.get(session) ?? 0
+    if (isSubagent(agent)) {
+      log('warn', `${key} ${failure.code} refused in subagent; skipping auto-continuation`)
+      return downstream
+    }
+    const prev = continuations.get(session)
+    const turnNum = typeof turn === 'number' && Number.isFinite(turn) ? turn : undefined
+    // Reset episode budget once the conversation has moved past consecutive refusal turns.
+    const queued = prev && (turnNum === undefined || prev.lastTurn === undefined || turnNum <= prev.lastTurn + 1)
+      ? prev.count
+      : 0
     if (queued >= resolved.maxAutoContinuations || typeof agent?.followup !== 'function') {
       log('error', `${key} ${failure.code} refused after ${resolved.maxRetries} retries; continuation budget spent, the turn stays failed`)
       return downstream
     }
-    continuations.set(session, queued + 1)
+    continuations.set(session, { count: queued + 1, lastTurn: turnNum })
     try {
       agent.followup(continuationMessage(resolved.continuePrompt))
       log('warn', `${key} ${failure.code} refused after ${resolved.maxRetries} retries; queued auto-continuation ${queued + 1}/${resolved.maxAutoContinuations} — it opens the next turn`)
     } catch (error) {
-      continuations.set(session, queued)
+      continuations.set(session, prev ?? { count: queued, lastTurn: turnNum })
       log('error', `${key} could not queue the continuation: ${error instanceof Error ? error.message : String(error)}`)
     }
     return downstream
   })
-  log('info', `mounted pid=${process.pid} code=${resolved.code} retries=${resolved.maxRetries} continuations=${resolved.maxAutoContinuations}`)
-  return dispose
+
+  const disposeDisposed = typeof ctx.on === 'function'
+    ? ctx.on('agent/disposed', (payload) => {
+        const agent = payload?.agent ?? payload
+        const session = sessionKeyOf(agent)
+        clearSessionAttempts(session)
+        continuations.delete(session)
+      })
+    : () => {}
+
+  log('info', `mounted pid=${process.pid} failureCode=${resolved.code} retries=${resolved.maxRetries} continuations=${resolved.maxAutoContinuations}`)
+  return () => {
+    disposeError?.()
+    disposeDisposed?.()
+  }
 }
 
 /**

@@ -31,7 +31,7 @@ Row `refusal-guard` in the profile's `cordis.patch.yml`. A row-level `config` re
 
 Every decision writes one line under the `[refusal-guard]` prefix, so the plugin's own history is readable in the host log:
 
-- `mounted pid=… code=… retries=… continuations=…`
+- `mounted pid=… failureCode=… retries=… continuations=…`
 - `<session>:<turn>:<step> CONTENT_REFUSED refused; retry 1/2 in 800ms`
 - `<session>:<turn>:<step> CONTENT_REFUSED refused after 2 retries; queued auto-continuation 1/2 — it opens the next turn`
 

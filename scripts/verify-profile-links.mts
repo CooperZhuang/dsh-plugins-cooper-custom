@@ -14,9 +14,9 @@
  *   extra    installed 有、源码没有 → 残留产物（只提示，不修）
  *
  * 用法：
- *   node scripts/verify-profile-links.mjs
- *   node scripts/verify-profile-links.mjs --fix        # 缺失/未链接的文件补成硬链接
- *   node scripts/verify-profile-links.mjs --profile ~/.dsh/profiles/headless
+ *   node scripts/verify-profile-links.mts
+ *   node scripts/verify-profile-links.mts --fix        # 缺失/未链接的文件补成硬链接
+ *   node scripts/verify-profile-links.mts --profile ~/.dsh/profiles/headless
  */
 import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -81,43 +81,67 @@ let problems = 0;
 let fixed = 0;
 const lines = [];
 
-for (const name of packages) {
-    const installedLib = join(profile, 'node_modules', name, 'lib');
+for (const dirName of packages) {
+    const pkgDir = join(packagesDir, dirName);
+    const pkgManifest = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
+    const pkgName = pkgManifest.name ?? dirName;
+    const installedDir = join(profile, 'node_modules', ...pkgName.split('/'));
+    const installedLib = join(installedDir, 'lib');
     // 没装进这个 profile 的包不归本脚本管。
-    if (!existsSync(installedLib)) continue;
-    const spec = dependencies[name];
+    if (!existsSync(installedDir)) continue;
+    const spec = dependencies[pkgName];
     if (spec === undefined) {
-        lines.push(`${name}: 不是该 profile 的直接依赖，跳过`);
+        lines.push(`${pkgName}: 不是该 profile 的直接依赖，跳过`);
         continue;
     }
     if (!/^(file|link):/.test(spec)) {
-        lines.push(`${name}: 依赖来自仓库（${spec}），不做硬链接比对`);
-        continue;
-    }
-    const sourceLib = join(packagesDir, name, 'lib');
-    checked += 1;
-    // 源码还没构建（lib/ 是 gitignore 产物）时不归本脚本管。
-    if (!existsSync(sourceLib)) {
-        lines.push(`${name}: 源码没有 lib/（尚未构建？），跳过`);
+        lines.push(`${pkgName}: 依赖来自仓库（${spec}），不做硬链接比对`);
         continue;
     }
 
-    const sourceFiles = walk(sourceLib).map((path) => path.slice(sourceLib.length + 1));
-    const installedFiles = new Set(walk(installedLib).map((path) => path.slice(installedLib.length + 1)));
+    const sourceLib = join(pkgDir, 'lib');
     const missing = [];
     const detached = [];
+    let extra = [];
+    let checkedTargets = 0;
 
-    for (const rel of sourceFiles) {
-        const source = join(sourceLib, rel);
-        const target = join(installedLib, rel);
-        if (!existsSync(target)) missing.push(rel);
-        else if (!sameInode(source, target)) detached.push(rel);
+    if (existsSync(sourceLib)) {
+        checkedTargets += 1;
+        const sourceFiles = walk(sourceLib).map((path) => path.slice(sourceLib.length + 1));
+        const installedFiles = existsSync(installedLib)
+            ? new Set(walk(installedLib).map((path) => path.slice(installedLib.length + 1)))
+            : new Set();
+
+        for (const rel of sourceFiles) {
+            const source = join(sourceLib, rel);
+            const target = join(installedLib, rel);
+            if (!existsSync(target)) missing.push(join('lib', rel));
+            else if (!sameInode(source, target)) detached.push(join('lib', rel));
+        }
+
+        extra = [...installedFiles]
+            .filter((rel) => !sourceFiles.includes(rel))
+            .map((rel) => join('lib', rel));
     }
 
-    const extra = [...installedFiles].filter((rel) => !sourceFiles.includes(rel));
+    const mainEntry = typeof pkgManifest.main === 'string' ? pkgManifest.main.replace(/^\.\//, '') : null;
+    if (mainEntry && !mainEntry.startsWith('lib/') && existsSync(join(pkgDir, mainEntry))) {
+        checkedTargets += 1;
+        const source = join(pkgDir, mainEntry);
+        const target = join(installedDir, mainEntry);
+        if (!existsSync(target)) missing.push(mainEntry);
+        else if (!sameInode(source, target)) detached.push(mainEntry);
+    }
+
+    if (checkedTargets === 0) {
+        lines.push(`${pkgName}: 源码没有 lib/ 或 main 入口（尚未构建？），跳过`);
+        continue;
+    }
+
+    checked += 1;
     const issues = [...missing.map((rel) => `missing  ${rel}`), ...detached.map((rel) => `detached ${rel}`)];
     if (issues.length > 0 || extra.length > 0) {
-        lines.push(`${name}:`);
+        lines.push(`${pkgName}:`);
         for (const line of issues) lines.push(`  ${line}`);
         for (const rel of extra) lines.push(`  extra    ${rel}（源码没有，建议删掉）`);
     }
@@ -125,8 +149,8 @@ for (const name of packages) {
 
     if (fix && (missing.length > 0 || detached.length > 0)) {
         for (const rel of [...missing, ...detached]) {
-            const source = join(sourceLib, rel);
-            const target = join(installedLib, rel);
+            const source = join(pkgDir, rel);
+            const target = join(installedDir, rel);
             mkdirSync(dirname(target), { recursive: true });
             if (existsSync(target)) unlinkSync(target);
             linkSync(source, target);
@@ -153,7 +177,7 @@ console.log('');
 console.log(`结论：${problems} 处不一致。常见成因：`);
 console.log('  - build 新增的源文件不会随 build 进 profile（file: 硬链接只写穿已有文件）');
 console.log('  - git checkout / merge 重写了仓库里的源文件，硬链接被换成内容相同的普通文件（已 detached）');
-console.log('修法：node scripts/verify-profile-links.mjs --fix');
+console.log('修法：node scripts/verify-profile-links.mts --fix');
 console.log('  或 pnpm --dir <profile> remove <name> && pnpm --dir <profile> add --ignore-scripts <file:路径>');
 console.log('  改完记得让宿主重新 import（补链接后改 profile 的 cordis.patch.yml 可触发 hmr 重组；实在不行再重启）。');
 process.exit(1);

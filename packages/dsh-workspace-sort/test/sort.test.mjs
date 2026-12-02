@@ -253,3 +253,10 @@ test('aggregate:false keeps a container down when only a descendant waits', () =
     'mubea',
   ])
 })
+
+test('owningParent normalizes Windows backslashes and drive-letter casing', () => {
+  const paths = ['C:\\Code', 'C:\\Code\\Mubea', 'C:\\Code2']
+  assert.equal(owningParent('c:\\Code\\Mubea\\Insight', paths), 'C:\\Code\\Mubea')
+  assert.equal(owningParent('C:\\Code2\\Other', paths), 'C:\\Code2')
+  assert.equal(owningParent('C:\\Code', paths), undefined)
+})

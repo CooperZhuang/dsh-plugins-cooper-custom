@@ -438,6 +438,9 @@ window.__ModuleLoader__.load({
             // so the instance is captured through an injection of its own.
             ctx.inject(['uiWorkspace'], (scoped) => {
                 uiWorkspace = scoped.get('uiWorkspace');
+                return () => {
+                    uiWorkspace = null;
+                };
             });
             // Menu labels come from the package's locale files, inlined into this
             // bundle at build time: a right-click never waits on a dictionary fetch.
@@ -689,6 +692,11 @@ window.__ModuleLoader__.load({
                     readyState: source === null ? null : source.readyState,
                 }),
             };
+            ctx.effect(() => () => {
+                if (typeof window !== 'undefined' && '__dshOpenIn' in window) {
+                    delete window.__dshOpenIn;
+                }
+            }, 'dsh-open-in-dsh: debug hook');
         }
         return { inject: ['workspaces', 'sessions', 'contextMenus', 'locale', 'slots'], apply };
     }

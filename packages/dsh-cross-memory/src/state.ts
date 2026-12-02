@@ -578,8 +578,9 @@ export class StateStore {
    * @param now - clock to record.
    */
   markConsolidated(refs: readonly { scope: string; id: string }[], now = Date.now()): void {
-    for (const ref of refs) {
-      if (this.db === undefined) {
+    if (refs.length === 0) return
+    if (this.db === undefined) {
+      for (const ref of refs) {
         const key = `${ref.scope}\u0000${ref.id}`
         const previous = this.usage.get(key)
         this.usage.set(key, {
@@ -588,12 +589,20 @@ export class StateStore {
           surfacedAt: previous?.surfacedAt ?? 0,
           consolidatedAt: now,
         })
-        continue
       }
-      this.db.prepare(`
-        INSERT INTO usage (scope, id, uses, last_used_at, consolidated_at) VALUES (?, ?, 0, 0, ?)
-        ON CONFLICT(scope, id) DO UPDATE SET consolidated_at = excluded.consolidated_at
-      `).run(ref.scope, ref.id, now)
+      return
+    }
+    const stmt = this.db.prepare(`
+      INSERT INTO usage (scope, id, uses, last_used_at, consolidated_at) VALUES (?, ?, 0, 0, ?)
+      ON CONFLICT(scope, id) DO UPDATE SET consolidated_at = excluded.consolidated_at
+    `)
+    this.db.exec('BEGIN')
+    try {
+      for (const ref of refs) stmt.run(ref.scope, ref.id, now)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
     }
   }
 

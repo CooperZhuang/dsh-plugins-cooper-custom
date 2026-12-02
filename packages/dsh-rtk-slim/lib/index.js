@@ -42,6 +42,12 @@ export const Config = z.object({
  * @param raw - config as handed over by the loader (or a partial in tests).
  * @returns the config with every field resolved.
  */
+function clampInt(value, fallback, min, max) {
+    const num = typeof value === 'string' && value.trim() !== '' ? Number(value) : Number(value);
+    if (!Number.isFinite(num))
+        return fallback;
+    return Math.min(max, Math.max(min, Math.trunc(num)));
+}
 function normalizeConfig(raw) {
     const defaults = {
         enabled: true,
@@ -60,6 +66,10 @@ function normalizeConfig(raw) {
     const merged = { ...defaults, ...(raw ?? {}) };
     if (!Array.isArray(merged.tools))
         merged.tools = defaults.tools;
+    merged.minBytes = clampInt(merged.minBytes, defaults.minBytes, 64, 16 * 1024 * 1024);
+    merged.maxInputBytes = Math.max(merged.minBytes, clampInt(merged.maxInputBytes, defaults.maxInputBytes, 64, 64 * 1024 * 1024));
+    merged.timeoutMs = clampInt(merged.timeoutMs, defaults.timeoutMs, 100, 120_000);
+    merged.maxOutputBytes = clampInt(merged.maxOutputBytes, defaults.maxOutputBytes, 1024, 64 * 1024 * 1024);
     // Widened to `unknown` so the runtime shape check stays legal even though the
     // config type says "always an object".
     const filters = merged.filters;
@@ -110,6 +120,14 @@ export function createPostExecuteHandler(ctx, rawConfig, deps = {}) {
             const rawBytes = Buffer.byteLength(raw, 'utf8');
             if (rawBytes < config.minBytes || rawBytes > config.maxInputBytes)
                 return decision;
+            if (config.spill && config.requireSpill && deps.saveFullText === undefined) {
+                const store = ctx.get('spillStore');
+                const sessionId = exec?.agent?.session?.header?.id;
+                if (store === null || typeof store !== 'object' || typeof store.saveText !== 'function' || typeof sessionId !== 'string' || sessionId.length === 0) {
+                    warn('spill:unavailable', `spillStore or sessionId missing for ${exec?.name}; skipping rtk`);
+                    return decision;
+                }
+            }
             const { body, tail } = splitTailMarkers(raw);
             if (body.length === 0)
                 return decision;
@@ -152,14 +170,19 @@ export function createPostExecuteHandler(ctx, rawConfig, deps = {}) {
                 })
                 : undefined;
             const assembled = [condensedBody, notice, tail].filter((part) => part !== undefined && part !== '').join('\n');
+            if (Buffer.byteLength(assembled, 'utf8') >= rawBytes) {
+                warn('guard:net-expanded', `condensation + notice did not shrink ${exec?.name} output; keeping original`);
+                return decision;
+            }
             return {
+                ...decision,
                 kind: 'accept',
                 content: textBlock(assembled),
-                ...(decision.additionalContexts === undefined ? {} : { additionalContexts: decision.additionalContexts }),
             };
         }
         catch (error) {
-            warn('unexpected', String(error instanceof Error ? error.message : error));
+            const msg = String(error instanceof Error ? error.message : error);
+            warn(`unexpected:${msg.slice(0, 80)}`, msg);
             return decision;
         }
     };

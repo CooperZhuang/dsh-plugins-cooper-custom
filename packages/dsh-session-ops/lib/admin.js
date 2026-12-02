@@ -526,6 +526,11 @@ export function isTrustedRequest(req, allowHosts = []) {
     const authority = parseAuthority(rawHost);
     if (authority === undefined)
         return false;
+    const remote = req.socket?.remoteAddress;
+    if (typeof remote === 'string' && remote.length > 0) {
+        if (!isLoopback(remote) && !isAllowedAuthority(authority, allowHosts))
+            return false;
+    }
     if (!isLoopback(authority.hostname) && !isAllowedAuthority(authority, allowHosts))
         return false;
     if (req.headers?.['sec-fetch-site'] === 'cross-site')
@@ -535,7 +540,7 @@ export function isTrustedRequest(req, allowHosts = []) {
         return true;
     try {
         // 头可能是数组（重复头）；`URL` 的入参本来就是字符串，这里按原语义做一次 ToString。
-        return new URL(String(origin)).hostname === authority.hostname;
+        return new URL(String(origin)).host.toLowerCase() === authority.host.toLowerCase();
     }
     catch {
         return false;
@@ -829,11 +834,10 @@ function buildApi(admin, config, log, holds, health) {
         },
         /** 删除：先按范围解析出目标集合，再逐条过守卫。 */
         async delete(payload) {
-            const records = admin.scan();
             const explicit = Array.isArray(payload?.sessionIds) ? payload.sessionIds : null;
             const targets = explicit !== null
                 ? explicit
-                : admin.select(records, payload).map((record) => record.id);
+                : admin.select(admin.scan(), payload).map((record) => record.id);
             if (targets.length === 0)
                 return { removed: 0, reclaimed: 0, results: [], pruned: [] };
             const result = await admin.remove(targets, {
@@ -1029,6 +1033,13 @@ function buildTool(admin, config, log, holds, health) {
                         .join(' | ')}`,
                 };
             }
+            if (args.action !== 'delete') {
+                return {
+                    ok: false,
+                    error: `Unsupported action: ${String(args.action ?? '')}`,
+                    summary: `Unsupported action "${String(args.action ?? '')}". Expected "list" or "delete".`,
+                };
+            }
             // `dryRun` 的语义是「绝不落盘」，优先级高于 `confirm`：`confirm=true` 只是
             // 「允许真删」的前置条件，不能反过来把 dryRun 盖掉。2026-11-07 修：此前只在
             // confirm !== true 时才走预演，confirm=true 时 dryRun 被静默忽略、直接真删。
@@ -1044,6 +1055,7 @@ function buildTool(admin, config, log, holds, health) {
                     includeWorkspace: args.includeWorkspace === true,
                     includeArchived: args.includeArchived === true,
                     includeSubagent: args.includeSubagent === true,
+                    callerSessionId,
                 };
                 const value = await api.delete(payload);
                 const rejections = value.results.filter((r) => r.status === 'skipped');

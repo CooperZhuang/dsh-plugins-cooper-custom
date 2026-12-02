@@ -227,7 +227,14 @@ export function applyPlan(plan: MovePlan): MoveReport {
   const parkedPath = plan.sourcePath + PARKED_SUFFIX
   writeDurable(tmpPath, plan.buffer)
   renameSync(plan.sourcePath, parkedPath)
-  renameSync(tmpPath, plan.targetPath)
+  try {
+    renameSync(tmpPath, plan.targetPath)
+  } catch (error) {
+    try {
+      renameSync(parkedPath, plan.sourcePath)
+    } catch {}
+    throw error
+  }
   rmSync(parkedPath, { force: true })
 
   // 0.2.2 起每个会话目录里有 `session.lock`（POSIX flock，写入句柄整个生命周期持有；

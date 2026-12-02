@@ -154,7 +154,16 @@ export function applyPlan(plan) {
     const parkedPath = plan.sourcePath + PARKED_SUFFIX;
     writeDurable(tmpPath, plan.buffer);
     renameSync(plan.sourcePath, parkedPath);
-    renameSync(tmpPath, plan.targetPath);
+    try {
+        renameSync(tmpPath, plan.targetPath);
+    }
+    catch (error) {
+        try {
+            renameSync(parkedPath, plan.sourcePath);
+        }
+        catch { }
+        throw error;
+    }
     rmSync(parkedPath, { force: true });
     // 0.2.2 起每个会话目录里有 `session.lock`（POSIX flock，写入句柄整个生命周期持有；
     // 内核约定这个文件永不删除、靠稳定 inode 判断归属）。搬迁必须把它一起搬过去：

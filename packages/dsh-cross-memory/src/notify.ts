@@ -9,10 +9,14 @@
  *
  * @module dsh-cross-memory/notify
  */
-import { spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 
 /**
- * Post a macOS notification.
+ * Post a macOS notification asynchronously so the Host event loop is never
+ * blocked waiting on AppleScript.
  *
  * Deliberately the quiet kind: no sound, no focus steal. The point is that a
  * notice is not lost, not that it interrupts. Never throws — a notification
@@ -22,11 +26,12 @@ import { spawnSync } from 'node:child_process'
  * @param message - notification body.
  * @returns whether `osascript` accepted it.
  */
-export function systemNotification(title: string, message: string): boolean {
+export async function systemNotification(title: string, message: string): Promise<boolean> {
+  if (process.platform !== 'darwin') return false
   const script = `display notification "${message.replace(/["\\]/gu, '')}" with title "${title.replace(/["\\]/gu, '')}"`
   try {
-    const result = spawnSync('osascript', ['-e', script], { timeout: 3_000 })
-    return result.status === 0
+    await execFileAsync('osascript', ['-e', script], { timeout: 3_000 })
+    return true
   } catch {
     return false
   }

@@ -34,5 +34,6 @@
         maxBatch: 200
         refuseRunning: true
         maxSessions: 2000
+        repairForkChildrenOnBoot: true
         # off（默认）| copy | move —— 见本包 README「配置」一节的 memoryFollow。
         memoryFollow: off

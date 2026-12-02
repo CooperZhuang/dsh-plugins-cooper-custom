@@ -1,3 +1,4 @@
+import z from '@deepseek-ai/schemastery';
 /** Cordis plugin name; the profile row's `id` is independent of it. */
 export declare const name = "folder-path";
 /**
@@ -17,6 +18,20 @@ export interface ClipboardEntry {
     name: string;
     isDirectory: boolean;
 }
+/** The host's config schema, exposed so Settings -> Plugins can inspect defaults. */
+export declare const Config: z<Schemastery.ObjectS<NoInfer<{
+    enabled: z<boolean, boolean, "defined">;
+    timeoutMs: z<number, number, "defined">;
+    powershell: z<string, string, "plain">;
+    osascript: z<string, string, "plain">;
+    allowNonLoopback: z<boolean, boolean, "defined">;
+}>>, Schemastery.ObjectT<NoInfer<{
+    enabled: z<boolean, boolean, "defined">;
+    timeoutMs: z<number, number, "defined">;
+    powershell: z<string, string, "plain">;
+    osascript: z<string, string, "plain">;
+    allowNonLoopback: z<boolean, boolean, "defined">;
+}>>, "plain">;
 /**
  * The part of the profile row's `config` block this plugin reads.
  */
@@ -84,6 +99,8 @@ export interface HostFiber {
  * @param config - the profile row's `config` block.
  * @returns nothing; the route is registered once `webServer` appears.
  */
+/** Normalize the clipboard probe timeout, rejecting non-finite or non-positive values. */
+export declare function resolveTimeoutMs(value: unknown): number;
 export declare function apply(ctx: HostContext, config?: FolderPathConfig): void;
 /**
  * Filter clipboard directories down to the ones the browser is pasting.

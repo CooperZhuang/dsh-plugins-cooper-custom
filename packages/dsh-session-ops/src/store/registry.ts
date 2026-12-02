@@ -235,7 +235,8 @@ export async function releaseSessionEverywhere(
 ): Promise<string[]> {
   const detached: string[] = []
   for (const workspace of registry.list()) {
-    if (!workspace.sessionIds.includes(sessionId)) continue
+    const ids = accountedSessionIds(workspace) ?? workspace.sessionIds
+    if (!ids.includes(sessionId)) continue
     await workspace.detachSession(sessionId)
     detached.push(String(workspace.id))
   }
@@ -267,6 +268,7 @@ export interface RedirectSessionWritersOptions {
   registry: { headers?: Map<string, Record<string, unknown>> | undefined }
   sessionId: string
   cwd: string
+  skipFlush?: boolean
 }
 
 /** {@link redirectSessionWriters} 的结果。 */
@@ -307,10 +309,12 @@ export async function redirectSessionWriters(
   }
   const handle = writers === undefined ? undefined : writers.get(sessionId)
   if (handle !== undefined && handle !== null && typeof handle.header === 'object') {
-    try {
-      await handle.flush()
-    } catch (error) {
-      outcome.flushError = messageOf(error)
+    if (options.skipFlush !== true && typeof handle.flush === 'function') {
+      try {
+        await handle.flush()
+      } catch (error) {
+        outcome.flushError = messageOf(error)
+      }
     }
     handle.header = { ...handle.header, cwd }
     outcome.writeHandleRedirected = true

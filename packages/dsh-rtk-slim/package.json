@@ -1,6 +1,6 @@
 {
   "name": "dsh-rtk-slim",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": false,
   "publishConfig": {
     "access": "public"
@@ -15,6 +15,8 @@
       "default": "./lib/index.js"
     },
     "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "files": [
@@ -59,9 +61,6 @@
   "bugs": {
     "url": "https://github.com/CooperZhuang/dsh-plugins-cooper-custom/issues"
   },
-  "dependencies": {
-    "@deepseek-ai/schemastery": "^3.18.5"
-  },
   "devDependencies": {
     "@deepseek-ai/dsh-llm": "0.2.2-rc.1",
     "@deepseek-ai/dsh-tools": "0.2.2-rc.1",
@@ -76,6 +75,7 @@
   },
   "icon": "./icon.svg",
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": "^0.2.1-rc.2 || ^0.2.2-alpha.2"
+    "@deepseek-ai/dsh-llm": "^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1",
+    "@deepseek-ai/schemastery": "^3.18.5 || ^3.18.6-alpha.1"
   }
 }

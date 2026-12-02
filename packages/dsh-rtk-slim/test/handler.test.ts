@@ -172,3 +172,27 @@ test('默认走裸 pipe（认不出的家族）且 ultraCompact 可透传', asyn
   await h.handler(h.exec, h.result(`${fixture('source.js.txt')}[exit code: 1]`), h.next)
   assert.deepEqual(h.calls[0].args, ['pipe', '--ultra-compact'])
 })
+
+test('加上 spill notice 后总字节不减反增时放弃替换，且缺少 spillStore 时不启动 rtk', async () => {
+  const raw = 'a'.repeat(550)
+  // Notice is ~150B, so a 500B "condensed" body would expand raw (550B) -> kept untouched.
+  const expanded = harness({ minBytes: 512 })
+  const expandedHandler = createPostExecuteHandler(
+    { logger: { warn: () => {} }, get: (k) => (k === 'spillStore' ? { saveText: async () => SPILL_REF } : undefined) },
+    { ...Config({}), minBytes: 512 },
+    { runRtk: async () => ({ ok: true, text: 'b'.repeat(500) }), saveFullText: async () => SPILL_REF },
+  )
+  const d1 = await expandedHandler(expanded.exec, expanded.result(raw), expanded.next)
+  assert.equal(d1.content, undefined)
+
+  // Missing spillStore + requireSpill:true skips spawning rtk altogether.
+  let spawned = 0
+  const noSpill = createPostExecuteHandler(
+    { logger: { warn: () => {} }, get: () => undefined },
+    { ...Config({}), minBytes: 512 },
+    { runRtk: async () => { spawned += 1; return { ok: true, text: 'SHORT' } } },
+  )
+  const d2 = await noSpill(expanded.exec, expanded.result(raw), expanded.next)
+  assert.equal(d2.content, undefined)
+  assert.equal(spawned, 0)
+})

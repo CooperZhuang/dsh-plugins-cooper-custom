@@ -341,6 +341,14 @@ describe('辅助函数', () => {
       isTrustedRequest({ headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:3080' } }),
       true,
     )
+    assert.equal(
+      isTrustedRequest({ headers: { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:8080' } }),
+      false,
+    )
+    assert.equal(
+      isTrustedRequest({ socket: { remoteAddress: '10.0.0.5' }, headers: { host: '127.0.0.1:3080' } }),
+      false,
+    )
     assert.equal(isTrustedRequest({ headers: {} }), false)
   })
 

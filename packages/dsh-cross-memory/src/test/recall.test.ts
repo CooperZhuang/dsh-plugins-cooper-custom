@@ -14,7 +14,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MemoriesRuntime } from '../index.js'
+import { MemoriesRuntime, isSubagentSession } from '../index.js'
 import { renderRecall } from '../render.js'
 import { hubTerms, matchCredit } from '../search.js'
 import { Logger } from '@deepseek-ai/cordis'
@@ -523,4 +523,60 @@ test('the stronger lexical match is listed first, even when a weaker one is fres
   assert.ok(exact >= 0, `the turn's own memory must be recalled, got: ${text}`)
   assert.ok(weaker >= 0, `the weaker match is still worth a slot, got: ${text}`)
   assert.ok(exact < weaker, `the memory the turn is about comes first, got: ${text}`)
+})
+
+test('recallFor deduplicates repeated steps within the same human user turn and continuation turns', async (t) => {
+  const { dir, runtime } = await fixture(t, { ragRecall: true })
+  const entries = join(dir, 'entries')
+  await mkdir(entries, { recursive: true })
+  await writeFile(join(entries, 'alpha.md'), [
+    '---',
+    'id: alpha',
+    'scope: global',
+    'kind: fact',
+    'title: 阿尔法构建规矩',
+    'tags: build',
+    'keys: alpha, build',
+    'created: 2026-01-01T00:00:00.000Z',
+    'updated: 2026-01-01T00:00:00.000Z',
+    'source: auto',
+    '---',
+    '',
+    '阿尔法仓库必须先跑 build 再跑 test。',
+  ].join('\n'))
+  let messages: unknown[] = [
+    { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '阿尔法仓库 build 规矩是什么' }] },
+  ]
+  const session = {
+    id: 'dedup-turn-session',
+    header: { version: 0, id: 'dedup-turn-session', createdAt: 0, cwd: dir, isSeeded: false },
+    seq: 1,
+    requestHeader: () => undefined,
+    deriveMessages: () => messages,
+  } as unknown as Session
+  const agent = stubAgent(session)
+  // Simulate RAG excerpts on the first step; second step and continuation turn must not duplicate them.
+  let ragCalls = 0
+  ;(runtime as unknown as { ragExcerpts: () => Promise<unknown[]> }).ragExcerpts = async () => {
+    ragCalls += 1
+    return [{ sessionId: 'other-session', seq: 1, role: 'assistant', text: '阿尔法仓库 build 规矩：先 build 再 test，这是一段历史对话原文片段。' }]
+  }
+  const first = await runtime.recallFor(agent)
+  assert.ok(first !== undefined, 'first step recalls')
+  assert.equal(ragCalls, 1)
+
+  // Simulate tool-call step 2 AND a refusal-guard continuation message on the same user turn.
+  messages = [
+    ...messages,
+    { id: 'c1', role: 'user', source: { kind: 'cordis-host-runner' }, content: [{ type: 'text', text: '继续' }] },
+  ]
+  const second = await runtime.recallFor(agent)
+  assert.equal(second, undefined, 'same user turn must not trigger duplicate RAG or recall')
+  assert.equal(ragCalls, 1, 'ragExcerpts must not re-run for the same user turn')
+})
+
+test('isSubagentSession detects subagent origin and delegationDepth', () => {
+  assert.equal(isSubagentSession({ header: { origin: 'subagent' } } as unknown as Session), true)
+  assert.equal(isSubagentSession({ header: { delegationDepth: 1 } } as unknown as Session), true)
+  assert.equal(isSubagentSession({ header: { origin: 'interactive', delegationDepth: 0 } } as unknown as Session), false)
 })

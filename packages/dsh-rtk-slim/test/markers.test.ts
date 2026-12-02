@@ -55,3 +55,11 @@ test('孤立的后台指引（前面不是标记）不被拆', () => {
     'The command keeps running in the background. You will be notified when it finishes; read newer output with job_output, stop it with job_kill.'
   assert.deepEqual(splitTailMarkers(text), { body: text, tail: '' })
 })
+
+test('末尾带换行符时仍正确拆出标记并保留换行', () => {
+  const text = 'line1\nline2\n[exit code: 1]\n'
+  const { body, tail } = splitTailMarkers(text)
+  assert.equal(body, 'line1\nline2')
+  assert.equal(tail, '[exit code: 1]\n')
+  assert.equal(joinTailMarkers(body, tail), text)
+})

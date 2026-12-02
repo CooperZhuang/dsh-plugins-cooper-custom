@@ -217,6 +217,11 @@ test('isTrustedRequest 只放行 loopback 与白名单 authority', () => {
     '同源 Origin 仍放行',
   )
   assert.equal(
+    isTrustedRequest({ ...loop, headers: { ...loop.headers, origin: 'http://127.0.0.1:8080' } }, []),
+    false,
+    '同主机不同端口 Origin 必须拒绝',
+  )
+  assert.equal(
     isTrustedRequest(
       { socket: { remoteAddress: '28.0.0.1' }, headers: { host: '28.0.0.1:3080', origin: 'http://28.0.0.1:3080' } },
       ['28.0.0.1:3080'],

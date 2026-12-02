@@ -131,12 +131,15 @@ test('the client half mirrors the host route path', () => {
   assert.equal(declared[1], ROUTE_PATH)
 })
 
-test('the browser half installs its troubleshooting hook', () => {
-  const { window } = mountPlugin()
+test('the browser half installs its troubleshooting hook and removes it on dispose', () => {
+  const { window, context } = mountPlugin()
   const hook = window.__dshFolderPath
   assert.ok(hook !== undefined, 'the hook is installed on the page window')
   assert.equal(hook.route, ROUTE_PATH)
   assert.equal(typeof hook.probe, 'function')
   assert.equal(typeof hook.insert, 'function')
   assert.equal(typeof hook.classify, 'function')
+
+  context.dispose()
+  assert.equal(window.__dshFolderPath, undefined)
 })

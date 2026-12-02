@@ -45,7 +45,7 @@ export function runRtk({ command, args, input, timeoutMs, signal, maxOutputBytes
     try {
       // `detached` gives the child its own process group so a runaway rtk and
       // its descendants can be killed as a unit.
-      child = spawn(command, args, { detached: true, stdio: ['pipe', 'pipe', 'ignore'], signal })
+      child = spawn(command, args, { detached: true, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'], signal })
     } catch {
       resolve({ ok: false, reason: 'spawn' })
       return

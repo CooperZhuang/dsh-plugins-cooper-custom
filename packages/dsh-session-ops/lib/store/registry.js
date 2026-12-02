@@ -159,7 +159,8 @@ export function findWorkspace(workspaces, key) {
 export async function releaseSessionEverywhere(registry, sessionId) {
     const detached = [];
     for (const workspace of registry.list()) {
-        if (!workspace.sessionIds.includes(sessionId))
+        const ids = accountedSessionIds(workspace) ?? workspace.sessionIds;
+        if (!ids.includes(sessionId))
             continue;
         await workspace.detachSession(sessionId);
         detached.push(String(workspace.id));
@@ -208,11 +209,13 @@ export async function redirectSessionWriters(options) {
     };
     const handle = writers === undefined ? undefined : writers.get(sessionId);
     if (handle !== undefined && handle !== null && typeof handle.header === 'object') {
-        try {
-            await handle.flush();
-        }
-        catch (error) {
-            outcome.flushError = messageOf(error);
+        if (options.skipFlush !== true && typeof handle.flush === 'function') {
+            try {
+                await handle.flush();
+            }
+            catch (error) {
+                outcome.flushError = messageOf(error);
+            }
         }
         handle.header = { ...handle.header, cwd };
         outcome.writeHandleRedirected = true;

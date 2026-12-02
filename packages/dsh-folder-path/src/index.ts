@@ -31,6 +31,7 @@
 import { execFile } from 'node:child_process'
 import { stat } from 'node:fs/promises'
 import { basename } from 'node:path'
+import z from '@deepseek-ai/schemastery'
 
 /** Cordis plugin name; the profile row's `id` is independent of it. */
 export const name = 'folder-path'
@@ -62,6 +63,15 @@ export interface ClipboardEntry {
   name: string
   isDirectory: boolean
 }
+
+/** The host's config schema, exposed so Settings -> Plugins can inspect defaults. */
+export const Config = z.object({
+  enabled: z.boolean().default(true),
+  timeoutMs: z.number().default(DEFAULT_TIMEOUT_MS),
+  powershell: z.string(),
+  osascript: z.string(),
+  allowNonLoopback: z.boolean().default(false),
+})
 
 /**
  * The part of the profile row's `config` block this plugin reads.
@@ -140,7 +150,8 @@ const WINDOWS_PROBE_SCRIPT = [
   '  $full = [string]$raw',
   '  if ([string]::IsNullOrWhiteSpace($full)) { continue }',
   '  $trimmed = $full.TrimEnd([char]92, [char]47)',
-  '  $name = if ($trimmed.Length -gt 0) { [System.IO.Path]::GetFileName($trimmed) } else { $full }',
+  "  $candidate = if ($trimmed.Length -gt 0) { [System.IO.Path]::GetFileName($trimmed) } else { '' }",
+  '  $name = if ([string]::IsNullOrEmpty($candidate)) { $full } else { $candidate }',
   '  $items += [pscustomobject]@{',
   '    path = $full',
   '    name = $name',
@@ -205,10 +216,16 @@ const DARWIN_PROBE_SCRIPT = [
  * @param config - the profile row's `config` block.
  * @returns nothing; the route is registered once `webServer` appears.
  */
+/** Normalize the clipboard probe timeout, rejecting non-finite or non-positive values. */
+export function resolveTimeoutMs(value: unknown): number {
+  const numeric = Number(value)
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : DEFAULT_TIMEOUT_MS
+}
+
 export function apply(ctx: HostContext, config: FolderPathConfig = {}): void {
   if (config?.enabled === false) return
   const probe: ProbeOptions = {
-    timeoutMs: Number(config?.timeoutMs) > 0 ? Number(config.timeoutMs) : DEFAULT_TIMEOUT_MS,
+    timeoutMs: resolveTimeoutMs(config?.timeoutMs),
     powershell:
       firstString(config?.powershell) || firstString(process.env.DSH_FOLDER_PATH_POWERSHELL) || 'powershell.exe',
     osascript:
@@ -420,17 +437,17 @@ async function probeWindowsClipboard(probe: ProbeOptions): Promise<ClipboardEntr
 async function probeMacClipboard(probe: ProbeOptions): Promise<ClipboardEntry[]> {
   const stdout = await runProbe(probe.osascript, ['-l', 'JavaScript', '-e', DARWIN_PROBE_SCRIPT], probe.timeoutMs)
   const paths = parseProbePaths(stdout)
-  const entries: ClipboardEntry[] = []
-  for (const path of paths) {
-    let isDirectory = false
-    try {
-      isDirectory = (await stat(path)).isDirectory()
-    } catch {
-      isDirectory = false
-    }
-    entries.push({ path, name: basename(path), isDirectory })
-  }
-  return entries
+  return Promise.all(
+    paths.map(async (path): Promise<ClipboardEntry> => {
+      let isDirectory = false
+      try {
+        isDirectory = (await stat(path)).isDirectory()
+      } catch {
+        isDirectory = false
+      }
+      return { path, name: basename(path), isDirectory }
+    }),
+  )
 }
 
 /**

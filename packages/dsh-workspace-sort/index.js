@@ -33,7 +33,8 @@
  * @module dsh-workspace-sort
  */
 import z from '@deepseek-ai/schemastery'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -147,7 +148,7 @@ export function apply(ctx, config = {}) {
     }
     if (request.method === 'GET' || request.method === 'HEAD') {
       await ready
-      sendJson(response, 200, { ok: true, config: resolvedConfig(), prefs, lastReport })
+      sendJson(response, 200, { ok: true, config: resolvedConfig(), prefs, lastReport }, {}, request.method === 'HEAD')
       return
     }
     if (request.method !== 'POST') {
@@ -213,6 +214,7 @@ export function apply(ctx, config = {}) {
     }
     const next = sanitizePrefs(body)
     try {
+      await ready
       await writeStoredPrefs(next)
     } catch (error) {
       ctx.logger?.warn?.('dsh-workspace-sort: could not persist prefs: %o', error)
@@ -304,18 +306,30 @@ async function readStoredPrefs(logger) {
   }
 }
 
+let writeQueue = Promise.resolve()
+
 /**
- * Write the prefs atomically (tmp file then rename).
+ * Write the prefs atomically (serialized unique tmp file then rename).
  *
  * @param prefs - the value to store.
  * @returns a promise that settles once the rename is durable.
  */
-async function writeStoredPrefs(prefs) {
-  const file = prefsFile()
-  await mkdir(dirname(file), { recursive: true })
-  const tmp = `${file}.tmp`
-  await writeFile(tmp, `${JSON.stringify(prefs, null, 1)}\n`, 'utf8')
-  await rename(tmp, file)
+function writeStoredPrefs(prefs) {
+  const run = async () => {
+    const file = prefsFile()
+    await mkdir(dirname(file), { recursive: true })
+    const tmp = `${file}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await writeFile(tmp, `${JSON.stringify(prefs, null, 1)}\n`, 'utf8')
+      await rename(tmp, file)
+    } catch (error) {
+      await unlink(tmp).catch(() => undefined)
+      throw error
+    }
+  }
+  const queued = writeQueue.then(run, run)
+  writeQueue = queued.catch(() => undefined)
+  return queued
 }
 
 /**
@@ -360,7 +374,7 @@ async function readJsonBody(request) {
  * @param {unknown} payload - JSON-serializable body.
  * @param {Record<string, string | string[]>} [headers] - extra headers.
  */
-function sendJson(response, status, payload, headers = {}) {
+function sendJson(response, status, payload, headers = {}, headOnly = false) {
   const body = Buffer.from(JSON.stringify(payload), 'utf8')
   response.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -368,7 +382,7 @@ function sendJson(response, status, payload, headers = {}) {
     'cache-control': 'no-store',
     ...headers,
   })
-  response.end(body)
+  response.end(headOnly ? undefined : body)
 }
 
 /**

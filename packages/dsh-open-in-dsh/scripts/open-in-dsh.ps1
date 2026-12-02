@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Explorer verb launcher: hand one folder to the running DSH host.
 
@@ -297,8 +297,9 @@ $script:lastError = ''
 <# POST the folder; $null when nothing accepted it. #>
 function Send-Open([int]$HostPort) {
   try {
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($payload)
     return (Invoke-RestMethod -Uri "http://127.0.0.1:$HostPort/dsh-open-in-dsh/api/v1/open" `
-        -Method Post -ContentType 'application/json' -Body $payload -TimeoutSec 5)
+        -Method Post -ContentType 'application/json; charset=utf-8' -Body $bytes -TimeoutSec 5)
   } catch {
     $script:lastError = $_.Exception.Message
     return $null

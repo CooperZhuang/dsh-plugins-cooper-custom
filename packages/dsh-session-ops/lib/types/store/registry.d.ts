@@ -188,6 +188,7 @@ export interface RedirectSessionWritersOptions {
     };
     sessionId: string;
     cwd: string;
+    skipFlush?: boolean;
 }
 /** {@link redirectSessionWriters} 的结果。 */
 export interface RedirectSessionWritersOutcome {

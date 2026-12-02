@@ -24,7 +24,7 @@
 
 ```bash
 dsh plugin --profile desktop add dsh-cross-memory
-# 其他包同理：dsh-session-ops / dsh-rtk-slim / dsh-folder-path / dsh-open-in-dsh
+# 其他包同理：dsh-session-ops / dsh-rtk-slim / dsh-folder-path / dsh-open-in-dsh / @cooper-zhuang/dsh-workspace-sort
 ```
 
 安装后在 profile 的 `dsh.profile.bundles` 里启用（插件管理器通常会自动处理）；是否需要重启见各包 README。
@@ -74,7 +74,7 @@ dsh plugin --profile desktop add dsh-cross-memory
 ### @cooper-zhuang/dsh-workspace-sort
 
 - 侧栏「视图选项 → 最近更新」只排每个工作区内部的会话；工作区本身的顺序只有拖拽。本插件补这一层：按最近一次人工提问排序、容器目录按子树汇总、可置顶、可选运行中优先。
-- 排序走官方 `workspaces.insertBefore`，写进宿主持久顺序（与拖拽等价）；手动拖拽优先到下一次提问。面板挂在 `sidebar.footer.action` + `shell.overlay` 两个官方 Slot 上，不查 DOM 类名。
+- 排序走官方 `workspaces.insertBefore`，写进宿主持久顺序（与拖拽等价）；手动拖拽优先到下一次提问。面板挂在 `plugins.bundle.config` + `shell.overlay` 两个官方 Slot 上，不查 DOM 类名。
 - 只做排序：没有路径迁移、没有移除工作区、没有打开目录、不起子进程。置顶与开关存 `$DSH_HOME/workspace-sort/prefs.json`（桌面端端口随机，localStorage 会丢）。
 
 ### dsh-refusal-guard
@@ -85,7 +85,7 @@ dsh plugin --profile desktop add dsh-cross-memory
 
 ## 在插件市场里
 
-- **1024Store（deepseek1024.com）**：5 个条目已收录，可在 DSH 内置 Community Market 的「发现」页浏览/搜索。
+- **1024Store（deepseek1024.com）**：6 个公开发布条目已收录，可在 DSH 内置 Community Market 的「发现」页浏览/搜索。
 - **dshmarket / awesome-dsh-plugin 精选列表**：条目已提交，合并后随站点与市场索引生效。
 
 ## 安装方式
