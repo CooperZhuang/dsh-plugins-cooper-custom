@@ -14,7 +14,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MemorySync, STORE_GITIGNORE, entryStamp, isEmptyCommitFailure, isEntryPath, isHostDescriptorPath, isPersonaPath, isSessionNotePath, mergeLoopLedgers, mergePersona, newerEntry, newerHostDescriptor, newerSessionNote, nextClockDelay } from '../sync.js'
+import { MemorySync, STORE_GITIGNORE, entryStamp, isEmptyCommitFailure, isEntryPath, isHostDescriptorPath, isPersonaPath, isSessionNotePath, mergeLoopLedgers, mergeNoticeQueues, mergePersona, newerEntry, newerHostDescriptor, newerSessionNote, nextClockDelay } from '../sync.js'
 import { applyConflictPlan, isArchivedEntryPath, projectRootOf } from '../sync-runtime.js'
 import { slugify } from '../storage.js'
 import type { EntryConflict } from '../sync.js'
@@ -204,6 +204,36 @@ test('a committed conflict marker in loops.json is repaired instead of blocking 
   assert.match(merged, /"id": "loop-b"/u)
   assert.doesNotMatch(merged, /^\s*(<<<<<<<|=======|>>>>>>>)/mu, 'no marker line survives')
   assert.doesNotThrow(() => JSON.parse(merged), 'the repaired ledger is valid JSON')
+})
+
+test('the notice queue merges as a union, and a later ack survives a stale copy', () => {
+  const notice = (id: string, createdAt: number, state = 'open', extra: Record<string, unknown> = {}) => ({
+    id, kind: 'digest', createdAt, dueAt: createdAt, title: id, body: id, evidence: ['digest'],
+    dedupeKey: `digest:${id}`, state, ...extra,
+  })
+  const text = (queue: Record<string, unknown>) => JSON.stringify(queue, null, 2) + '\n'
+  const ours = text({ version: 1, lastDigestAt: 100,
+    notices: [notice('a', 1), notice('b', 2)] })
+  const theirs = text({ version: 1, lastDigestAt: 200,
+    notices: [notice('a', 1, 'acked', { ackedAt: 50 }), notice('c', 3)] })
+
+  const merged = mergeNoticeQueues(ours, theirs) ?? ''
+  const parsed = JSON.parse(merged) as { notices: Array<{ id: string; state: string }>; lastDigestAt: number }
+  assert.deepEqual(parsed.notices.map((item) => item.id), ['c', 'b', 'a'], 'newest first, both sides kept')
+  assert.equal(parsed.notices.find((item) => item.id === 'a')?.state, 'acked', 'the further-along copy wins')
+  assert.equal(parsed.lastDigestAt, 200, 'lastDigestAt moves forward')
+  assert.equal(mergeNoticeQueues('not json', 'also not'), undefined, 'a non-queue is still refused')
+})
+
+test('a committed conflict marker in notices.json is repaired instead of blocking the sync', () => {
+  const clean = JSON.stringify({ version: 1, notices: [{ id: 'a', kind: 'digest', createdAt: 1, dueAt: 1, title: 'a', body: 'a', evidence: ['digest'], dedupeKey: 'digest:a', state: 'open' }] }, null, 2)
+  const conflicted = `<<<<<<< HEAD\n${clean}\n=======\n${clean.replace('"id": "a"', '"id": "a-dup"')}\n>>>>>>> abc1234 (memory(host-a): 1 个文件)\n`
+  const other = JSON.stringify({ version: 1, notices: [{ id: 'b', kind: 'digest', createdAt: 2, dueAt: 2, title: 'b', body: 'b', evidence: ['digest'], dedupeKey: 'digest:b', state: 'open' }] }, null, 2)
+  const merged = mergeNoticeQueues(conflicted, other) ?? ''
+  assert.match(merged, /"id": "a"/u)
+  assert.match(merged, /"id": "b"/u)
+  assert.doesNotMatch(merged, /^\s*(<<<<<<<|=======|>>>>>>>)/mu, 'no marker line survives')
+  assert.doesNotThrow(() => JSON.parse(merged), 'the repaired queue is valid JSON')
 })
 
 test('two machines opening different loops keep both and leave the store in sync', async () => {

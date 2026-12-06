@@ -241,6 +241,8 @@ $DSH_HOME/memories/
 └── state.db                    # SQLite 状态
 ```
 
+两台机器共同追加的 `loops.json` / `notices.json` 分叉时按行并集自动合并（按 id 取更靠后的状态，`lastDigestAt` 取较晚值），不会因为另一台先写就让整轮同步中止。
+
 插件自己的日志默认写在 `$DSH_HOME/logs/dsh-cross-memory.log`，单文件到 2 MB 时轮转一代（旧文件改名为 `<path>.1`，只保留这一代）。`npm run report` 只读地汇总日志与 `state.db`：默认读 `$DSH_HOME`（未设置时 `~/.dsh`），`--home=<dir>` 指定别处，`--examples=N` 控制每节展示条数。
 
 ## 隐私边界
