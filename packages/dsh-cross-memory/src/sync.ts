@@ -36,6 +36,8 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { LOOPS_FILE } from './loops.js'
 import type { LoopItem, LoopStore } from './loops.js'
+import { NOTICES_FILE } from './notices.js'
+import type { Notice, NoticeQueue, NoticeState } from './notices.js'
 import { parseEntry } from './storage.js'
 import type { MemoryEntry } from './types.js'
 
@@ -389,6 +391,85 @@ export function mergeLoopLedgers(ours: string, theirs: string): string | undefin
   const loops = [...merged.values()].sort((a, b) => a.openedAt - b.openedAt)
   return JSON.stringify({ version: 1, loops }, null, 2) + '\n'
 }
+
+/** How final one notice is; a queue merge keeps the copy that got further. */
+const NOTICE_STATE_RANK: Record<NoticeState, number> = { open: 0, delivered: 1, acked: 2, expired: 3 }
+
+/** Parse one notices.json text; undefined when it is not a notice queue. */
+function parseNoticeQueue(text: string): NoticeQueue | undefined {
+  try {
+    const body = JSON.parse(text) as Partial<NoticeQueue> | null
+    if (body === null || typeof body !== 'object' || !Array.isArray(body.notices)) return undefined
+    const lastDigestAt = typeof body.lastDigestAt === 'number' ? body.lastDigestAt : undefined
+    return {
+      version: 1,
+      ...(lastDigestAt === undefined ? {} : { lastDigestAt }),
+      notices: body.notices.filter((item): item is Notice => item !== null && typeof item === 'object' && typeof item.id === 'string'),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Every notice queue one conflict side contributes.
+ *
+ * Same trick as {@link ledgersIn}: a botched merge can leave conflict markers in
+ * notices.json, so each branch is parsed separately instead of stripping markers.
+ */
+function queuesIn(text: string): NoticeQueue[] {
+  const direct = parseNoticeQueue(text)
+  if (direct !== undefined) return [direct]
+  if (!/^(<<<<<<<|=======|>>>>>>>)/mu.test(text)) return []
+  const queues: NoticeQueue[] = []
+  for (const branch of ['ours', 'theirs'] as const) {
+    const parsed = parseNoticeQueue(oneMarkerBranch(text, branch))
+    if (parsed !== undefined) queues.push(parsed)
+  }
+  return queues
+}
+
+/** The copy of one notice that survives a merge: the most advanced state, then the latest ack. */
+function pickNotice(ours: Notice, theirs: Notice): Notice {
+  const rank = (notice: Notice): number => NOTICE_STATE_RANK[notice.state] ?? 0
+  if (rank(theirs) !== rank(ours)) return rank(theirs) > rank(ours) ? theirs : ours
+  const acked = (notice: Notice): number => notice.ackedAt ?? 0
+  if (acked(theirs) !== acked(ours)) return acked(theirs) > acked(ours) ? theirs : ours
+  return ours
+}
+
+/**
+ * Merge two versions of the notice queue.
+ *
+ * Both machines enqueue notices (digests, conflicts, loop reminders) into the
+ * same file, so it conflicts as soon as either side enqueues one. A notice is an
+ * independent row: union by id, and for an id both sides know keep the copy in
+ * the most final state. `lastDigestAt` moves forward to the later side.
+ *
+ * @param ours - one side of the conflict, as `git show :2:` returned it.
+ * @param theirs - the other side, as `git show :3:` returned it.
+ * @returns the merged queue text, or undefined when neither side is a queue.
+ */
+export function mergeNoticeQueues(ours: string, theirs: string): string | undefined {
+  const left = queuesIn(ours)
+  const right = queuesIn(theirs)
+  if (left.length === 0 || right.length === 0) return undefined
+  const merged = new Map<string, Notice>()
+  let lastDigestAt: number | undefined
+  for (const queue of [...left, ...right]) {
+    if (typeof queue.lastDigestAt === 'number') {
+      lastDigestAt = lastDigestAt === undefined ? queue.lastDigestAt : Math.max(lastDigestAt, queue.lastDigestAt)
+    }
+    for (const notice of queue.notices) {
+      const previous = merged.get(notice.id)
+      merged.set(notice.id, previous === undefined ? notice : pickNotice(previous, notice))
+    }
+  }
+  const notices = [...merged.values()].sort((a, b) => b.createdAt - a.createdAt)
+  const body: NoticeQueue = { version: 1, ...(lastDigestAt === undefined ? {} : { lastDigestAt }), notices }
+  return JSON.stringify(body, undefined, 2) + '\n'
+}
+
 
 /** Parse one "HH:MM" clock entry into minutes past midnight, or undefined. */
 export function parseClockTime(value: string): number | undefined {
@@ -795,6 +876,13 @@ export class MemorySync {
           const merged = path === LOOPS_FILE ? mergeLoopLedgers(ours, theirs) : undefined
           if (merged !== undefined) {
             await writeFile(join(this.dir, path), merged)
+            mergedByStructure += 1
+            await git(this.dir, ['add', path], this.options.gitTimeoutMs)
+            continue
+          }
+          const queue = path === NOTICES_FILE ? mergeNoticeQueues(ours, theirs) : undefined
+          if (queue !== undefined) {
+            await writeFile(join(this.dir, path), queue)
             mergedByStructure += 1
             await git(this.dir, ['add', path], this.options.gitTimeoutMs)
             continue

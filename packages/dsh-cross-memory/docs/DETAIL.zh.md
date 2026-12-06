@@ -66,6 +66,7 @@ dsh-cross-memory 把会话里值得长期保留的内容（偏好、决定、踩
 - 记忆库本身是 Git 工作副本：写入只做本地提交（`syncDebounceSeconds` 默认 2 秒合并一批），拉取与推送在后台定时进行（`syncClock` 默认 `12:05,18:05`，留空回退到 `syncIntervalMinutes` 默认 10 分钟，`0` 关闭定时器）。同步路径里的任何失败都不会让一次记忆写入失败，也不会把仓库留在 rebase 中间。
 - 记忆库根目录的 `.gitignore` 固定忽略每台机器自己的状态：`state.db`、`state.db-shm`、`state.db-wal`、`index.json`、各级 `**/index.json`、`**/project.json`、`pending/`、`*.log`、`.DS_Store`。
 - 冲突处理：能安全合并的自动合并；可能丢信息的进入**待裁决**；没有可用模型路由时按 `updated` 时间取新版，旧文本留在 Git 历史里。归档条目的冲突按更新时间取新版，不进待裁决。
+- 两份 JSON 台账是两台机器共同追加的，分叉时不再中止同步：`loops.json` 按 id 取最终态、`notices.json` 按 id 取生命周期更靠后的副本，并将 `lastDigestAt` 取较晚值；曾被提交进冲突标记的文件也会按两个分支分别解析后合并（0.2.15）。
 
 ## 浏览器接口与设置页
 
