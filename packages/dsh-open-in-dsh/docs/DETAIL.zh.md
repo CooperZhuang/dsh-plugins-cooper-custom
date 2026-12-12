@@ -5,7 +5,7 @@
 ## 两个方向
 
 - 系统侧：Windows 资源管理器右键「通过 DSH 打开」；macOS 提供 Finder 快速操作、QSpace Pro 服务项，以及终端命令 `dsh-open`。
-- DSH 侧：文件/目录右键菜单提供「用 QSpace Pro / Finder / VS Code / Warp / Terminal 打开」；会话行菜单与右侧文档预览提供「用 QSpace 打开」。
+- DSH 侧：文件右键菜单提供「用 QSpace Pro / Finder / VS Code / Warp / Terminal 打开」；右侧文档预览提供「用 QSpace 打开所在目录」。目录与会话行的入口已移除，交给官方 Open In。
 
 ## 路由
 
@@ -16,7 +16,6 @@
 - `GET /status`：只报当前跟随的页面数与序号，无副作用。
 - `GET /apps`：本平台实际可用的白名单 app，返回 `{ok, platform, apps}`。
 - `POST /open-with`：把已存在的文件/目录交给白名单 app，返回 `{ok, app, path, directory}`。
-- `POST /open-session`：会话行菜单提交会话 ID，宿主解析出 cwd 后用同一套 argv 打开，返回 `{ok, app, sessionId, path, directory}`。
 
 ## 交接通道
 
