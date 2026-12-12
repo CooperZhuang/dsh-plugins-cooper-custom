@@ -36,15 +36,14 @@
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.client.json && node scripts/build-client.mts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
     "prepare": "npm run build",
-    "test": "npm run build && node --check lib/index.js && node --check lib/client.js && node --check .client-build/index.js && node --test test/host.test.ts test/routes.test.ts test/scripts.test.ts test/macos.test.ts test/open-with.test.ts test/session.test.ts test/menu.test.ts test/session-menu.test.ts test/client-config.test.ts"
+    "test": "npm run build && node --check lib/index.js && node --check lib/client.js && node --check .client-build/index.js && node --test test/host.test.ts test/routes.test.ts test/scripts.test.ts test/macos.test.ts test/open-with.test.ts test/menu.test.ts test/client-config.test.ts"
   },
   "engines": {
     "node": ">=24",
     "dsh": "^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1 || ^0.3.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/schemastery": "^3.18.5 || ^3.18.6-alpha.1",
-    "dsh-session-ops": ">=0.1.0"
+    "@deepseek-ai/schemastery": "^3.18.5 || ^3.18.6-alpha.1"
   },
   "keywords": [
     "dsh",
