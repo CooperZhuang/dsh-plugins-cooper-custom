@@ -176,14 +176,14 @@ test('the bundle loads and exports a plugin that injects the menu services', () 
 
 test('apply contributes one menu per target family and registers the labels', async () => {
   await withMounted({}, hostFetch([], []), (mounted) => {
+    // 目录菜单与 Session 行菜单已删除：官方 Open In 覆盖了「用外部应用打开目录」。
+    // 只剩文件菜单（在资源管理器/Finder 里定位该文件），这是官方目录打开器不做的。
     assert.deepEqual(
       mounted.contributions.map((entry) => entry.target + ':' + entry.id).sort(),
-      ['directory:open-with.directory', 'file:open-with.file', 'session:open-with.session'],
+      ['file:open-with.file'],
     )
-    // The file/directory menus keep their shared order; the Session row sits
-    // below the workspace plugin's own rows.
     for (const entry of mounted.contributions) {
-      assert.equal(entry.order, entry.target === 'session' ? 510 : 200)
+      assert.equal(entry.order, 200)
     }
 
     const dictionaries = mounted.dictionaries['dsh-open-in-dsh']
@@ -228,17 +228,6 @@ test('a file target resolves the macOS apps the Host reported, and runs one', as
   })
 })
 
-test('a directory target uses the same catalog and an absolute path passes through', async () => {
-  const launches = []
-  await withMounted({}, hostFetch(['qspace', 'finder', 'terminal'], launches), async (mounted) => {
-    const directory = contribution(mounted.contributions, 'directory')
-    const actions = await directory.resolve({ sessionId: 's1', path: '/abs/docs' }, new AbortController().signal)
-    assert.deepEqual(actions.map((action) => action.id), ['open-with.qspace', 'open-with.finder', 'open-with.terminal'])
-    await actions[1].run()
-    assert.deepEqual(JSON.parse(launches[0].init.body), { path: '/abs/docs', app: 'finder' })
-  })
-})
-
 test('Windows reports Explorer, and only reported apps become actions', async () => {
   const fetchImpl = async (url) => {
     if (url === ROUTE_APPS) return jsonResponse({ ok: true, platform: 'win32', apps: ['explorer', 'rm', 'qspace'] })
@@ -261,13 +250,13 @@ test('nothing is offered when the path cannot be resolved or the Host has no app
     throw new Error('unexpected fetch ' + String(url))
   }
   await withMounted({ sessions: { s1: { cwd: '' } } }, fetchImpl, async (mounted) => {
-    const directory = contribution(mounted.contributions, 'directory')
-    const unresolved = await directory.resolve({ sessionId: 's1', path: 'docs' }, new AbortController().signal)
+    const file = contribution(mounted.contributions, 'file')
+    const unresolved = await file.resolve({ sessionId: 's1', path: 'docs' }, new AbortController().signal)
     assert.deepEqual(unresolved, [])
     // No cwd was needed for that answer, so the availability route was never asked.
     assert.equal(fetches, 0)
 
-    const empty = await directory.resolve({ sessionId: 's1', path: '/abs/docs' }, new AbortController().signal)
+    const empty = await file.resolve({ sessionId: 's1', path: '/abs/docs' }, new AbortController().signal)
     assert.deepEqual(empty, [])
     assert.equal(fetches, 1)
   })

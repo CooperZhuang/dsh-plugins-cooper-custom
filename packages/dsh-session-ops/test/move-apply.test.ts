@@ -305,14 +305,6 @@ test('workspace_create：登记幂等，且拒绝相对路径 / 不存在的路�
     assert.equal(file.ok, false)
     assert.match(file.summary, /不是目录/)
 
-    // 路由与工具共用同一份实现：面板回落时走的就是这条。
-    const res = fakeRes()
-    await moveRoute(state).handler(
-      fakeReq({ url: `${MOVE_API_PREFIX}/workspaceCreate`, method: 'POST', payload: { path: fresh } }),
-      res.res,
-    )
-    assert.equal(res.out.status, 200)
-    assert.equal(JSON.parse(res.out.body).value.workspace.path, fresh)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

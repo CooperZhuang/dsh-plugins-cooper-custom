@@ -909,9 +909,6 @@ export function mountMove(ctx: MoveContext, config: SessionOpsConfig, log: LogFn
     list: async () => mover.list(),
     /** 搬一条会话。 */
     move: async (payload: MoveRequest) => mover.move(payload),
-    /** 登记一个工作区（已登记则原样返回），供面板在没有客户端服务时回落。 */
-    workspaceCreate: async (payload: { path?: unknown; title?: unknown }) =>
-      createOrResolveWorkspace(ctx, payload),
     /** 用 DSH 自己的读取器读回一条会话。 */
     verify: async (payload: { sessionId?: unknown }) => mover.verify(String(payload.sessionId ?? '')),
     /** 能力/诊断。 */

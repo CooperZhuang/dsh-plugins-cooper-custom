@@ -19,5 +19,7 @@
       name: dsh-refusal-guard
       config:
         enabled: true
-        maxRetries: 2
+        # 重试交给官方 llm-retry（provider 侧 retryableCodes 含 CONTENT_REFUSED）；
+        # 本插件只做「连续拒答后排一条续跑消息」，默认不再自己重试。
+        maxRetries: 0
         maxAutoContinuations: 2

@@ -8,7 +8,7 @@
 - 不闪控制台窗口，也不多开浏览器。
 - 桌面版：DSH 没开就把它启动起来；开着但被挡住或缩在托盘里就把它提到最前。
 
-反方向也有入口：DSH 的文件/目录右键菜单提供「用 QSpace Pro / Finder / VS Code / Warp / Terminal 打开」（Windows 是资源管理器）；会话行菜单与右侧文档预览提供「用 QSpace 打开」。见下文「DSH 右键菜单」。
+反方向只剩官方 Open In 覆盖不到的两处：DSH 的**文件**右键菜单提供「在资源管理器/Finder 中显示」（Windows 用 `/select,` 定位文件），右侧文档预览保留「用 QSpace 打开所在目录」。目录右键菜单与会话行菜单已移除——DSH 0.3.0 起官方 `open-in-app` 已从会话头部和文件树提供「用外部应用打开目录」。
 
 ## 平台要求
 
@@ -141,18 +141,16 @@ bundle 自带的 `cordis.patch.yml` 只是默认值；覆盖写在 profile 的 `
 | `GET /status` | 只报当前跟随的页面数与序号，无副作用；返回 `{ok, clients, seq, recent}` |
 | `GET /apps` | 菜单先问本平台有哪些白名单 app 真的装了；返回 `{ok, platform, apps}` |
 | `POST /open-with` | 菜单把已存在的文件/目录交给白名单 app；返回 `{ok, app, path, directory}` |
-| `POST /open-session` | 会话行菜单提交会话 ID，宿主解析出 cwd 后用同一套白名单 argv 打开；返回 `{ok, app, sessionId, path, directory}` |
-
 ### DSH 右键菜单
 
-文件/目录的右键菜单通过内核的 `@deepseek-ai/dsh-client-ui-context-menu` 注册（客户端 `dsh.client.inject` 声明依赖），点开后按宿主报告的可用 app 列动作：
+**文件**的右键菜单通过内核的 `@deepseek-ai/dsh-client-ui-context-menu` 注册（客户端 `dsh.client.inject` 声明依赖），点开后按宿主报告的可用 app 列动作：
 
 | 平台 | 动作 |
 |---|---|
 | macOS | QSpace Pro、Finder、VS Code、Warp、Terminal（装了才出现） |
-| Windows | 资源管理器（目录直接打开，文件用 `/select,` 定位） |
+| Windows | 资源管理器（文件用 `/select,` 定位） |
 
-会话行菜单注册在同一套右键菜单机制上，只提供「在 QSpace 中显示」一项：`qspace` 不可用时整项不出现；会话没有 cwd 时给一条禁用的「会话没有工作目录」。会话行菜单只把会话 ID 交给宿主，目录由宿主从会话头解析。右侧文档预览的 `sidebar.right.tab.document.actions` 另有一个「用 QSpace 打开所在目录」的按钮，走 `/open-with`，传的是当前文件所在目录的绝对路径。
+目录展开与「打开某个目录」交给官方 Open In（会话头部按钮 + 文件树目录打开器），本插件不再注册目录菜单，也不注册会话行菜单。右侧文档预览的 `sidebar.right.tab.document.actions` 另有一个「用 QSpace 打开所在目录」的按钮，走 `/open-with`，传的是当前文件所在目录的绝对路径。
 
 ### 为什么用 SSE 而不是轮询
 

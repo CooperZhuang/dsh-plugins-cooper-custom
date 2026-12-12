@@ -78,15 +78,6 @@ const ROUTE_OPEN_WITH = '/dsh-open-in-dsh/api/v1/open-with'
 const ROUTE_APPS = '/dsh-open-in-dsh/api/v1/apps'
 
 /**
- * The Host's Session route; carried by hand in lib/index.js.
- *
- * The Session-scoped entry (the sidebar row menu) only ever knows a session
- * id. This route is where the Host turns that id into a directory, so the
- * browser half never guesses a cwd and never sends one.
- */
-const ROUTE_OPEN_SESSION = '/dsh-open-in-dsh/api/v1/open-session'
-
-/**
  * Menu order. The Host reports the subset this platform can launch; this list
  * decides how the actions stack when it reports several.
  */
@@ -530,10 +521,6 @@ function createPlugin(require) {
       () => ctx.contextMenus.register({ id: 'open-with.file', target: 'file', order: 200, resolve: resolveActions }),
       'dsh-open-in-dsh: file menu',
     )
-    ctx.effect(
-      () => ctx.contextMenus.register({ id: 'open-with.directory', target: 'directory', order: 200, resolve: resolveActions }),
-      'dsh-open-in-dsh: directory menu',
-    )
 
     /** One QSpace availability answer per page, shared by the rendered controls. */
     const qspace = createAvailability(apps)
@@ -548,81 +535,6 @@ function createPlugin(require) {
       }
     }
 
-    /**
-     * Ask the Host to open one Session's working directory.
-     *
-     * The session id is all this half sends: the Host owns the id-to-cwd
-     * resolution so the browser never invents a path for a Session it is not
-     * currently showing.
-     *
-     * @param app - allowlisted app id.
-     * @param sessionId - the Session to open.
-     * @returns completion; rejects when the Host has no cwd or cannot launch.
-     */
-    const openSession = async (app, sessionId) => {
-      const response = await fetch(ROUTE_OPEN_SESSION, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId: sessionId, app: app }),
-      })
-      let payload = null
-      try {
-        payload = await response.json()
-      } catch {
-        payload = null
-      }
-      if (!response.ok || payload === null || payload.ok !== true) {
-        const reason = payload !== null && typeof payload.reason === 'string' ? payload.reason : 'http-' + String(response.status)
-        throw new Error('dsh-open-in-dsh: open-session ' + app + ' failed (' + reason + ')')
-      }
-    }
-
-    /**
-     * Resolve the Session row menu's contribution.
-     *
-     * Nothing is offered when QSpace cannot be launched; a Session the Client
-     * knows no cwd for still gets a row, disabled with the reason, because a
-     * disappearing item reads as a broken menu.
-     *
-     * @param target - the menu target value: `{sessionId, displayTitle}`.
-     * @param signal - the provider's cancellation signal.
-     * @returns the action array; empty when there is nothing to offer.
-     */
-    const resolveSessionActions = async (target, signal) => {
-      const sessionId =
-        target !== null && typeof target === 'object' && typeof target.sessionId === 'string' ? target.sessionId : ''
-      if (sessionId === '') return []
-      const ids = await apps()
-      if (signal?.aborted) return []
-      if (!ids.includes('qspace')) return []
-      const cwd = ctx.sessions.list.getSnapshot().byId[sessionId]?.cwd
-      if (typeof cwd !== 'string' || cwd === '') {
-        return [{ id: 'qspace', label: t('menu.sessionNoCwd'), disabled: true }]
-      }
-      return [
-        {
-          id: 'qspace',
-          label: t('menu.qspaceSession'),
-          failureLabel: t('menu.failed'),
-          run: () => openSession('qspace', sessionId),
-        },
-      ]
-    }
-
-    ctx.effect(
-      () =>
-        ctx.contextMenus.register({
-          id: 'open-with.session',
-          target: 'session',
-          // Below the workspace plugin's own rows, above its footer actions.
-          order: 510,
-          // A Session's cwd and the active locale both decide what this row
-          // says, so a row already on screen must not keep a stale answer.
-          observe: () => [ctx.sessions.list, ctx.locale],
-          resolve: resolveSessionActions,
-        }),
-      'dsh-open-in-dsh: session menu',
-    )
 
     // The one rendered entry. `slots.inject` waits for the declaration, so a
     // composition without the document preview simply never asks for it.
