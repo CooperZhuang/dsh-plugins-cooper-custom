@@ -102,7 +102,7 @@ tail -n 3 "${DSH_HOME:-$HOME/.dsh}/logs/dsh-rtk-slim.log"
 
 ## 兼容性
 
-- **DSH**：`engines.dsh: ^0.2.1-rc.2 || ^0.2.2-alpha.2`。
+- **DSH**：`engines.dsh: ^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1 || ^0.3.0-rc.1`。
 - **Node.js**：`>=24`。
 - **rtk**：不依赖特定版本；`rtk --version` 能跑即可（下表数字在 rtk 1.1.0 上测得）。
 

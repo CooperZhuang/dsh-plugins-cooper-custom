@@ -31,7 +31,7 @@ dsh plugin --profile desktop add dsh-cross-memory
 
 ## 环境要求
 
-- **DSH**：0.2.2-rc.1 为当前基线（Cordis 4.1.0 / Schemastery 3.19.0）；无作用域包 `engines.dsh` 声明为 `^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1`（`@cooper-zhuang/dsh-workspace-sort` 为 `^0.2.1-0 || ^0.2.2-0 || ^0.2.3-0`）。
+- **DSH**：0.3.0-rc.1 为当前基线；无作用域包 `engines.dsh` 声明为 `^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1 || ^0.3.0-rc.1`（`@cooper-zhuang/dsh-workspace-sort` 为 `^0.2.1-0 || ^0.2.2-0 || ^0.2.3-0 || ^0.3.0-rc.1`）。
 - **Node.js**：`>=24`（与 DSH 宿主自带运行时一致；插件不另装内核包，`@deepseek-ai/*` 由宿主提供）。
 - **pnpm**：从源码安装或本地调试时需要（DSH 插件管理器会调用 profile 自己的 pnpm）。
 - 单包额外依赖：

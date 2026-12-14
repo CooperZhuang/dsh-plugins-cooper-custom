@@ -189,7 +189,7 @@ node --test test/macos.test.ts     # macOS 启动器/安装器 17 个测试
 
 ## 兼容性
 
-- **DSH**：`engines.dsh: ^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1`；Node.js `>=24`。
+- **DSH**：`engines.dsh: ^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1 || ^0.3.0-rc.1`；Node.js `>=24`。
 - **会话存储**：宿主半边通过 `dsh-session-ops/store` 读会话头（peer 依赖，`dsh-session-ops >= 0.1.0`），与 `dsh-session-ops` 共用同一份存储格式。
 - 本插件运行时不 import 任何内核包，只使用内核提供的服务（`webServer`、`workspaces`、`sessions`、`uiWorkspace`、客户端模块系统）；类型层面只 `import type` 了 `@deepseek-ai/cordis` 的 `Volatile`（编译器会擦掉）。接口变化时最坏结果是某个入口失效，不会影响 DSH 本身。
 - DSH 侧「打开方式」菜单依赖内核的 `@deepseek-ai/dsh-client-ui-context-menu` 客户端包。

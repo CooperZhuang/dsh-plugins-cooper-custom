@@ -56,7 +56,7 @@ Restart the host once afterwards.
 
 ## Compatibility
 
-This package declares `engines.dsh: ^0.2.1-rc.2 || ^0.2.2-alpha.2` and Node.js `>=24`. It was checked
+This package declares `engines.dsh: ^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1 || ^0.3.0-rc.1` and Node.js `>=24`. It was checked
 item by item against **DSH 0.2.1-rc.2** (npm `@deepseek-ai/dsh` 0.2.1-rc.2): installing, composing,
 the host route and the browser half all work as before. If a kernel interface changes, the worst case is
 that the plugin stops taking over folder pastes and behaviour falls back to stock — the original
