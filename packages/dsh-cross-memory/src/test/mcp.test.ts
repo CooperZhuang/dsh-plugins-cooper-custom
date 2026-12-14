@@ -5,12 +5,16 @@
  */
 import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { clearDenseMemoryCache, warmEmbeddings } from '../dense.js'
 import { handleMcpRequest, defaultMcpOptions } from '../mcp.js'
 import type { McpServerOptions } from '../mcp.js'
 import { writePersona } from '../persona.js'
+import { MemoryStore } from '../storage.js'
 
 test('MCP server supports initialize, tools/list, persona, write (with redaction), search, read, and projects', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-mcp-'))
@@ -111,4 +115,55 @@ test('defaultMcpOptions keeps dense cache outside memoriesDir', () => {
   const opts = defaultMcpOptions({ DSH_HOME: '/tmp/fake-dsh' })
   assert.equal(opts.memoriesDir, '/tmp/fake-dsh/memories')
   assert.equal(opts.cacheDir, '/tmp/fake-dsh/cache/dsh-cross-memory')
+})
+
+test('MCP memory_search falls back to denseTopK when lexical search finds zero matches', async (t) => {
+  clearDenseMemoryCache()
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-mcp-dense-fallback-'))
+  const cacheDir = join(dir, 'cache')
+  t.after(async () => {
+    clearDenseMemoryCache()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  const store = new MemoryStore(dir)
+  const stored = await store.upsert({
+    scope: 'global',
+    title: '邮件写作风格',
+    body: '对外发信用英文，以顺颂商祺结尾。',
+    tags: ['mail'],
+  }, undefined, 'tool')
+
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { input: string[] }
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ embeddings: parsed.input.map(() => [1, 0]) }))
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))))
+  const port = (server.address() as AddressInfo).port
+  const denseUrl = `http://127.0.0.1:${port}`
+
+  await warmEmbeddings([stored.entry], { url: denseUrl, model: 'test-model', cacheDir })
+
+  const options: McpServerOptions = {
+    memoriesDir: dir,
+    cacheDir,
+    denseEnabled: true,
+    denseUrl,
+    denseModel: 'test-model',
+  }
+  const res = await handleMcpRequest({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'memory_search', arguments: { query: '附件', scope: 'global' } },
+  }, options)
+  const text = (res?.result as { content: { text: string }[] }).content[0]!.text
+  assert.match(text, /邮件写作风格/u)
 })

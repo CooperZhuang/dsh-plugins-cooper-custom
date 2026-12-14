@@ -289,3 +289,47 @@ test('MemoryStore reuses cached entries when directory is unchanged and detects 
   const fresh = await store.list('global', undefined, { fresh: true })
   assert.equal(fresh.length, 2)
 })
+
+test('a duplicate file with a trailing dash in its filename is retired without harming the canonical file or looping', async (t) => {
+  const { store, dir } = await tempStore()
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const canonical = await store.upsert(
+    { scope: 'global', title: 'Canonical rule', body: 'Kept body.', tags: [] },
+    undefined,
+    'tool',
+    Date.parse('2026-02-01T00:00:00.000Z'),
+  )
+
+  // Simulate an older synced copy on disk whose filename still carries a trailing `-`
+  // while its frontmatter `id:` matches the canonical id without the trailing `-`.
+  const { writeFile } = await import('node:fs/promises')
+  await writeFile(join(dir, 'entries', `${canonical.entry.id}-.md`), [
+    '---',
+    `id: ${canonical.entry.id}`,
+    'scope: global',
+    'kind: fact',
+    'title: Canonical rule',
+    'tags:',
+    'created: 2026-01-01T00:00:00.000Z',
+    'updated: 2026-01-01T00:00:00.000Z',
+    '---',
+    '',
+    'Older duplicate body.',
+    '',
+  ].join('\n'))
+
+  const retired: string[] = []
+  store.onRetire = (info) => retired.push(info.id)
+
+  const first = await store.list('global', undefined, { fresh: true })
+  assert.equal(first.length, 1)
+  assert.equal(first[0]!.body, 'Kept body.')
+  assert.deepEqual(retired, [canonical.entry.id])
+
+  const names = (await readdir(join(dir, 'entries'))).filter((name) => name.endsWith('.md'))
+  assert.deepEqual(names, [`${canonical.entry.id}.md`], 'only the canonical file remains on disk')
+
+  const second = await store.list('global', undefined, { fresh: true })
+  assert.equal(second.length, 1)
+  assert.equal(retired.length, 1, 'second load must not re-retire anything')
+})

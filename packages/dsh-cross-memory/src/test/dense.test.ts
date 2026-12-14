@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict'
 import type { ChildProcess, spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -385,6 +385,59 @@ test('denseTopK returns empty cleanly when service is unreachable or similarity 
       timeoutMs: 500,
     })
     assert.equal(offline.length, 0)
+  } finally {
+    clearDenseMemoryCache()
+    await rm(cacheDir, { recursive: true, force: true })
+  }
+})
+
+test('SQLite vector store persists vectors across cache clears and migrates legacy JSON', async () => {
+  clearDenseMemoryCache()
+  const cacheDir = await mkdtemp(join(tmpdir(), 'dsh-dense-sqlite-'))
+  try {
+    const legacyEntry = entry('legacy-1', 'Legacy rule', 'Migrated from JSON')
+    const legacyText = [legacyEntry.title, legacyEntry.body].join('\n')
+    const { createHash } = await import('node:crypto')
+    const legacyHash = createHash('sha1').update(legacyText).digest('hex').slice(0, 16)
+    const vec = new Float32Array([1, 0])
+    const b64 = Buffer.from(vec.buffer, vec.byteOffset, vec.byteLength).toString('base64')
+    await writeFile(join(cacheDir, 'dense-test-model.json'), JSON.stringify({
+      model: 'test-model',
+      vectors: { [legacyHash]: b64 },
+    }))
+
+    let calls = 0
+    await withMockServer((req, res) => {
+      calls += 1
+      const parsed = JSON.parse(req.body) as { input: string[] }
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ embeddings: parsed.input.map(() => [1, 0]) }))
+    }, async (url) => {
+      const migrated = await denseTopK([legacyEntry], 'query matching legacy', {
+        url,
+        model: 'test-model',
+        cacheDir,
+        minScore: 0.9,
+        limit: 2,
+      })
+      assert.equal(migrated.length, 1)
+      assert.equal(migrated[0]!.entry.id, 'legacy-1')
+      assert.equal(calls, 1, 'only the query was embedded after migrating legacy JSON')
+      const dbStat = await stat(join(cacheDir, 'dense.db'))
+      assert.ok(dbStat.size > 0, 'dense.db is created on migration')
+
+      clearDenseMemoryCache()
+      const reloaded = await denseTopK([legacyEntry], 'second query', {
+        url,
+        model: 'test-model',
+        cacheDir,
+        minScore: 0.9,
+        limit: 2,
+      })
+      assert.equal(reloaded.length, 1)
+      assert.equal(calls, 2, 'reloads directly from dense.db after cache clear')
+    })
   } finally {
     clearDenseMemoryCache()
     await rm(cacheDir, { recursive: true, force: true })

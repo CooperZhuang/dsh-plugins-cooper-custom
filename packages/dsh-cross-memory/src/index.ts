@@ -90,6 +90,9 @@ const DENSE_WARMUP_DELAY_MS = 30_000
 /** Minimum interval between automatic local Ollama start attempts. */
 const OLLAMA_AUTOSTART_COOLDOWN_MS = 5 * 60_000
 
+/** Upper bound on lexical candidates passed to dense RRF re-ranking on one turn. */
+const DENSE_RERANK_POOL_LIMIT = 40
+
 /**
  * Let the host event loop breathe between two bounded slices of background work.
  *
@@ -1617,15 +1620,19 @@ export class MemoriesRuntime {
     // One BM25 index over every entry the turn can see, so a global and a
     // project entry are ranked on the same document frequencies.
     const bm25Scores = this.bm25For(states).score(query)
+    // Deduplicate across global and project scopes by id (project wins) so an
+    // entry present in both scopes never double-scores in RRF or gets injected twice.
+    const orderedStates = [...states].sort((left, right) => (left.scope === 'project' ? 0 : 1) - (right.scope === 'project' ? 0 : 1))
+    const seenEligible = new Set<string>()
     const eligible: Credited[] = []
     let near: { id: string; relevance: number; terms: number } | undefined
-    for (const state of states) {
+    for (const state of orderedStates) {
       // The index narrows the scan to entries that share a token with the turn.
       // It is a superset of anything the matcher can accept, and it falls back to
       // the full list when too few candidates remain — so a recall can be slower
       // than it needs to be, never wrong.
       for (const entry of prefilterEntries(state.entries, query)) {
-        if (seen.has(entry.id)) continue
+        if (seen.has(entry.id) || seenEligible.has(entry.id)) continue
         // One gate, two questions — see `matchCredit`. The floor is the caller's
         // knob; the credit rule is structural and is what keeps a Chinese turn
         // from recalling every memory that shares a common word like 插件 or 日志.
@@ -1641,6 +1648,7 @@ export class MemoriesRuntime {
           }
           continue
         }
+        seenEligible.add(entry.id)
         eligible.push({ entry, ...why, bm25: bm25Scores.get(entry.id) ?? 0 })
       }
     }
@@ -1671,20 +1679,24 @@ export class MemoriesRuntime {
       // pass scores only `keys` and `appliesTo` and only runs after the strict
       // gate found nothing. Live aliases beat a retired entry, so this runs
       // before {@link archivedFor}.
+      const seenAlias = new Set<string>()
       const byAlias: Credited[] = []
       // A scaled floor, not the shared one: see {@link ALIAS_FLOOR_SHARE} for the
       // measurement. Keeping the full floor here made the pass fire for English
       // turns and never for Chinese ones.
       const aliasFloor = this.settings.recallMinScore * ALIAS_FLOOR_SHARE
-      for (const state of states) {
+      for (const state of orderedStates) {
         for (const entry of prefilterEntries(state.entries, query)) {
-          if (seen.has(entry.id)) continue
+          if (seen.has(entry.id) || seenAlias.has(entry.id)) continue
           const why = matchCredit(entry, query, aliasFloor, 1, {
             range: window ?? null,
             fields: ['keys', 'appliesTo'],
             ...hub === undefined ? {} : { hub },
           })
-          if (why.about) byAlias.push({ entry, ...why, bm25: bm25Scores.get(entry.id) ?? 0 })
+          if (why.about) {
+            seenAlias.add(entry.id)
+            byAlias.push({ entry, ...why, bm25: bm25Scores.get(entry.id) ?? 0 })
+          }
         }
       }
       if (byAlias.length > 0) {
@@ -1716,7 +1728,13 @@ export class MemoriesRuntime {
         }
       }
       if (this.settings.denseEnabled) {
-        const unseen = states.flatMap((state) => state.entries).filter((entry) => !seen.has(entry.id))
+        const unseenById = new Map<string, MemoryEntry>()
+        for (const state of orderedStates) {
+          for (const entry of state.entries) {
+            if (!seen.has(entry.id) && !unseenById.has(entry.id)) unseenById.set(entry.id, entry)
+          }
+        }
+        const unseen = [...unseenById.values()]
         const semanticHits = await denseTopK(unseen, query, {
           url: DEFAULT_DENSE_URL,
           model: DEFAULT_DENSE_MODEL,
@@ -1797,32 +1815,29 @@ export class MemoriesRuntime {
       }
       return undefined
     }
-    // Optional dense channel: re-rank what the gate admitted by fusing the
-    // lexical order with an embedding order. Only the ORDER changes — the gate
-    // still decides what may be recalled, so this cannot admit an entry the
-    // lexical gate refused. When the service is unreachable, `denseScores`
-    // returns an empty map and the lexical order stands.
-    let rerankedByDense = false
+    // Optional dense channel: re-rank the top lexical candidates by fusing
+    // their BM25 order with an embedding order. Only the ORDER changes — the
+    // lexical gate still decides what may be recalled, and capping the pool keeps
+    // large multi-hundred matches fast.
+    eligible.sort(byStrength)
     if (this.settings.denseEnabled && eligible.length > 1) {
+      const pool = eligible.slice(0, DENSE_RERANK_POOL_LIMIT)
       const dense = await denseScores(
-        eligible.map((item) => item.entry),
+        pool.map((item) => item.entry),
         query,
         { url: DEFAULT_DENSE_URL, model: DEFAULT_DENSE_MODEL, cacheDir: this.denseCacheDir() },
       )
       if (dense.size > 0) {
-        const lexical = [...eligible].sort(byStrength).map((item) => item.entry.id)
+        const lexical = pool.map((item) => item.entry.id)
         const semantic = [...dense.entries()].sort((left, right) => right[1] - left[1]).map(([id]) => id)
         const fused = rrf([lexical, semantic])
-        eligible.sort((left, right) => (fused.get(right.entry.id) ?? 0) - (fused.get(left.entry.id) ?? 0))
-        rerankedByDense = true
-        this.log.info('dsh-cross-memory: session %s recall re-ranked by the dense channel (%d candidates)', session.id, eligible.length)
+        pool.sort((left, right) => (fused.get(right.entry.id) ?? 0) - (fused.get(left.entry.id) ?? 0))
+        eligible.splice(0, pool.length, ...pool)
+        this.log.info('dsh-cross-memory: session %s recall re-ranked by the dense channel (%d candidates)', session.id, pool.length)
       } else if (Date.now() - this.lastOllamaAutoStartAt >= OLLAMA_AUTOSTART_COOLDOWN_MS) {
         this.denseWarmed = false
         this.scheduleDenseWarmup(0)
       }
-    }
-    if (!rerankedByDense) {
-      eligible.sort(byStrength)
     }
     // The one-hop neighbours go in after the seeds and carry no lexical
     // relevance, so they can only fill slots the lexical path left empty — the

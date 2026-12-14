@@ -1212,3 +1212,32 @@ test('resolveLlmRoute treats empty or whitespace provider/model as unset and fal
   assert.equal(resolveLlmRoute(bareSession, '', '', { provider: '', model: '' }), undefined)
   assert.deepEqual(resolveLlmRoute(bareSession, '', '', { provider: 'fb-p', model: 'fb-m' }), { provider: 'fb-p', model: 'fb-m' })
 })
+
+test('runExtraction downgrades high session reasoningEffort to low while preserving route metadata', async () => {
+  const session = stubSession('C:\\work', [{ seq: 1, role: 'user', text: 'Remember this rule.' }])
+  ;(session as unknown as { requestHeader: () => unknown }).requestHeader = () => ({
+    config: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+  })
+  let capturedEffort: unknown
+  const fakeLlm = {
+    stream: (opts: { reasoningEffort?: unknown }) => {
+      capturedEffort = opts.reasoningEffort
+      return (async function* chunks() {
+        yield textChunk('{"memories":[],"summary":"nothing"}')
+        yield { type: 'finish', reason: { kind: 'stop' } } as unknown as StreamChunk
+      })()
+    },
+  }
+  const outcome = await runExtraction(fakeLlm as never, {
+    session,
+    window: collectWindow(session, 0, 10, 10_000),
+    projectLabel: 'project:work',
+    maxOutputTokens: 1024,
+    maxMemories: 5,
+    timeoutMs: 5_000,
+    signal: new AbortController().signal,
+  })
+  assert.equal(capturedEffort, 'low')
+  assert.equal(outcome.kind, 'none')
+  assert.equal(outcome.route?.reasoningEffort, 'high')
+})

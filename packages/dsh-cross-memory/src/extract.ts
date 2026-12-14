@@ -1043,6 +1043,13 @@ export async function runExtraction(llm: LlmRuntime, request: ExtractionRequest)
     source: { kind: MEMORY_SOURCE_KIND },
   })]
   const timeout = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)])
+  // Background extraction only writes JSON; inheriting a high reasoning effort
+  // from the interactive session can spend the entire output token cap before
+  // emitting a single character of JSON.
+  const effort = route.reasoningEffort?.toLowerCase()
+  const downgradedEffort = effort === 'high' || effort === 'xhigh' || effort === 'max'
+    ? ('low' as GenerateOptions['reasoningEffort'])
+    : undefined
   const options: GenerateOptions = {
     provider: route.provider,
     model: route.model,
@@ -1052,6 +1059,7 @@ export async function runExtraction(llm: LlmRuntime, request: ExtractionRequest)
     purpose: 'compaction',
     sessionId: request.session.id,
     signal: timeout,
+    ...downgradedEffort === undefined ? {} : { reasoningEffort: downgradedEffort },
   }
   const assembler = new BlockAssembler()
   for await (const chunk of llm.stream(options)) assembler.push(chunk)

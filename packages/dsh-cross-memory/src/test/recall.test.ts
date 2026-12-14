@@ -580,3 +580,35 @@ test('isSubagentSession detects subagent origin and delegationDepth', () => {
   assert.equal(isSubagentSession({ header: { delegationDepth: 1 } } as unknown as Session), true)
   assert.equal(isSubagentSession({ header: { origin: 'interactive', delegationDepth: 0 } } as unknown as Session), false)
 })
+
+test('recallFor deduplicates entries sharing the same id across project and global scopes', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-recall-dedupe-'))
+  const repo = join(dir, 'repo')
+  await mkdir(join(repo, '.git'), { recursive: true })
+  const runtime = new MemoriesRuntime(stubContext, { memoriesDir: join(dir, 'memories'), autoExtract: false, ragRecall: false })
+  t.after(async () => {
+    runtime.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  await runtime.store.upsert({
+    scope: 'global',
+    title: 'Shared deployment rule',
+    body: 'Global copy of deployment rule with build and deploy steps.',
+    tags: ['deploy'],
+  }, undefined, 'tool', 1_000)
+  await runtime.store.upsert({
+    scope: 'project',
+    title: 'Shared deployment rule',
+    body: 'Project copy of deployment rule with build and deploy steps.',
+    tags: ['deploy'],
+  }, repo, 'tool', 2_000)
+
+  const session = stubSession(repo, 'What is the Shared deployment rule for build and deploy?')
+  const recalled = await runtime.recallFor({ id: 'a1', session } as Agent)
+  assert.ok(recalled !== undefined)
+  const text = (recalled.content[0] as { text: string }).text
+  assert.match(text, /Project copy/u)
+  assert.doesNotMatch(text, /Global copy/u)
+  assert.equal((text.match(/Shared deployment rule/gu) ?? []).length, 1)
+})

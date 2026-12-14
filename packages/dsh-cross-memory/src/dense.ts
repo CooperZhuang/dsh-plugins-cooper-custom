@@ -16,9 +16,10 @@
  * @module dsh-cross-memory/dense
  */
 import { spawn } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { createHash } from 'node:crypto'
+import { mkdir, readFile, stat } from 'node:fs/promises'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import type { MemoryEntry } from './types.js'
 
 /** Where the embedding service is reached; the harness never calls outside the machine by default. */
@@ -57,15 +58,11 @@ interface CacheFile {
 
 const hashOf = (text: string): string => createHash('sha1').update(text).digest('hex').slice(0, 16)
 
-/** Encode a vector as base64 float32 (JSON-safe). */
-function encode(vector: Float32Array): string {
-  return Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength).toString('base64')
-}
-
-/** Decode one base64 float32 blob. */
+/** Decode one base64 float32 blob (alignment-safe copy). */
 function decode(blob: string): Float32Array {
   const buffer = Buffer.from(blob, 'base64')
-  return new Float32Array(buffer.buffer, buffer.byteOffset, buffer.byteLength / 4)
+  const aligned = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
+  return new Float32Array(aligned)
 }
 
 /** Unit-normalize a vector, so cosine is a dot product. */
@@ -296,12 +293,10 @@ async function callService(
   throw new Error('unreachable')
 }
 
-/** In-memory decoded cache keyed by on-disk cache path so recalls avoid re-parsing the JSON file. */
+/** In-memory decoded cache keyed by `<dbPath>\0<model>` so recalls avoid disk I/O and duplicate base64 strings. */
 interface ResidentCache {
   readonly model: string
-  mtimeMs: number
-  size: number
-  readonly encoded: Record<string, string>
+  dbSig: string
   readonly decoded: Map<string, Float32Array>
 }
 
@@ -312,61 +307,157 @@ export function clearDenseMemoryCache(): void {
   residentCaches.clear()
 }
 
-function cachePathFor(options: Pick<DenseOptions, 'cacheDir' | 'model'>): string {
+function dbPathFor(cacheDir: string): string {
+  return join(cacheDir, 'dense.db')
+}
+
+function legacyCachePathFor(options: Pick<DenseOptions, 'cacheDir' | 'model'>): string {
   return `${options.cacheDir}/dense-${options.model.replace(/[^a-z0-9._-]/giu, '_')}.json`
 }
 
-async function loadResidentCache(path: string, model: string): Promise<ResidentCache> {
-  let fileStat: { mtimeMs: number; size: number }
+function cacheKeyFor(dbPath: string, model: string): string {
+  return `${dbPath}\u0000${model}`
+}
+
+async function statSig(path: string): Promise<string> {
   try {
     const st = await stat(path)
-    fileStat = { mtimeMs: st.mtimeMs, size: st.size }
+    return `${st.mtimeMs}:${st.size}`
   } catch {
-    residentCaches.delete(path)
-    return { model, mtimeMs: 0, size: 0, encoded: {}, decoded: new Map() }
+    return '0:0'
   }
+}
 
-  const cached = residentCaches.get(path)
-  if (
-    cached !== undefined
-    && cached.model === model
-    && cached.mtimeMs === fileStat.mtimeMs
-    && cached.size === fileStat.size
-  ) {
+async function dbSignature(dbPath: string): Promise<string> {
+  const [main, wal] = await Promise.all([statSig(dbPath), statSig(`${dbPath}-wal`)])
+  return main === '0:0' && wal === '0:0' ? '' : `${main}|${wal}`
+}
+
+function openVectorDb(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
+    PRAGMA wal_autocheckpoint = 64;
+    CREATE TABLE IF NOT EXISTS vectors (
+      model TEXT NOT NULL,
+      hash TEXT NOT NULL,
+      vec BLOB NOT NULL,
+      PRIMARY KEY (model, hash)
+    );
+  `)
+  return db
+}
+
+function vectorToBlob(vector: Float32Array): Uint8Array {
+  return new Uint8Array(vector.buffer, vector.byteOffset, vector.byteLength)
+}
+
+function blobToVector(blob: Uint8Array): Float32Array {
+  const copy = blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength)
+  return new Float32Array(copy)
+}
+
+async function tryReadLegacyJson(path: string, model: string): Promise<Map<string, Float32Array> | undefined> {
+  try {
+    const candidate = JSON.parse(await readFile(path, 'utf8')) as CacheFile
+    if (candidate.model !== model || typeof candidate.vectors !== 'object' || candidate.vectors === null) {
+      return undefined
+    }
+    const entries = new Map<string, Float32Array>()
+    for (const [key, blob] of Object.entries(candidate.vectors)) {
+      if (typeof blob !== 'string' || blob.length === 0) continue
+      const vector = decode(blob)
+      if (vector.length > 0) entries.set(key, vector)
+    }
+    return entries
+  } catch {
+    return undefined
+  }
+}
+
+async function loadResidentCache(options: Pick<DenseOptions, 'cacheDir' | 'model'>): Promise<ResidentCache> {
+  const dbPath = dbPathFor(options.cacheDir)
+  const key = cacheKeyFor(dbPath, options.model)
+  const existingSig = await dbSignature(dbPath)
+  const cached = residentCaches.get(key)
+  if (cached !== undefined && existingSig.length > 0 && cached.dbSig === existingSig) {
     return cached
   }
 
-  let parsed: CacheFile | undefined
-  try {
-    const candidate = JSON.parse(await readFile(path, 'utf8')) as CacheFile
-    if (candidate.model === model && typeof candidate.vectors === 'object' && candidate.vectors !== null) {
-      parsed = candidate
+  const legacyPath = legacyCachePathFor(options)
+  let hasLegacy = false
+  if (existingSig.length === 0) {
+    try {
+      await stat(legacyPath)
+      hasLegacy = true
+    } catch {
+      hasLegacy = false
     }
-  } catch {
-    parsed = undefined
-  }
-  if (parsed === undefined) {
-    residentCaches.delete(path)
-    return { model, mtimeMs: 0, size: 0, encoded: {}, decoded: new Map() }
+    if (!hasLegacy) {
+      residentCaches.delete(key)
+      return { model: options.model, dbSig: '', decoded: new Map() }
+    }
   }
 
-  const encoded: Record<string, string> = {}
+  await mkdir(options.cacheDir, { recursive: true })
+  const db = openVectorDb(dbPath)
   const decoded = new Map<string, Float32Array>()
-  for (const [key, blob] of Object.entries(parsed.vectors)) {
-    if (typeof blob !== 'string' || blob.length === 0) continue
-    encoded[key] = blob
-    const vector = decode(blob)
-    if (vector.length > 0) decoded.set(key, vector)
+  try {
+    const countRow = db.prepare('SELECT count(*) AS cnt FROM vectors WHERE model = ?').get(options.model) as { cnt: number } | undefined
+    if ((countRow?.cnt ?? 0) === 0) {
+      const legacy = await tryReadLegacyJson(legacyPath, options.model)
+      if (legacy !== undefined && legacy.size > 0) {
+        const insert = db.prepare('INSERT OR REPLACE INTO vectors (model, hash, vec) VALUES (?, ?, ?)')
+        db.exec('BEGIN')
+        try {
+          for (const [hash, vector] of legacy) {
+            insert.run(options.model, hash, vectorToBlob(vector))
+            decoded.set(hash, vector)
+          }
+          db.exec('COMMIT')
+        } catch (error) {
+          db.exec('ROLLBACK')
+          throw error
+        }
+      }
+    }
+    if (decoded.size === 0) {
+      const rows = db.prepare('SELECT hash, vec FROM vectors WHERE model = ?').all(options.model) as { hash: string; vec: Uint8Array }[]
+      for (const row of rows) {
+        if (typeof row.hash !== 'string' || !(row.vec instanceof Uint8Array) || row.vec.byteLength === 0) continue
+        decoded.set(row.hash, blobToVector(row.vec))
+      }
+    }
+  } finally {
+    db.close()
   }
-  const resident: ResidentCache = {
-    model,
-    mtimeMs: fileStat.mtimeMs,
-    size: fileStat.size,
-    encoded,
-    decoded,
-  }
-  residentCaches.set(path, resident)
+
+  const dbSig = await dbSignature(dbPath)
+  const resident: ResidentCache = { model: options.model, dbSig, decoded }
+  residentCaches.set(key, resident)
   return resident
+}
+
+async function persistVectors(cacheDir: string, model: string, rows: readonly { key: string; vector: Float32Array }[]): Promise<string> {
+  await mkdir(cacheDir, { recursive: true })
+  const dbPath = dbPathFor(cacheDir)
+  const db = openVectorDb(dbPath)
+  try {
+    const insert = db.prepare('INSERT OR REPLACE INTO vectors (model, hash, vec) VALUES (?, ?, ?)')
+    db.exec('BEGIN')
+    try {
+      for (const row of rows) insert.run(model, row.key, vectorToBlob(row.vector))
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  } finally {
+    db.close()
+  }
+  return await dbSignature(dbPath)
 }
 
 async function embedInternal(
@@ -375,10 +466,10 @@ async function embedInternal(
   persistCount: number,
   signal?: AbortSignal,
 ): Promise<{ readonly vectors: Float32Array[]; readonly newlyEmbedded: number }> {
-  const path = cachePathFor(options)
-  const resident = await loadResidentCache(path, options.model)
+  const resident = await loadResidentCache(options)
   const missing: { key: string; text: string; persist: boolean }[] = []
   const ephemeral = new Map<string, Float32Array>()
+  const persistedNew: { key: string; vector: Float32Array }[] = []
   const seen = new Set<string>()
   for (let index = 0; index < texts.length; index += 1) {
     const text = texts[index]!
@@ -388,7 +479,6 @@ async function embedInternal(
     missing.push({ key, text, persist: index < persistCount })
   }
   const BATCH = 16
-  let newlyEmbedded = 0
   for (let start = 0; start < missing.length; start += BATCH) {
     signal?.throwIfAborted()
     const batch = missing.slice(start, start + BATCH)
@@ -398,35 +488,21 @@ async function embedInternal(
       const item = batch[index]!
       if (item.persist) {
         resident.decoded.set(item.key, vector)
-        resident.encoded[item.key] = encode(vector)
-        newlyEmbedded += 1
+        persistedNew.push({ key: item.key, vector })
       } else {
         ephemeral.set(item.key, vector)
       }
     }
   }
-  if (newlyEmbedded > 0) {
-    await mkdir(dirname(path), { recursive: true })
-    const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
-    try {
-      await writeFile(tmp, JSON.stringify({ model: resident.model, vectors: resident.encoded }))
-      await rename(tmp, path)
-      const st = await stat(path).catch(() => undefined)
-      if (st !== undefined) {
-        resident.mtimeMs = st.mtimeMs
-        resident.size = st.size
-      }
-      residentCaches.set(path, resident)
-    } catch (error) {
-      await unlink(tmp).catch(() => undefined)
-      throw error
-    }
+  if (persistedNew.length > 0) {
+    resident.dbSig = await persistVectors(options.cacheDir, options.model, persistedNew)
+    residentCaches.set(cacheKeyFor(dbPathFor(options.cacheDir), options.model), resident)
   }
   const vectors = texts.map((text) => {
     const key = hashOf(text)
     return resident.decoded.get(key) ?? ephemeral.get(key) ?? new Float32Array(0)
   })
-  return { vectors, newlyEmbedded }
+  return { vectors, newlyEmbedded: persistedNew.length }
 }
 
 /**
@@ -483,7 +559,7 @@ export async function denseTopK(
   const limit = options.limit ?? 2
   if (limit <= 0) return []
   try {
-    const resident = await loadResidentCache(cachePathFor(options), options.model)
+    const resident = await loadResidentCache(options)
     if (resident.decoded.size === 0) return []
     const candidates: { entry: MemoryEntry; vector: Float32Array }[] = []
     for (const entry of entries) {

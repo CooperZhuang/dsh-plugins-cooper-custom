@@ -452,6 +452,7 @@ async function dedupeEntries(
   projectRoot: string | undefined,
   keep: ReadonlySet<string>,
   similarity: number,
+  fileNames?: ReadonlyMap<MemoryEntry, string>,
 ): Promise<MemoryEntry[]> {
   const tokenCache = new Map<MemoryEntry, { title: Set<string>; body?: Set<string> }>()
   const titleTokensOf = (item: MemoryEntry): Set<string> => {
@@ -531,11 +532,14 @@ async function dedupeEntries(
     // Archived rather than removed: this pass runs without a model's judgement,
     // and a wrong call must stay recoverable with `/memories restore`. Removal is
     // reserved for `/memories forget`, where a person asked for it.
-    const archived = await store.archive(scope, projectRoot, loser.id, Date.now(), 'near-duplicate').catch(() => false)
-    if (!archived) await rm(join(store.entriesDirOf(scope, projectRoot), `${loser.id}.md`), { force: true })
+    const fileName = fileNames?.get(loser)
+    const archived = await store.archive(scope, projectRoot, loser.id, Date.now(), 'near-duplicate', fileName).catch(() => false)
+    if (!archived) {
+      await rm(join(store.entriesDirOf(scope, projectRoot), fileName ?? `${loser.id}.md`), { force: true })
+    }
   }
-  const dropped = new Set(losers.map((loser) => loser.id))
-  return entries.filter((entry) => !dropped.has(entry.id))
+  const dropped = new Set<MemoryEntry>(losers)
+  return entries.filter((entry) => !dropped.has(entry))
 }
 
 /** In-memory index cache keyed by absolute scope directory. */
@@ -1072,6 +1076,7 @@ export class MemoryStore {
       names = []
     }
     const entries: MemoryEntry[] = []
+    const fileNames = new Map<MemoryEntry, string>()
     const sorted = names.sort()
     for (let index = 0; index < sorted.length; index += 1) {
       if (index > 0 && index % 32 === 0) await yieldToEventLoop()
@@ -1079,10 +1084,13 @@ export class MemoryStore {
       const text = await readText(join(entriesDir, name))
       if (text === undefined) continue
       const entry = parseEntry(text, scope, name.replace(/\.md$/u, ''))
-      if (entry !== undefined) entries.push(entry)
+      if (entry !== undefined) {
+        entries.push(entry)
+        fileNames.set(entry, name)
+      }
     }
     entries.sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id))
-    const deduped = await dedupeEntries(entries, this, scope, projectRoot, this.keepIds, similarity)
+    const deduped = await dedupeEntries(entries, this, scope, projectRoot, this.keepIds, similarity, fileNames)
     let fileCount = names.length
     if (deduped.length !== entries.length) {
       const updatedSig = await this.entriesSignature(entriesDir)
@@ -1092,7 +1100,9 @@ export class MemoryStore {
       }
     }
     this.cache.set(dir, { entries: deduped, loadedAt: Date.now(), dirMtimeMs, fileCount, similarity })
-    await this.writeIndex(scope, projectRoot, deduped).catch(() => undefined)
+    if (deduped.length !== entries.length || !(await exists(this.indexPath(scope, projectRoot)))) {
+      await this.writeIndex(scope, projectRoot, deduped).catch(() => undefined)
+    }
     return deduped
   }
 
@@ -1381,8 +1391,11 @@ export class MemoryStore {
     id: string,
     now = Date.now(),
     reason: RetireReason = 'retention',
+    sourceFileName?: string,
   ): Promise<boolean> {
-    const source = await this.entryFile(scope, projectRoot, id)
+    const source = sourceFileName !== undefined
+      ? join(this.entriesDir(scope, projectRoot), sourceFileName)
+      : await this.entryFile(scope, projectRoot, id)
     const text = await readText(source)
     if (text === undefined) return false
     const stamped = text.replace(/^---\r?\n/u, `---\narchived: ${new Date(now).toISOString()}\n`)

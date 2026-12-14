@@ -15,7 +15,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, denseScores, rrf } from './dense.js'
+import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, denseScores, denseTopK, rrf } from './dense.js'
 import { redactSecrets } from './extract.js'
 import { readPersona } from './persona.js'
 import { renderEntry, renderHit } from './render.js'
@@ -188,6 +188,43 @@ async function maybeDenseRerank(
     .slice(0, limit)
 }
 
+/** Semantic fallback for MCP `memory_search` when lexical search yields nothing. */
+async function maybeDenseFallback(
+  groups: readonly ScopeEntries[],
+  query: string,
+  options: McpServerOptions,
+  limit: number,
+  kind: MemoryKind | undefined,
+  tags: readonly string[],
+): Promise<readonly MemoryHit[]> {
+  if (!options.denseEnabled || query.trim().length === 0) return []
+  const wantedTags = tags.map((tag) => tag.trim().toLowerCase()).filter((tag) => tag.length > 0)
+  const byId = new Map<string, MemoryEntry>()
+  for (const group of groups) {
+    for (const entry of group.entries) {
+      if (byId.has(entry.id)) continue
+      if (kind !== undefined && entry.kind !== kind) continue
+      if (wantedTags.length > 0) {
+        const entryTags = new Set(entry.tags.map((tag) => tag.toLowerCase()))
+        if (!wantedTags.every((tag) => entryTags.has(tag))) continue
+      }
+      byId.set(entry.id, entry)
+    }
+  }
+  if (byId.size === 0) return []
+  const cacheDir = options.cacheDir ?? join(dirname(options.memoriesDir), 'cache', 'dsh-cross-memory')
+  const semanticHits = await denseTopK(
+    [...byId.values()],
+    query,
+    { url: options.denseUrl, model: options.denseModel, cacheDir, limit },
+  )
+  return semanticHits.map((hit) => ({
+    entry: hit.entry,
+    score: Math.round(hit.similarity * 100),
+    relevance: Math.round(hit.similarity * 100),
+  }))
+}
+
 /** Execute one MCP tool call. */
 async function executeTool(
   name: string,
@@ -243,7 +280,9 @@ async function executeTool(
         : searchMemories(groups, query, filter)
       const hits = query.length === 0
         ? rawHits.slice(0, limit)
-        : await maybeDenseRerank(rawHits, query, options, limit)
+        : rawHits.length > 0
+          ? await maybeDenseRerank(rawHits, query, options, limit)
+          : await maybeDenseFallback(groups, query, options, limit, kind, tags)
 
       if (hits.length === 0) {
         const hints = query.length === 0 ? [] : suggestAliases(groups, query, 12)
