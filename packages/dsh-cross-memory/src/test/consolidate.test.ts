@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { assertObjectJsonSchema, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
+import { MemoriesRuntime } from '../index.js'
 import {
   CONSOLIDATE_DENY_TOOLS,
   CONSOLIDATE_JSON_SCHEMA,
@@ -626,4 +627,43 @@ test('runConsolidationDirect reports stream error finish via onSkip', async () =
   assert.equal(plan, undefined)
   assert.equal(reasons.length, 1)
   assert.match(reasons[0] ?? '', /error: boom/u)
+})
+
+test('MemoriesRuntime consolidation tolerates a tools service without .schemas()', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-consolidate-tools-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const warnings: string[] = []
+  let activated = false
+  const fakeSubagents = {
+    startActivation: async () => {
+      activated = true
+      return {
+        result: Promise.resolve({ output: [], structured: undefined, stopReason: 'end_turn' }),
+      }
+    },
+  }
+  const runtime = new MemoriesRuntime({
+    get: (key: string) => {
+      if (key === 'tools') return { definitions: () => [{ name: 'bash' }, { name: 'edit_file' }] }
+      if (key === 'subagents') return fakeSubagents
+      return undefined
+    },
+    logger: {
+      info: () => undefined,
+      warn: (fmt: string, ...args: unknown[]) => warnings.push(`${fmt} ${args.join(' ')}`),
+      debug: () => undefined,
+    },
+  } as never, { memoriesDir: dir, autoExtract: false, consolidate: true, consolidateTimeoutMs: 5_000 })
+  runtime.markConsolidatePresetReady(true)
+  t.after(() => runtime.dispose())
+
+  await runtime.store.upsert({ scope: 'global', title: 'Tool check 1', body: 'Body one', tags: [] }, undefined, 'tool')
+  await runtime.store.upsert({ scope: 'global', title: 'Tool check 2', body: 'Body two', tags: [] }, undefined, 'tool')
+  const parent = {
+    session: { id: 's-tools', header: { version: 0, id: 's-tools', createdAt: 0, isSeeded: false } },
+  } as never
+  const outcome = await runtime.consolidateNow(parent, { force: true })
+  assert.equal(outcome, undefined)
+  assert.equal(activated, true)
+  assert.equal(warnings.some((line) => line.includes('schemas is not a function')), false)
 })

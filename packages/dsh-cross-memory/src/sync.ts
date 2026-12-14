@@ -38,6 +38,8 @@ import { LOOPS_FILE } from './loops.js'
 import type { LoopItem, LoopStore } from './loops.js'
 import { NOTICES_FILE } from './notices.js'
 import type { Notice, NoticeQueue, NoticeState } from './notices.js'
+import { REFLECTION_DIR, renderReflectionFile } from './reflection.js'
+import type { ReflectionInsight } from './reflection.js'
 import { parseEntry } from './storage.js'
 import type { MemoryEntry } from './types.js'
 
@@ -295,6 +297,88 @@ export function newerHostDescriptor(ours: string, theirs: string): string | unde
   const hasOrigin = (row: Record<string, unknown>): boolean => typeof row['origin'] === 'string'
   if (hasOrigin(right) !== hasOrigin(left)) return hasOrigin(right) ? theirs : ours
   return ours
+}
+
+/** Whether one repository path is a daily reflection markdown file (`reflections/<date>.md`). */
+export function isReflectionPath(path: string): boolean {
+  return path.startsWith(`${REFLECTION_DIR}/`) && path.endsWith('.md') && !path.slice(REFLECTION_DIR.length + 1).includes('/')
+}
+
+interface ParsedReflection {
+  readonly recognized: boolean
+  readonly createdAt: number
+  readonly insights: ReflectionInsight[]
+}
+
+function parseReflectionDoc(raw: string): ParsedReflection {
+  const cleanLines = raw
+    .replace(/\r\n/gu, '\n')
+    .split('\n')
+    .filter((line) => !/^(?:<{7}|={7}|>{7})/u.test(line))
+  const text = cleanLines.join('\n')
+  let createdAt = 0
+  let recognized = false
+  let body = text
+  if (text.startsWith('---')) {
+    const end = text.indexOf('\n---', 3)
+    if (end > 0) {
+      const header = text.slice(3, end)
+      body = text.slice(end + 4)
+      const createdMatch = /^created:\s*(.+)$/mu.exec(header)
+      if (createdMatch !== null) {
+        const parsed = Date.parse(createdMatch[1]!.trim())
+        if (Number.isFinite(parsed)) {
+          createdAt = parsed
+          recognized = true
+        }
+      }
+      if (/^insights:/mu.test(header)) recognized = true
+    }
+  }
+  if (/^#\s*反思/mu.test(body)) recognized = true
+  const insights: ReflectionInsight[] = []
+  const bodyLines = body.split('\n')
+  for (let index = 0; index < bodyLines.length; index += 1) {
+    const line = bodyLines[index]!
+    if (!line.startsWith('- ')) continue
+    const textPart = line.slice(2).trim()
+    if (textPart.length === 0) continue
+    let evidence: string[] = []
+    const next = bodyLines[index + 1]
+    if (next !== undefined) {
+      const evMatch = /^\s+依据[：:]\s*(.+)$/u.exec(next)
+      if (evMatch !== null) {
+        evidence = evMatch[1]!.split(',').map((id) => id.trim()).filter((id) => id.length > 0)
+        index += 1
+      }
+    }
+    insights.push({ text: textPart, evidence })
+  }
+  return { recognized: recognized || insights.length > 0, createdAt, insights }
+}
+
+/**
+ * Merge two conflicting daily reflection files by keeping insights from both
+ * sides (newer timestamp first) and deduplicating on the leading prefix.
+ */
+export function mergeReflectionFiles(ours: string, theirs: string): string | undefined {
+  const left = parseReflectionDoc(ours)
+  const right = parseReflectionDoc(theirs)
+  if (!left.recognized && !right.recognized) return undefined
+  const newerFirst = right.createdAt > left.createdAt ? [right, left] : [left, right]
+  const merged: ReflectionInsight[] = []
+  const seen = new Set<string>()
+  for (const side of newerFirst) {
+    for (const insight of side.insights) {
+      const key = insight.text.slice(0, 40)
+      if (seen.has(key)) continue
+      seen.add(key)
+      merged.push(insight)
+    }
+  }
+  const stamp = Math.max(left.createdAt, right.createdAt)
+  if (merged.length === 0) return right.createdAt > left.createdAt ? theirs : ours
+  return renderReflectionFile(merged, stamp > 0 ? stamp : Date.now())
 }
 
 export function newerSessionNote(ours: string, theirs: string): string | undefined {
@@ -904,6 +988,13 @@ export class MemorySync {
           const persona = isPersonaPath(path) ? mergePersona(ours, theirs) : undefined
           if (persona !== undefined) {
             await writeFile(join(this.dir, path), persona)
+            mergedByStructure += 1
+            await git(this.dir, ['add', path], this.options.gitTimeoutMs)
+            continue
+          }
+          const reflection = isReflectionPath(path) ? mergeReflectionFiles(ours, theirs) : undefined
+          if (reflection !== undefined) {
+            await writeFile(join(this.dir, path), reflection)
             mergedByStructure += 1
             await git(this.dir, ['add', path], this.options.gitTimeoutMs)
             continue

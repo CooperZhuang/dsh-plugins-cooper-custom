@@ -16,7 +16,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { cosine, denseScores, isLoopbackUrl, probeDense, rrf, startLocalOllama, warmEmbeddings } from '../dense.js'
+import { clearDenseMemoryCache, cosine, denseScores, denseTopK, isLoopbackUrl, probeDense, rrf, startLocalOllama, warmEmbeddings } from '../dense.js'
 import { MemoriesRuntime } from '../index.js'
 import { MemoryStore } from '../storage.js'
 import type { MemoryEntry } from '../types.js'
@@ -294,5 +294,99 @@ test('MemoriesRuntime skips sync warm-up at construction, skips scan when unreac
     MemoryStore.prototype.list = originalList
     runtime?.dispose()
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('resident vector cache avoids re-embedding cached entries and invalidates when cache file changes', async () => {
+  clearDenseMemoryCache()
+  const cacheDir = await mkdtemp(join(tmpdir(), 'dsh-dense-resident-'))
+  try {
+    const firstEntry = entry('a', 'Alpha memory', 'Alpha text')
+    const secondEntry = entry('b', 'Beta memory', 'Beta text')
+    const seenInputs: string[][] = []
+    await withMockServer((req, res) => {
+      const parsed = JSON.parse(req.body) as { input: string[] }
+      seenInputs.push(parsed.input)
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({
+        embeddings: parsed.input.map((text) => (text.includes('Alpha') ? [1, 0] : [0, 1])),
+      }))
+    }, async (url) => {
+      const warmed = await warmEmbeddings([firstEntry], { url, model: 'test-model', cacheDir })
+      assert.deepEqual(warmed, { total: 1, newlyEmbedded: 1 })
+      assert.equal(seenInputs.length, 1)
+
+      // Subsequent denseTopK only embeds the single query (no entry text re-embedded).
+      const hits = await denseTopK([firstEntry, secondEntry], 'Alpha query', {
+        url,
+        model: 'test-model',
+        cacheDir,
+        minScore: 0.9,
+        limit: 2,
+      })
+      assert.equal(hits.length, 1)
+      assert.equal(hits[0]!.entry.id, 'a')
+      assert.deepEqual(seenInputs[1], ['Alpha query'])
+
+      // Clear resident cache and ensure reload from disk works identically without re-embedding entries.
+      clearDenseMemoryCache()
+      const reloadedHits = await denseTopK([firstEntry, secondEntry], 'Alpha query', {
+        url,
+        model: 'test-model',
+        cacheDir,
+        minScore: 0.9,
+        limit: 2,
+      })
+      assert.equal(reloadedHits.length, 1)
+      assert.equal(reloadedHits[0]!.entry.id, 'a')
+      assert.deepEqual(seenInputs[2], ['Alpha query'])
+    })
+  } finally {
+    clearDenseMemoryCache()
+    await rm(cacheDir, { recursive: true, force: true })
+  }
+})
+
+test('denseTopK returns empty cleanly when service is unreachable or similarity is below threshold', async () => {
+  clearDenseMemoryCache()
+  const cacheDir = await mkdtemp(join(tmpdir(), 'dsh-dense-topk-'))
+  try {
+    const e1 = entry('a', 'Email style', 'Use Best regards')
+    const e2 = entry('b', 'Port policy', 'Allocate ports via berth')
+    await withMockServer((req, res) => {
+      const parsed = JSON.parse(req.body) as { input: string[] }
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({
+        embeddings: parsed.input.map((text) => {
+          if (text.includes('Email')) return [1, 0]
+          if (text.includes('Port')) return [0, 1]
+          return [0.2, 0.2]
+        }),
+      }))
+    }, async (url) => {
+      await warmEmbeddings([e1, e2], { url, model: 'test-model', cacheDir })
+      const none = await denseTopK([e1, e2], 'unrelated turn', {
+        url,
+        model: 'test-model',
+        cacheDir,
+        minScore: 0.95,
+        limit: 2,
+      })
+      assert.equal(none.length, 0)
+    })
+
+    const closedPort = await freePort()
+    const offline = await denseTopK([e1, e2], 'Email', {
+      url: `http://127.0.0.1:${closedPort}`,
+      model: 'test-model',
+      cacheDir,
+      timeoutMs: 500,
+    })
+    assert.equal(offline.length, 0)
+  } finally {
+    clearDenseMemoryCache()
+    await rm(cacheDir, { recursive: true, force: true })
   }
 })

@@ -17,7 +17,7 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { MemoryEntry } from './types.js'
 
@@ -26,6 +26,9 @@ export const DEFAULT_DENSE_URL = 'http://127.0.0.1:11434'
 
 /** The model the bench measured. Any embedding model works; the cache is keyed by name. */
 export const DEFAULT_DENSE_MODEL = 'qwen3-embedding:0.6b'
+
+/** Minimum cosine similarity required when dense recall rescues a zero-overlap turn. */
+export const DEFAULT_DENSE_FALLBACK_MIN_SCORE = 0.58
 
 /** Settings for one dense pass. */
 export interface DenseOptions {
@@ -293,27 +296,94 @@ async function callService(
   throw new Error('unreachable')
 }
 
+/** In-memory decoded cache keyed by on-disk cache path so recalls avoid re-parsing the JSON file. */
+interface ResidentCache {
+  readonly model: string
+  mtimeMs: number
+  size: number
+  readonly encoded: Record<string, string>
+  readonly decoded: Map<string, Float32Array>
+}
+
+const residentCaches = new Map<string, ResidentCache>()
+
+/** Clear the process-wide resident dense vector cache (intended for tests). */
+export function clearDenseMemoryCache(): void {
+  residentCaches.clear()
+}
+
+function cachePathFor(options: Pick<DenseOptions, 'cacheDir' | 'model'>): string {
+  return `${options.cacheDir}/dense-${options.model.replace(/[^a-z0-9._-]/giu, '_')}.json`
+}
+
+async function loadResidentCache(path: string, model: string): Promise<ResidentCache> {
+  let fileStat: { mtimeMs: number; size: number }
+  try {
+    const st = await stat(path)
+    fileStat = { mtimeMs: st.mtimeMs, size: st.size }
+  } catch {
+    residentCaches.delete(path)
+    return { model, mtimeMs: 0, size: 0, encoded: {}, decoded: new Map() }
+  }
+
+  const cached = residentCaches.get(path)
+  if (
+    cached !== undefined
+    && cached.model === model
+    && cached.mtimeMs === fileStat.mtimeMs
+    && cached.size === fileStat.size
+  ) {
+    return cached
+  }
+
+  let parsed: CacheFile | undefined
+  try {
+    const candidate = JSON.parse(await readFile(path, 'utf8')) as CacheFile
+    if (candidate.model === model && typeof candidate.vectors === 'object' && candidate.vectors !== null) {
+      parsed = candidate
+    }
+  } catch {
+    parsed = undefined
+  }
+  if (parsed === undefined) {
+    residentCaches.delete(path)
+    return { model, mtimeMs: 0, size: 0, encoded: {}, decoded: new Map() }
+  }
+
+  const encoded: Record<string, string> = {}
+  const decoded = new Map<string, Float32Array>()
+  for (const [key, blob] of Object.entries(parsed.vectors)) {
+    if (typeof blob !== 'string' || blob.length === 0) continue
+    encoded[key] = blob
+    const vector = decode(blob)
+    if (vector.length > 0) decoded.set(key, vector)
+  }
+  const resident: ResidentCache = {
+    model,
+    mtimeMs: fileStat.mtimeMs,
+    size: fileStat.size,
+    encoded,
+    decoded,
+  }
+  residentCaches.set(path, resident)
+  return resident
+}
+
 async function embedInternal(
   texts: readonly string[],
   options: DenseOptions,
   persistCount: number,
   signal?: AbortSignal,
-): Promise<{ readonly cache: CacheFile; readonly ephemeral: Map<string, string>; readonly newlyEmbedded: number }> {
-  const path = `${options.cacheDir}/dense-${options.model.replace(/[^a-z0-9._-]/giu, '_')}.json`
-  let cache: CacheFile = { model: options.model, vectors: {} }
-  try {
-    const parsed = JSON.parse(await readFile(path, 'utf8')) as CacheFile
-    if (parsed.model === options.model && typeof parsed.vectors === 'object' && parsed.vectors !== null) cache = parsed
-  } catch {
-    cache = { model: options.model, vectors: {} }
-  }
+): Promise<{ readonly vectors: Float32Array[]; readonly newlyEmbedded: number }> {
+  const path = cachePathFor(options)
+  const resident = await loadResidentCache(path, options.model)
   const missing: { key: string; text: string; persist: boolean }[] = []
-  const ephemeral = new Map<string, string>()
+  const ephemeral = new Map<string, Float32Array>()
   const seen = new Set<string>()
   for (let index = 0; index < texts.length; index += 1) {
     const text = texts[index]!
     const key = hashOf(text)
-    if (cache.vectors[key] !== undefined || seen.has(key)) continue
+    if (resident.decoded.has(key) || seen.has(key)) continue
     seen.add(key)
     missing.push({ key, text, persist: index < persistCount })
   }
@@ -322,15 +392,16 @@ async function embedInternal(
   for (let start = 0; start < missing.length; start += BATCH) {
     signal?.throwIfAborted()
     const batch = missing.slice(start, start + BATCH)
-    const vectors = await callService(options.url, options.model, batch.map((item) => item.text), options.timeoutMs, signal)
+    const batchVectors = await callService(options.url, options.model, batch.map((item) => item.text), options.timeoutMs, signal)
     for (let index = 0; index < batch.length; index += 1) {
-      const encoded = encode(vectors[index]!)
+      const vector = batchVectors[index]!
       const item = batch[index]!
       if (item.persist) {
-        cache.vectors[item.key] = encoded
+        resident.decoded.set(item.key, vector)
+        resident.encoded[item.key] = encode(vector)
         newlyEmbedded += 1
       } else {
-        ephemeral.set(item.key, encoded)
+        ephemeral.set(item.key, vector)
       }
     }
   }
@@ -338,18 +409,28 @@ async function embedInternal(
     await mkdir(dirname(path), { recursive: true })
     const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
     try {
-      await writeFile(tmp, JSON.stringify(cache))
+      await writeFile(tmp, JSON.stringify({ model: resident.model, vectors: resident.encoded }))
       await rename(tmp, path)
+      const st = await stat(path).catch(() => undefined)
+      if (st !== undefined) {
+        resident.mtimeMs = st.mtimeMs
+        resident.size = st.size
+      }
+      residentCaches.set(path, resident)
     } catch (error) {
       await unlink(tmp).catch(() => undefined)
       throw error
     }
   }
-  return { cache, ephemeral, newlyEmbedded }
+  const vectors = texts.map((text) => {
+    const key = hashOf(text)
+    return resident.decoded.get(key) ?? ephemeral.get(key) ?? new Float32Array(0)
+  })
+  return { vectors, newlyEmbedded }
 }
 
 /**
- * Embed texts, reusing the on-disk cache.
+ * Embed texts, reusing the on-disk and in-memory caches.
  *
  * Failures propagate: the caller decides whether to fall back. The cache is
  * written atomically only after every batch succeeded, so a partial run never
@@ -368,16 +449,13 @@ export async function embed(
   persistCount = texts.length,
   signal?: AbortSignal,
 ): Promise<Float32Array[]> {
-  const { cache, ephemeral } = await embedInternal(texts, options, persistCount, signal)
-  return texts.map((text) => {
-    const key = hashOf(text)
-    return decode(cache.vectors[key] ?? ephemeral.get(key) ?? '')
-  })
+  const { vectors } = await embedInternal(texts, options, persistCount, signal)
+  return vectors
 }
 
 /**
  * Warm the on-disk vector cache for a batch of entries without decoding vectors
- * or suppressing failures.
+ * unnecessarily or suppressing failures.
  */
 export async function warmEmbeddings(
   entries: readonly MemoryEntry[],
@@ -387,6 +465,44 @@ export async function warmEmbeddings(
   if (entries.length === 0) return { total: 0, newlyEmbedded: 0 }
   const { newlyEmbedded } = await embedInternal(entries.map(documentText), options, entries.length, signal)
   return { total: entries.length, newlyEmbedded }
+}
+
+/**
+ * Semantic fallback recall over already-cached entry vectors when lexical
+ * matching admits nothing. Only embeds the single query; never blocks an
+ * interactive turn by embedding uncached entries.
+ */
+export async function denseTopK(
+  entries: readonly MemoryEntry[],
+  query: string,
+  options: DenseOptions & { readonly minScore?: number; readonly limit?: number },
+  signal?: AbortSignal,
+): Promise<readonly { readonly entry: MemoryEntry; readonly similarity: number }[]> {
+  if (entries.length === 0 || query.trim().length === 0) return []
+  const minScore = options.minScore ?? DEFAULT_DENSE_FALLBACK_MIN_SCORE
+  const limit = options.limit ?? 2
+  if (limit <= 0) return []
+  try {
+    const resident = await loadResidentCache(cachePathFor(options), options.model)
+    if (resident.decoded.size === 0) return []
+    const candidates: { entry: MemoryEntry; vector: Float32Array }[] = []
+    for (const entry of entries) {
+      const vector = resident.decoded.get(hashOf(documentText(entry)))
+      if (vector !== undefined) candidates.push({ entry, vector })
+    }
+    if (candidates.length === 0) return []
+    const [queryVector] = await callService(options.url, options.model, [query], options.timeoutMs, signal)
+    if (queryVector === undefined || queryVector.length === 0) return []
+    const scored: { entry: MemoryEntry; similarity: number }[] = []
+    for (const candidate of candidates) {
+      const similarity = cosine(candidate.vector, queryVector)
+      if (similarity >= minScore) scored.push({ entry: candidate.entry, similarity })
+    }
+    scored.sort((left, right) => right.similarity - left.similarity)
+    return scored.slice(0, limit)
+  } catch {
+    return []
+  }
 }
 
 /**

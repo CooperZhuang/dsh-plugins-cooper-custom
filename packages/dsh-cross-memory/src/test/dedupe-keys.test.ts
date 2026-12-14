@@ -9,7 +9,7 @@
  * @module dsh-cross-memory/test/dedupe-keys.test
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -256,4 +256,36 @@ test('a rewrite that omits keys keeps the stored ones', async (t) => {
   await store.upsert({ scope: 'global', title: 'Ship it', body: 'Run the release.', tags: [], keys: ['deploy'] }, undefined, 'auto', 1_000)
   const updated = await store.upsert({ scope: 'global', title: 'Ship it', body: 'Run the release twice.', tags: [] }, undefined, 'auto', 2_000)
   assert.deepEqual([...updated.entry.keys], ['deploy'])
+})
+
+test('MemoryStore reuses cached entries when directory is unchanged and detects external file additions', async (t) => {
+  const { store, dir } = await tempStore()
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await store.upsert({ scope: 'global', title: 'First', body: 'One.', tags: [] }, undefined, 'tool', 1_000)
+
+  const initial = await store.list('global', undefined)
+  assert.equal(initial.length, 1)
+  const cached = await store.list('global', undefined)
+  assert.equal(cached, initial, 'unchanged directory reuses cached array reference')
+
+  // Simulate an external write adding a new file without calling store.upsert().
+  await writeFile(join(dir, 'entries', 'external.md'), [
+    '---',
+    'id: external',
+    'scope: global',
+    'kind: fact',
+    'title: External',
+    'tags:',
+    'created: 2026-01-01T00:00:00.000Z',
+    'updated: 2026-01-02T00:00:00.000Z',
+    '---',
+    '',
+    'Added externally.',
+    '',
+  ].join('\n'))
+
+  // Wait past the 2s short TTL? No need: even if INDEX_TTL_MS hasn't elapsed,
+  // fresh: true sees it, and once past INDEX_TTL_MS the dir-mtime check sees it.
+  const fresh = await store.list('global', undefined, { fresh: true })
+  assert.equal(fresh.length, 2)
 })

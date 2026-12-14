@@ -53,7 +53,7 @@ import { parseTimeRange } from './time.js'
 import { isSubstantiveTurn } from './query.js'
 import { INDEX_OPEN, MEMORY_CLOSE, MEMORY_OPEN, RECALL_OPEN, rankForSummary, renderEntry, renderHit, renderMemoryIndex, renderMemorySummaryResult, renderOpenLoops, renderRecall, renderScopeListing, selectForSummary } from './render.js'
 import { createBm25Index } from './bm25.js'
-import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, denseScores, isLoopbackUrl, probeDense, rrf, startLocalOllama, warmEmbeddings } from './dense.js'
+import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, denseScores, denseTopK, isLoopbackUrl, probeDense, rrf, startLocalOllama, warmEmbeddings } from './dense.js'
 import type { SummaryScope } from './render.js'
 import { findProjectRoot, isWithin } from './workspace.js'
 import { citationRoots, citationWarning, ignoredUnder, missingCitations } from './citations.js'
@@ -345,6 +345,8 @@ export class MemoriesRuntime {
   private consolidateSkip: string | undefined
   /** Hub-term predicates by store signature; see `hubFor`. */
   private readonly hubCache = new Map<string, (term: string) => boolean>()
+  /** BM25 indexes keyed by scope-state signature; see `bm25For`. */
+  private readonly bm25Cache = new Map<string, ReturnType<typeof createBm25Index>>()
   /** Last project-slug conflict scan, with the time it ran. */
   private conflictScan: { at: number; rows: readonly OriginConflict[] } | undefined
   /** Whether the conflict scan has already logged its findings once. */
@@ -1529,6 +1531,24 @@ export class MemoriesRuntime {
     return join(dirname(this.store.memoriesDir), 'cache', 'dsh-cross-memory')
   }
 
+  /** Cached BM25 index over the visible scopes, rebuilt only when entries change. */
+  private bm25For(states: readonly ScopeState[]): ReturnType<typeof createBm25Index> {
+    const signature = states.map((state) => {
+      const first = state.entries[0]
+      const last = state.entries[state.entries.length - 1]
+      return `${state.scope}:${state.label}:${state.entries.length}:${first?.id ?? ''}:${first?.updatedAt ?? 0}:${last?.id ?? ''}`
+    }).join('|')
+    const cached = this.bm25Cache.get(signature)
+    if (cached !== undefined) return cached
+    if (this.bm25Cache.size >= 16) {
+      const oldest = this.bm25Cache.keys().next().value
+      if (oldest !== undefined) this.bm25Cache.delete(oldest)
+    }
+    const built = createBm25Index(states.flatMap((state) => state.entries))
+    this.bm25Cache.set(signature, built)
+    return built
+  }
+
   /**
    * The on-demand recall delta for this step, or `undefined` when nothing is
    * worth adding.
@@ -1596,7 +1616,7 @@ export class MemoriesRuntime {
       || left.entry.title.localeCompare(right.entry.title)
     // One BM25 index over every entry the turn can see, so a global and a
     // project entry are ranked on the same document frequencies.
-    const bm25Scores = createBm25Index(states.flatMap((state) => state.entries)).score(query)
+    const bm25Scores = this.bm25For(states).score(query)
     const eligible: Credited[] = []
     let near: { id: string; relevance: number; terms: number } | undefined
     for (const state of states) {
@@ -1693,6 +1713,42 @@ export class MemoriesRuntime {
             content: [{ type: 'text', text }],
             source: { kind: MEMORY_SOURCE_KIND, form: 'recall' },
           })
+        }
+      }
+      if (this.settings.denseEnabled) {
+        const unseen = states.flatMap((state) => state.entries).filter((entry) => !seen.has(entry.id))
+        const semanticHits = await denseTopK(unseen, query, {
+          url: DEFAULT_DENSE_URL,
+          model: DEFAULT_DENSE_MODEL,
+          cacheDir: this.denseCacheDir(),
+          limit: Math.min(remaining, 2),
+        })
+        if (semanticHits.length > 0) {
+          const picked: MemoryEntry[] = []
+          for (const hit of semanticHits) {
+            if (renderRecall([...picked, hit.entry], this.settings.recallMaxBytes) === undefined) break
+            picked.push(hit.entry)
+          }
+          const rendered = picked.length === 0 ? undefined : renderRecall(picked, this.settings.recallMaxBytes)
+          if (rendered !== undefined) {
+            const text = rendered.replace(
+              RECALL_OPEN,
+              `${RECALL_OPEN}\n以下 ${picked.length} 条按语义向量召回（与当前提问无直接词面重合），请结合上下文参考：`,
+            )
+            this.recallCounts.set(session, used + picked.length)
+            await this.markSurfaced(session, picked)
+            this.recordInjection(session, picked.map((entry) => entry.id))
+            this.log.info(
+              'dsh-cross-memory: session %s recalled %s by dense semantic fallback (top cosine %s)',
+              session.id,
+              picked.map((entry) => entry.id).join(', '),
+              semanticHits[0]!.similarity.toFixed(3),
+            )
+            return createUserMessage({
+              content: [{ type: 'text', text }],
+              source: { kind: MEMORY_SOURCE_KIND, form: 'recall' },
+            })
+          }
         }
       }
       // Nothing live answers this turn. An entry retired by the cap, folded by a
@@ -3841,6 +3897,24 @@ export class MemoriesRuntime {
    * @param root - project scope this pass covers.
    * @returns the disputes that still need a person.
    */
+  /** Collect registered tool names across DSH tool registry versions without throwing. */
+  private registeredToolNames(): Set<string> {
+    const tools = this.ctx.get('tools') as {
+      schemas?: () => readonly { name: string }[]
+      definitions?: () => readonly { name: string }[]
+      list?: () => readonly { name: string }[]
+    } | undefined
+    if (tools === undefined) return new Set()
+    const rows = typeof tools.schemas === 'function'
+      ? tools.schemas()
+      : typeof tools.definitions === 'function'
+        ? tools.definitions()
+        : typeof tools.list === 'function'
+          ? tools.list()
+          : []
+    return new Set(rows.map((item) => item.name))
+  }
+
   private async decideFlagged(
     parent: Agent,
     plan: ConsolidationPlan,
@@ -3873,7 +3947,7 @@ export class MemoriesRuntime {
       entries,
       projectLabel: root === undefined ? NO_PROJECT_LABEL : this.store.target('project', root).label,
       maxUpserts: this.settings.consolidateMaxEntries,
-      denyTools: denyToolsFor(new Set((this.ctx.get('tools')?.schemas() ?? []).map((schema) => schema.name))),
+      denyTools: denyToolsFor(this.registeredToolNames()),
       timeoutMs: this.settings.consolidateTimeoutMs,
       maxOutputTokens: this.settings.extractMaxOutputTokens,
       signal: this.lifecycle.signal,
@@ -3920,7 +3994,7 @@ export class MemoriesRuntime {
       // carries a tool filter. It names only tools the registry actually has:
       // `tools.restrict()` rejects an unknown name, and the list is
       // cross-platform.
-      denyTools: denyToolsFor(new Set((this.ctx.get('tools')?.schemas() ?? []).map((schema) => schema.name))),
+      denyTools: denyToolsFor(this.registeredToolNames()),
       timeoutMs: this.settings.consolidateTimeoutMs,
       // The direct path has no output cap of its own, so it borrows the one the
       // extraction pass already uses: a plan for a full page of memories is the

@@ -14,7 +14,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { MemorySync, STORE_GITIGNORE, entryStamp, isEmptyCommitFailure, isEntryPath, isHostDescriptorPath, isPersonaPath, isSessionNotePath, mergeLoopLedgers, mergeNoticeQueues, mergePersona, newerEntry, newerHostDescriptor, newerSessionNote, nextClockDelay } from '../sync.js'
+import { MemorySync, STORE_GITIGNORE, entryStamp, isEmptyCommitFailure, isEntryPath, isHostDescriptorPath, isPersonaPath, isReflectionPath, isSessionNotePath, mergeLoopLedgers, mergeNoticeQueues, mergePersona, mergeReflectionFiles, newerEntry, newerHostDescriptor, newerSessionNote, nextClockDelay } from '../sync.js'
 import { applyConflictPlan, isArchivedEntryPath, projectRootOf } from '../sync-runtime.js'
 import { slugify } from '../storage.js'
 import type { EntryConflict } from '../sync.js'
@@ -504,4 +504,62 @@ test('an archived conflict path is recognised, so it never becomes a waiting row
   assert.equal(isArchivedEntryPath('projects/alpha/entries/shared.md'), false)
   // A live entry whose id merely contains the word is not an archive file.
   assert.equal(isArchivedEntryPath('entries/archive-cleanup.md'), false)
+})
+
+test('conflicting daily reflection files merge insights from both machines without duplicates', async () => {
+  assert.equal(isReflectionPath('reflections/2026-12-09.md'), true)
+  assert.equal(isReflectionPath('entries/reflections.md'), false)
+
+  const ours = [
+    '---',
+    'created: 2026-12-09T10:00:00.000Z',
+    'insights: 2',
+    '---',
+    '',
+    '# 反思 2026-12-09',
+    '',
+    '- 跨仓库修改前先确认远端是否领先本地。',
+    '  依据：mem-1, mem-2',
+    '- 只有本机生成的洞察条目（Mac 视角）。',
+    '  依据：mem-3',
+    '',
+  ].join('\n')
+  const theirs = [
+    '---',
+    'created: 2026-12-09T18:00:00.000Z',
+    'insights: 2',
+    '---',
+    '',
+    '# 反思 2026-12-09',
+    '',
+    '- 跨仓库修改前先确认远端是否领先本地。',
+    '  依据：mem-1, mem-2',
+    '- 只有另一台机器生成的洞察条目（PC 视角）。',
+    '  依据：mem-4',
+    '',
+  ].join('\n')
+
+  const merged = mergeReflectionFiles(ours, theirs)
+  assert.ok(merged !== undefined)
+  assert.match(merged, /created: 2026-12-09T18:00:00\.000Z/u)
+  assert.match(merged, /insights: 3/u)
+  assert.match(merged, /只有本机生成的洞察条目/u)
+  assert.match(merged, /只有另一台机器生成的洞察条目/u)
+  assert.equal((merged.match(/跨仓库修改前先确认远端是否领先本地/gu) ?? []).length, 1)
+
+  const { remote, left, right } = await twoWayFixture()
+  await mkdir(join(left.dir, 'reflections'), { recursive: true })
+  await writeFile(join(left.dir, 'reflections', '2026-12-09.md'), ours)
+  await left.sync.run('test')
+  await right.sync.run('test')
+  await writeFile(join(left.dir, 'reflections', '2026-12-09.md'), ours.replace('Mac 视角', 'Mac 补充'))
+  await left.sync.run('test')
+  await writeFile(join(right.dir, 'reflections', '2026-12-09.md'), theirs)
+
+  const outcome = await right.sync.run('test')
+  assert.equal(outcome.pushed, true, 'conflicting reflection file merges cleanly and pushes')
+  assert.equal(git(right.dir, 'status', '--porcelain').trim(), '')
+  const pushed = execFileSync('git', ['-C', remote, 'show', 'main:reflections/2026-12-09.md'], { encoding: 'utf8' })
+  assert.match(pushed, /Mac 补充/u)
+  assert.match(pushed, /PC 视角/u)
 })

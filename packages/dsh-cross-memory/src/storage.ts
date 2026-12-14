@@ -453,6 +453,30 @@ async function dedupeEntries(
   keep: ReadonlySet<string>,
   similarity: number,
 ): Promise<MemoryEntry[]> {
+  const tokenCache = new Map<MemoryEntry, { title: Set<string>; body?: Set<string> }>()
+  const titleTokensOf = (item: MemoryEntry): Set<string> => {
+    let cached = tokenCache.get(item)
+    if (cached === undefined) {
+      cached = { title: tokenSet(item.title) }
+      tokenCache.set(item, cached)
+    }
+    return cached.title
+  }
+  const bodyTokensOf = (item: MemoryEntry): Set<string> => {
+    let cached = tokenCache.get(item)
+    if (cached === undefined) {
+      cached = { title: tokenSet(item.title) }
+      tokenCache.set(item, cached)
+    }
+    cached.body ??= tokenSet(item.body)
+    return cached.body
+  }
+  const similarCached = (left: MemoryEntry, right: MemoryEntry): boolean => {
+    if (similarity <= 0) return false
+    if (overlap(titleTokensOf(left), titleTokensOf(right)) < similarity) return false
+    return overlap(bodyTokensOf(left), bodyTokensOf(right)) >= Math.min(0.5, similarity)
+  }
+
   const winners: { title: string; body: string; entry: MemoryEntry }[] = []
   const losers: MemoryEntry[] = []
   for (let index = 0; index < entries.length; index += 1) {
@@ -471,7 +495,7 @@ async function dedupeEntries(
       ? winners.find((candidate) =>
         (candidate.title.length > 0 && containsPhrase(title, candidate.title) && containsPhrase(body, candidate.body))
         || (title.length > 0 && containsPhrase(candidate.title, title) && containsPhrase(candidate.body, body))
-        || (similarity > 0 && isNearDuplicate(entry, candidate.entry, similarity)))
+        || similarCached(entry, candidate.entry))
       : undefined
     // Whichever of the two is about to survive must carry the other's material.
     // (The kept-id branch below can promote the older entry, so the survivor is
@@ -518,10 +542,16 @@ async function dedupeEntries(
 interface IndexCache {
   entries: readonly MemoryEntry[]
   loadedAt: number
+  dirMtimeMs: number
+  fileCount: number
+  similarity: number
 }
 
-/** How long a cached index is trusted before the directory is re-scanned. */
+/** How long a cached index is trusted without even stating the directory. */
 const INDEX_TTL_MS = 2_000
+
+/** Upper bound before a full directory rescan happens even if no files were added/removed. */
+const INDEX_MAX_STALE_MS = 60_000
 
 /** How many per-session evidence notes the store keeps before the oldest go. */
 export const SESSION_NOTE_LIMIT = 200
@@ -982,6 +1012,18 @@ export class MemoryStore {
     }
   }
 
+  private async entriesSignature(entriesDir: string): Promise<{ mtimeMs: number; fileCount: number } | undefined> {
+    try {
+      const dirStat = await stat(entriesDir)
+      const dirents = await readdir(entriesDir, { withFileTypes: true })
+      const fileCount = dirents.filter((dirent) => dirent.isFile() && dirent.name.endsWith('.md')).length
+      return { mtimeMs: dirStat.mtimeMs, fileCount }
+    } catch (error) {
+      if (isMissing(error)) return { mtimeMs: 0, fileCount: 0 }
+      return undefined
+    }
+  }
+
   /**
    * List one scope's entries, newest-updated first. The on-disk `index.json` is
    * preferred while it agrees with the directory's file count; otherwise the
@@ -993,9 +1035,19 @@ export class MemoryStore {
    */
   async list(scope: MemoryScope, projectRoot: string | undefined, options: { fresh?: boolean } = {}): Promise<readonly MemoryEntry[]> {
     const dir = this.scopeDir(scope, projectRoot)
+    const similarity = this.similarityLimit()
     if (options.fresh !== true) {
       const cached = this.cache.get(dir)
-      if (cached !== undefined && Date.now() - cached.loadedAt < INDEX_TTL_MS) return cached.entries
+      const now = Date.now()
+      if (cached !== undefined && cached.similarity === similarity) {
+        if (now - cached.loadedAt < INDEX_TTL_MS) return cached.entries
+        if (now - cached.loadedAt < INDEX_MAX_STALE_MS) {
+          const sig = await this.entriesSignature(this.entriesDir(scope, projectRoot))
+          if (sig !== undefined && sig.mtimeMs === cached.dirMtimeMs && sig.fileCount === cached.fileCount) {
+            return cached.entries
+          }
+        }
+      }
       const inflight = this.pending.get(dir)
       if (inflight !== undefined) return inflight
     }
@@ -1008,8 +1060,11 @@ export class MemoryStore {
   private async load(scope: MemoryScope, projectRoot: string | undefined): Promise<readonly MemoryEntry[]> {
     const dir = this.scopeDir(scope, projectRoot)
     const entriesDir = this.entriesDir(scope, projectRoot)
+    const similarity = this.similarityLimit()
+    let dirMtimeMs = 0
     let names: string[]
     try {
+      dirMtimeMs = (await stat(entriesDir)).mtimeMs
       const dirents = await readdir(entriesDir, { withFileTypes: true })
       names = dirents.filter((dirent) => dirent.isFile() && dirent.name.endsWith('.md')).map((dirent) => dirent.name)
     } catch (error) {
@@ -1027,8 +1082,16 @@ export class MemoryStore {
       if (entry !== undefined) entries.push(entry)
     }
     entries.sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id))
-    const deduped = await dedupeEntries(entries, this, scope, projectRoot, this.keepIds, this.similarityLimit())
-    this.cache.set(dir, { entries: deduped, loadedAt: Date.now() })
+    const deduped = await dedupeEntries(entries, this, scope, projectRoot, this.keepIds, similarity)
+    let fileCount = names.length
+    if (deduped.length !== entries.length) {
+      const updatedSig = await this.entriesSignature(entriesDir)
+      if (updatedSig !== undefined) {
+        dirMtimeMs = updatedSig.mtimeMs
+        fileCount = updatedSig.fileCount
+      }
+    }
+    this.cache.set(dir, { entries: deduped, loadedAt: Date.now(), dirMtimeMs, fileCount, similarity })
     await this.writeIndex(scope, projectRoot, deduped).catch(() => undefined)
     return deduped
   }
