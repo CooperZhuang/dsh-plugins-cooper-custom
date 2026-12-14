@@ -11,9 +11,10 @@
  */
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { deriveEventMessage } from '@deepseek-ai/dsh-session/surface'
+// `dsh-session` 从 0.2.2 起就把 deriveEventMessage 从包根一起导出，0.3.0-rc.1 直接删掉了
+// `./surface` 子路径（只剩 `.` / `./types` / `./src/*`）。走包根在两条版本线上都成立。
+import { deriveEventMessage, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
-import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { MEMORY_SOURCE_KIND, toMemoryKind } from './types.js'
 import type { MemoryDraft, MemoryScope } from './types.js'
 import { tokenize } from './search.js'
