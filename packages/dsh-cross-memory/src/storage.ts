@@ -94,6 +94,9 @@ export interface OriginConflict {
   readonly origins: readonly string[]
 }
 
+/** Yield to the host event loop between slices of heavy directory scans or dedupe passes. */
+const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve))
+
 /** Whether a filesystem error means "absent". */
 function isMissing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error
@@ -452,7 +455,9 @@ async function dedupeEntries(
 ): Promise<MemoryEntry[]> {
   const winners: { title: string; body: string; entry: MemoryEntry }[] = []
   const losers: MemoryEntry[] = []
-  for (const entry of entries) {
+  for (let index = 0; index < entries.length; index += 1) {
+    if (index > 0 && index % 64 === 0) await yieldToEventLoop()
+    const entry = entries[index]!
     const title = fingerprint(entry.title)
     const body = fingerprint(entry.body)
     // Two different rules live here and they deserve different trust. An equal
@@ -1012,7 +1017,10 @@ export class MemoryStore {
       names = []
     }
     const entries: MemoryEntry[] = []
-    for (const name of names.sort()) {
+    const sorted = names.sort()
+    for (let index = 0; index < sorted.length; index += 1) {
+      if (index > 0 && index % 32 === 0) await yieldToEventLoop()
+      const name = sorted[index]!
       const text = await readText(join(entriesDir, name))
       if (text === undefined) continue
       const entry = parseEntry(text, scope, name.replace(/\.md$/u, ''))

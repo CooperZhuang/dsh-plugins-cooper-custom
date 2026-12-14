@@ -53,7 +53,7 @@ import { parseTimeRange } from './time.js'
 import { isSubstantiveTurn } from './query.js'
 import { INDEX_OPEN, MEMORY_CLOSE, MEMORY_OPEN, RECALL_OPEN, rankForSummary, renderEntry, renderHit, renderMemoryIndex, renderMemorySummaryResult, renderOpenLoops, renderRecall, renderScopeListing, selectForSummary } from './render.js'
 import { createBm25Index } from './bm25.js'
-import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, denseScores, rrf } from './dense.js'
+import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, denseScores, isLoopbackUrl, probeDense, rrf, startLocalOllama, warmEmbeddings } from './dense.js'
 import type { SummaryScope } from './render.js'
 import { findProjectRoot, isWithin } from './workspace.js'
 import { citationRoots, citationWarning, ignoredUnder, missingCitations } from './citations.js'
@@ -83,6 +83,12 @@ export const name = 'memories'
 
 /** Budget for the extraction a shutdown is allowed to wait for. */
 const EXIT_FLUSH_TIMEOUT_MS = 8_000
+
+/** Delay before background dense warm-up so host startup RPCs finish uncontested. */
+const DENSE_WARMUP_DELAY_MS = 30_000
+
+/** Minimum interval between automatic local Ollama start attempts. */
+const OLLAMA_AUTOSTART_COOLDOWN_MS = 5 * 60_000
 
 /**
  * Let the host event loop breathe between two bounded slices of background work.
@@ -377,6 +383,10 @@ export class MemoriesRuntime {
    */
   private readonly capped = new Map<string, { hits: number; until: number; cause: string }>()
   private readonly lifecycle = new AbortController()
+  private denseWarmTimer: NodeJS.Timeout | undefined
+  private denseWarmAbort: AbortController | undefined
+  private denseWarmed = false
+  private lastOllamaAutoStartAt = 0
   /** The plugin's own logger: the host logger, plus the decision facade. */
   private readonly log: MemoryLog
   /**
@@ -414,23 +424,111 @@ export class MemoriesRuntime {
       llm: () => this.llm,
       log: this.log,
     })
-    // Dense warm-up: embedding the whole store costs under a minute on a local
-    // 0.6b model and must not land inside a user's turn. Fire and forget; the
-    // first recall after this is a cache hit (measured 0.04s).
-    if (this.settings.denseEnabled) void this.warmDense().catch(() => undefined)
   }
 
-  /** Embed the store once in the background so the first recall is not the slow one. */
-  private async warmDense(): Promise<void> {
-    const entries = [...await this.store.list('global', undefined)]
-    for (const slug of await this.store.listProjects()) {
-      const descriptor = await this.store.readProjectDescriptor(slug)
-      if (descriptor === undefined) continue
-      entries.push(...await this.store.list('project', descriptor.root).catch(() => []))
+  /**
+   * Schedule background dense warm-up if enabled, clearing any pending timer
+   * or in-flight pass first.
+   */
+  scheduleDenseWarmup(delayMs = DENSE_WARMUP_DELAY_MS): void {
+    this.stopDenseWarmup()
+    if (!this.settings.denseEnabled) {
+      this.denseWarmed = false
+      return
     }
-    if (entries.length === 0) return
-    await denseScores(entries, 'warm-up', { url: DEFAULT_DENSE_URL, model: DEFAULT_DENSE_MODEL, cacheDir: this.denseCacheDir() })
-    this.log.info('dsh-cross-memory: dense channel warmed (%d entries)', entries.length)
+    if (this.denseWarmed) return
+    if (process.env['NODE_TEST_CONTEXT'] !== undefined) return
+    const timer = setTimeout(() => {
+      this.denseWarmTimer = undefined
+      void this.runDenseWarmup().catch((error: unknown) => {
+        this.log.warn('dsh-cross-memory: dense channel warm-up failed: %s', error instanceof Error ? error.message : String(error))
+      })
+    }, delayMs)
+    timer.unref?.()
+    this.denseWarmTimer = timer
+  }
+
+  /** Cancel any scheduled or active dense warm-up pass. */
+  stopDenseWarmup(): void {
+    if (this.denseWarmTimer !== undefined) clearTimeout(this.denseWarmTimer)
+    this.denseWarmTimer = undefined
+    if (this.denseWarmAbort !== undefined) {
+      this.denseWarmAbort.abort(new Error('dense warm-up cancelled'))
+      this.denseWarmAbort = undefined
+    }
+  }
+
+  /**
+   * Probe the embedding service (auto-starting local Ollama if needed), then
+   * cooperatively warm the vector cache without blocking the event loop.
+   */
+  async runDenseWarmup(overrides?: {
+    readonly url?: string
+    readonly model?: string
+    readonly startOllama?: typeof startLocalOllama
+  }): Promise<'warmed' | 'skipped' | 'failed'> {
+    if (this.denseWarmAbort !== undefined) {
+      this.denseWarmAbort.abort(new Error('dense warm-up superseded'))
+    }
+    const controller = new AbortController()
+    this.denseWarmAbort = controller
+    const signal = AbortSignal.any([this.lifecycle.signal, controller.signal])
+    const url = overrides?.url ?? DEFAULT_DENSE_URL
+    const model = overrides?.model ?? DEFAULT_DENSE_MODEL
+    const starter = overrides?.startOllama ?? startLocalOllama
+
+    try {
+      let probe = await probeDense({ url, model }, signal)
+      if (!probe.ok && probe.reason === 'unreachable' && isLoopbackUrl(url)) {
+        if (Date.now() - this.lastOllamaAutoStartAt >= OLLAMA_AUTOSTART_COOLDOWN_MS) {
+          this.lastOllamaAutoStartAt = Date.now()
+          this.log.info('dsh-cross-memory: dense embedding service unreachable, starting local ollama')
+          const start = await starter(url, signal)
+          if (start.started) {
+            probe = await probeDense({ url, model }, signal)
+          } else {
+            this.log.warn('dsh-cross-memory: could not start local ollama (%s); dense channel warm-up skipped', start.reason ?? 'unknown')
+            return 'skipped'
+          }
+        }
+      }
+
+      if (!probe.ok) {
+        if (probe.reason === 'model-missing') {
+          this.log.warn('dsh-cross-memory: dense model %s is not installed in ollama (run `ollama pull %s`); warm-up skipped', model, model)
+        } else {
+          this.log.warn('dsh-cross-memory: dense channel warm-up skipped (%s)', probe.message)
+        }
+        return 'skipped'
+      }
+
+      if (signal.aborted || !this.settings.denseEnabled) return 'skipped'
+      const entries = [...await this.store.list('global', undefined)]
+      await yieldToEventLoop()
+      for (const slug of await this.store.listProjects()) {
+        if (signal.aborted || !this.settings.denseEnabled) return 'skipped'
+        const descriptor = await this.store.readProjectDescriptor(slug)
+        if (descriptor === undefined) continue
+        entries.push(...await this.store.list('project', descriptor.root).catch(() => []))
+        await yieldToEventLoop()
+      }
+
+      if (entries.length === 0) {
+        this.denseWarmed = true
+        return 'warmed'
+      }
+
+      const stats = await warmEmbeddings(entries, { url, model, cacheDir: this.denseCacheDir() }, signal)
+      this.denseWarmed = true
+      this.log.info('dsh-cross-memory: dense channel warmed (%d entries, %d new)', stats.total, stats.newlyEmbedded)
+      return 'warmed'
+    } catch (error) {
+      if (signal.aborted) return 'skipped'
+      this.log.warn('dsh-cross-memory: dense channel warm-up failed: %s', error instanceof Error ? error.message : String(error))
+      return 'failed'
+    } finally {
+      if (this.denseWarmAbort === controller) this.denseWarmAbort = undefined
+    }
   }
 
   /**
@@ -490,6 +588,7 @@ export class MemoriesRuntime {
   dispose(): void {
     this.stopPeriodicExtraction()
     this.storeSync.stop()
+    this.stopDenseWarmup()
     if (this.exitFlushInstalled) {
       process.off('beforeExit', this.exitFlush)
       this.exitFlushInstalled = false
@@ -1661,6 +1760,9 @@ export class MemoriesRuntime {
         eligible.sort((left, right) => (fused.get(right.entry.id) ?? 0) - (fused.get(left.entry.id) ?? 0))
         rerankedByDense = true
         this.log.info('dsh-cross-memory: session %s recall re-ranked by the dense channel (%d candidates)', session.id, eligible.length)
+      } else if (Date.now() - this.lastOllamaAutoStartAt >= OLLAMA_AUTOSTART_COOLDOWN_MS) {
+        this.denseWarmed = false
+        this.scheduleDenseWarmup(0)
       }
     }
     if (!rerankedByDense) {
@@ -4665,10 +4767,12 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   onSettingsCommit = () => {
     activeRuntime.startPeriodicExtraction()
     activeRuntime.startPeriodicSync()
+    activeRuntime.scheduleDenseWarmup()
     activeRuntime.reportSettingsIssues()
   }
   activeRuntime.startPeriodicExtraction()
   activeRuntime.startPeriodicSync()
+  activeRuntime.scheduleDenseWarmup()
   activeRuntime.reportSettingsIssues()
 
   // The Memories page reads and edits memories through the Typert gateway, so

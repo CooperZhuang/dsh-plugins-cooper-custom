@@ -8,8 +8,17 @@
  * @module dsh-cross-memory/test/dense.test
  */
 import assert from 'node:assert/strict'
+import type { ChildProcess, spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
-import { cosine, denseScores, rrf } from '../dense.js'
+import { cosine, denseScores, isLoopbackUrl, probeDense, rrf, startLocalOllama, warmEmbeddings } from '../dense.js'
+import { MemoriesRuntime } from '../index.js'
+import { MemoryStore } from '../storage.js'
 import type { MemoryEntry } from '../types.js'
 
 function entry(id: string, title: string, body: string): MemoryEntry {
@@ -18,6 +27,34 @@ function entry(id: string, title: string, body: string): MemoryEntry {
     tags: [], keys: [], createdAt: 0, updatedAt: 0, uses: 0,
     lastUsedAt: 0, lastSurfacedAt: 0, source: 'auto',
   }
+}
+
+async function withMockServer(
+  handler: (req: { method: string; url: string; body: string }, res: { statusCode: number; setHeader: (k: string, v: string) => void; end: (data?: string) => void }) => void,
+  fn: (url: string) => Promise<void>,
+): Promise<void> {
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      handler({ method: req.method ?? '', url: req.url ?? '', body: Buffer.concat(chunks).toString('utf8') }, res)
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+  try {
+    await fn(`http://127.0.0.1:${port}`)
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
+  }
+}
+
+async function freePort(): Promise<number> {
+  const server = createServer()
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as AddressInfo).port
+  await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
+  return port
 }
 
 test('fusion sums reciprocal ranks and keeps the better-placed entry first', () => {
@@ -53,4 +90,209 @@ test('an empty query or an empty store scores nothing without calling out', asyn
   const options = { url: 'http://127.0.0.1:1', model: 'test-model', cacheDir: '/tmp/dsh-cross-memory-dense-test' }
   assert.equal((await denseScores(entries, '', options)).size, 0)
   assert.equal((await denseScores([], '插件日志', options)).size, 0)
+})
+
+test('isLoopbackUrl matches loopback hosts and rejects remote or invalid URLs', () => {
+  assert.equal(isLoopbackUrl('http://127.0.0.1:11434'), true)
+  assert.equal(isLoopbackUrl('http://localhost:11434'), true)
+  assert.equal(isLoopbackUrl('http://[::1]:11434'), true)
+  assert.equal(isLoopbackUrl('https://example.com:11434'), false)
+  assert.equal(isLoopbackUrl('not a url'), false)
+})
+
+test('probeDense classifies unreachable, missing model, and ready endpoints', async () => {
+  const closedPort = await freePort()
+  const unreachable = await probeDense({ url: `http://127.0.0.1:${closedPort}`, model: 'test-model', timeoutMs: 1_000 })
+  assert.equal(unreachable.ok, false)
+  if (!unreachable.ok) assert.equal(unreachable.reason, 'unreachable')
+
+  await withMockServer((_req, res) => {
+    res.statusCode = 404
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ error: 'model "test-model" not found' }))
+  }, async (url) => {
+    const missing = await probeDense({ url, model: 'test-model' })
+    assert.equal(missing.ok, false)
+    if (!missing.ok) assert.equal(missing.reason, 'model-missing')
+  })
+
+  await withMockServer((_req, res) => {
+    res.statusCode = 200
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ embeddings: [[1, 0, 0]] }))
+  }, async (url) => {
+    const ok = await probeDense({ url, model: 'test-model' })
+    assert.deepEqual(ok, { ok: true })
+  })
+})
+
+test('warmEmbeddings throws on failure, caches incrementally, and respects AbortSignal', async () => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'dsh-dense-warm-'))
+  try {
+    const entries = [
+      entry('a', 'First memory', 'Alpha body'),
+      entry('b', 'Second memory', 'Beta body'),
+    ]
+    const closedPort = await freePort()
+    await assert.rejects(() => warmEmbeddings(entries, {
+      url: `http://127.0.0.1:${closedPort}`,
+      model: 'test-model',
+      cacheDir,
+      timeoutMs: 1_000,
+    }))
+
+    let hits = 0
+    await withMockServer((req, res) => {
+      hits += 1
+      const parsed = JSON.parse(req.body) as { input: string[] }
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ embeddings: parsed.input.map(() => [1, 0]) }))
+    }, async (url) => {
+      const first = await warmEmbeddings(entries, { url, model: 'test-model', cacheDir })
+      assert.deepEqual(first, { total: 2, newlyEmbedded: 2 })
+      assert.equal(hits, 1)
+
+      const second = await warmEmbeddings(entries, { url, model: 'test-model', cacheDir })
+      assert.deepEqual(second, { total: 2, newlyEmbedded: 0 })
+      assert.equal(hits, 1, 'cached entries do not hit the service again')
+
+      const ac = new AbortController()
+      ac.abort(new Error('cancelled'))
+      await assert.rejects(() => warmEmbeddings([entry('c', 'Third', 'Gamma')], { url, model: 'test-model', cacheDir }, ac.signal))
+    })
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true })
+  }
+})
+
+test('startLocalOllama guards non-loopback, handles ENOENT, and polls until ready', async () => {
+  let spawnCalls = 0
+  const spySpawn = (() => {
+    spawnCalls += 1
+    return new EventEmitter() as unknown as ChildProcess
+  }) as unknown as typeof spawn
+
+  const nonLoopback = await startLocalOllama('https://ollama.example.com:11434', undefined, { spawnFn: spySpawn })
+  assert.equal(nonLoopback.started, false)
+  assert.equal(spawnCalls, 0)
+
+  const missingSpawn = (() => {
+    const child = new EventEmitter() as unknown as ChildProcess
+    queueMicrotask(() => child.emit('error', Object.assign(new Error('not found'), { code: 'ENOENT' })))
+    return child
+  }) as unknown as typeof spawn
+  const missing = await startLocalOllama('http://127.0.0.1:11434', undefined, {
+    spawnFn: missingSpawn,
+    candidates: ['ollama'],
+  })
+  assert.equal(missing.started, false)
+
+  await withMockServer((req, res) => {
+    res.statusCode = req.url === '/api/version' ? 200 : 404
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ version: '0.40.22' }))
+  }, async (url) => {
+    const okSpawn = (() => {
+      const child = Object.assign(new EventEmitter(), { unref: () => undefined }) as unknown as ChildProcess
+      queueMicrotask(() => child.emit('spawn'))
+      return child
+    }) as unknown as typeof spawn
+    const started = await startLocalOllama(url, undefined, {
+      spawnFn: okSpawn,
+      candidates: ['ollama'],
+      pollIntervalMs: 20,
+      maxWaitMs: 1_000,
+    })
+    assert.deepEqual(started, { started: true })
+  })
+})
+
+test('MemoriesRuntime skips sync warm-up at construction, skips scan when unreachable, and warms after auto-start', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-dense-runtime-'))
+  const logs: { level: 'info' | 'warn'; message: string }[] = []
+  const captureContext = {
+    get: () => undefined,
+    logger: {
+      info: (fmt: string, ...args: unknown[]) => logs.push({ level: 'info', message: `${fmt} ${args.join(' ')}` }),
+      warn: (fmt: string, ...args: unknown[]) => logs.push({ level: 'warn', message: `${fmt} ${args.join(' ')}` }),
+      debug: () => undefined,
+    },
+  } as never
+
+  const originalList = MemoryStore.prototype.list
+  let listCalls = 0
+  MemoryStore.prototype.list = async function (...args) {
+    listCalls += 1
+    return originalList.apply(this, args)
+  }
+
+  let runtime: MemoriesRuntime | undefined
+  try {
+    runtime = new MemoriesRuntime(captureContext, {
+      memoriesDir: join(dir, 'memories'),
+      dshHome: dir,
+      autoExtract: false,
+      denseEnabled: true,
+    })
+    assert.equal(listCalls, 0, 'constructing MemoriesRuntime must not synchronously scan the store')
+
+    await runtime.store.upsert({ scope: 'global', title: 'Warmup entry', body: 'Stored body', tags: [] }, undefined, 'tool')
+    listCalls = 0
+
+    const closedPort = await freePort()
+    const failedOutcome = await runtime.runDenseWarmup({
+      url: `http://127.0.0.1:${closedPort}`,
+      model: 'test-model',
+      startOllama: async () => ({ started: false, reason: 'ollama missing' }),
+    })
+    assert.equal(failedOutcome, 'skipped')
+    assert.equal(listCalls, 0, 'unreachable embedding service must not trigger store.list()')
+    assert.equal(logs.some((line) => line.message.includes('warmed')), false)
+
+    // Reset runtime so cooldown allows another auto-start test cleanly.
+    runtime.dispose()
+    logs.length = 0
+    runtime = new MemoriesRuntime(captureContext, {
+      memoriesDir: join(dir, 'memories'),
+      dshHome: dir,
+      autoExtract: false,
+      denseEnabled: true,
+    })
+
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', (chunk: Buffer) => chunks.push(chunk))
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { input: string[] }
+        res.statusCode = 200
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({ embeddings: body.input.map(() => [1, 0]) }))
+      })
+    })
+    let listening = false
+    try {
+      const pendingPort = await freePort()
+      const warmedOutcome = await runtime.runDenseWarmup({
+        url: `http://127.0.0.1:${pendingPort}`,
+        model: 'test-model',
+        startOllama: async () => {
+          await new Promise<void>((resolve) => server.listen(pendingPort, '127.0.0.1', resolve))
+          listening = true
+          return { started: true }
+        },
+      })
+      assert.equal(warmedOutcome, 'warmed')
+      assert.ok(listCalls > 0, 'store is scanned once embedding service becomes reachable')
+      assert.equal(logs.some((line) => line.level === 'info' && line.message.includes('warmed')), true)
+    } finally {
+      if (listening) {
+        await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())))
+      }
+    }
+  } finally {
+    MemoryStore.prototype.list = originalList
+    runtime?.dispose()
+    await rm(dir, { recursive: true, force: true })
+  }
 })

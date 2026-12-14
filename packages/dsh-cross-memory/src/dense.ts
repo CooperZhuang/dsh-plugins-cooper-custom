@@ -15,6 +15,7 @@
  *
  * @module dsh-cross-memory/dense
  */
+import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -80,16 +81,201 @@ function isConnRefused(error: unknown): boolean {
   return record.code === 'ECONNREFUSED' || record.cause?.code === 'ECONNREFUSED'
 }
 
+const UNREACHABLE_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH'])
+
+function isUnreachable(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const record = error as { code?: unknown; cause?: { code?: unknown } }
+  return (typeof record.code === 'string' && UNREACHABLE_CODES.has(record.code))
+    || (typeof record.cause?.code === 'string' && UNREACHABLE_CODES.has(record.cause.code))
+}
+
+function combineSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  return signal === undefined ? timeout : AbortSignal.any([timeout, signal])
+}
+
+/** Whether a URL targets the local loopback interface. */
+export function isLoopbackUrl(url: string): boolean {
+  try {
+    const { hostname } = new URL(url)
+    return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]'
+  } catch {
+    return false
+  }
+}
+
+/** Result of checking whether the local embedding service and model are ready. */
+export type ProbeResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: 'unreachable' | 'model-missing' | 'error'; readonly message: string }
+
+/**
+ * Probe the embedding endpoint with one tiny request without reading the
+ * on-disk vector cache or retrying on connection failure.
+ */
+export async function probeDense(
+  options: Pick<DenseOptions, 'url' | 'model' | 'timeoutMs'>,
+  signal?: AbortSignal,
+): Promise<ProbeResult> {
+  const endpoint = `${options.url.replace(/\/+$/u, '')}/api/embed`
+  try {
+    signal?.throwIfAborted()
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: options.model, input: ['warm-up'] }),
+      signal: combineSignal(options.timeoutMs ?? 5_000, signal),
+    })
+    if (!response.ok) {
+      const text = (await response.text()).trim()
+      const message = `${response.status}: ${text}`
+      if (response.status === 404 || /not found/iu.test(text)) {
+        return { ok: false, reason: 'model-missing', message }
+      }
+      return { ok: false, reason: 'error', message }
+    }
+    const payload: unknown = await response.json()
+    const vectors = (payload as { embeddings?: unknown }).embeddings
+    if (!Array.isArray(vectors) || vectors.length !== 1) {
+      return {
+        ok: false,
+        reason: 'error',
+        message: `embedding service returned ${Array.isArray(vectors) ? vectors.length : 'no'} vectors for probe`,
+      }
+    }
+    return { ok: true }
+  } catch (error) {
+    if (signal?.aborted) throw signal.reason ?? error
+    const message = error instanceof Error ? error.message : String(error)
+    return { ok: false, reason: isUnreachable(error) ? 'unreachable' : 'error', message }
+  }
+}
+
+/** Result of attempting to auto-start a local Ollama process. */
+export interface StartOllamaResult {
+  readonly started: boolean
+  readonly reason?: string
+}
+
+const DEFAULT_OLLAMA_CANDIDATES: readonly string[] = process.platform === 'darwin'
+  ? ['ollama', '/usr/local/bin/ollama', '/opt/homebrew/bin/ollama', '/Applications/Ollama.app/Contents/Resources/ollama']
+  : ['ollama']
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function trySpawnCandidate(bin: string, spawnFn: typeof spawn): Promise<'spawned' | 'missing' | Error> {
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (outcome: 'spawned' | 'missing' | Error): void => {
+      if (settled) return
+      settled = true
+      resolve(outcome)
+    }
+    try {
+      const child = spawnFn(bin, ['serve'], { detached: true, stdio: 'ignore', windowsHide: true })
+      child.once('spawn', () => {
+        child.unref?.()
+        finish('spawned')
+      })
+      child.once('error', (error: NodeJS.ErrnoException) => {
+        finish(error.code === 'ENOENT' ? 'missing' : error)
+      })
+    } catch (error) {
+      const errno = error as NodeJS.ErrnoException
+      finish(errno.code === 'ENOENT' ? 'missing' : (error instanceof Error ? error : new Error(String(error))))
+    }
+  })
+}
+
+/**
+ * Start `ollama serve` in the background when `url` is loopback, then poll
+ * `/api/version` until it listens or times out.
+ */
+export async function startLocalOllama(
+  url: string,
+  signal?: AbortSignal,
+  options?: {
+    readonly spawnFn?: typeof spawn
+    readonly pollIntervalMs?: number
+    readonly maxWaitMs?: number
+    readonly candidates?: readonly string[]
+  },
+): Promise<StartOllamaResult> {
+  if (!isLoopbackUrl(url)) return { started: false, reason: 'non-loopback url' }
+  if (signal?.aborted) return { started: false, reason: 'aborted' }
+
+  const spawnFn = options?.spawnFn ?? spawn
+  const candidates = options?.candidates ?? DEFAULT_OLLAMA_CANDIDATES
+  let spawned = false
+  let lastError: Error | undefined
+  for (const bin of candidates) {
+    if (signal?.aborted) return { started: false, reason: 'aborted' }
+    const outcome = await trySpawnCandidate(bin, spawnFn)
+    if (outcome === 'spawned') {
+      spawned = true
+      break
+    }
+    if (outcome !== 'missing') lastError = outcome
+  }
+  if (!spawned) {
+    return {
+      started: false,
+      reason: lastError === undefined ? 'ollama binary not found' : lastError.message,
+    }
+  }
+
+  const versionUrl = `${url.replace(/\/+$/u, '')}/api/version`
+  const pollIntervalMs = options?.pollIntervalMs ?? 500
+  const maxWaitMs = options?.maxWaitMs ?? 10_000
+  const deadline = Date.now() + maxWaitMs
+  while (!signal?.aborted) {
+    try {
+      const response = await fetch(versionUrl, { signal: combineSignal(1_000, signal) })
+      if (response.ok) return { started: true }
+    } catch {
+      // keep polling until deadline or abort
+    }
+    if (signal?.aborted) return { started: false, reason: 'aborted' }
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) break
+    const keptWaiting = await sleepWithAbort(Math.min(pollIntervalMs, remaining), signal)
+    if (!keptWaiting) return { started: false, reason: 'aborted' }
+  }
+  return { started: false, reason: signal?.aborted ? 'aborted' : 'timed out waiting for ollama to listen' }
+}
+
 /** One embedding call, retried twice: ollama drops the first request after idle. */
-async function callService(url: string, model: string, texts: readonly string[], timeoutMs = 5_000): Promise<Float32Array[]> {
+async function callService(
+  url: string,
+  model: string,
+  texts: readonly string[],
+  timeoutMs = 5_000,
+  signal?: AbortSignal,
+): Promise<Float32Array[]> {
   const endpoint = `${url.replace(/\/+$/u, '')}/api/embed`
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    signal?.throwIfAborted()
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model, input: texts }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: combineSignal(timeoutMs, signal),
       })
       if (!response.ok) throw new Error(`embedding service ${response.status}: ${await response.text()}`)
       const payload: unknown = await response.json()
@@ -99,31 +285,20 @@ async function callService(url: string, model: string, texts: readonly string[],
       }
       return vectors.map((vector) => normalize(Float32Array.from(vector)))
     } catch (error) {
-      if (attempt === 2 || isConnRefused(error)) throw error
-      await new Promise((resolve) => setTimeout(resolve, 600))
+      if (attempt === 2 || signal?.aborted || isConnRefused(error)) throw error
+      const keptWaiting = await sleepWithAbort(600, signal)
+      if (!keptWaiting) throw signal?.reason ?? error
     }
   }
   throw new Error('unreachable')
 }
 
-/**
- * Embed texts, reusing the on-disk cache.
- *
- * Failures propagate: the caller decides whether to fall back. The cache is
- * written atomically only after every batch succeeded, so a partial run never
- * poisons it. Ephemeral texts (like one-off queries) can pass `persistCount`
- * to avoid bloating the on-disk cache with unshared query vectors.
- *
- * @param texts - texts to embed, in order.
- * @param options - service location, model, and cache directory.
- * @param persistCount - how many leading items belong in the persistent cache (defaults to all).
- * @returns one unit vector per text.
- */
-export async function embed(
+async function embedInternal(
   texts: readonly string[],
   options: DenseOptions,
-  persistCount = texts.length,
-): Promise<Float32Array[]> {
+  persistCount: number,
+  signal?: AbortSignal,
+): Promise<{ readonly cache: CacheFile; readonly ephemeral: Map<string, string>; readonly newlyEmbedded: number }> {
   const path = `${options.cacheDir}/dense-${options.model.replace(/[^a-z0-9._-]/giu, '_')}.json`
   let cache: CacheFile = { model: options.model, vectors: {} }
   try {
@@ -143,22 +318,23 @@ export async function embed(
     missing.push({ key, text, persist: index < persistCount })
   }
   const BATCH = 16
-  let persistedNew = false
+  let newlyEmbedded = 0
   for (let start = 0; start < missing.length; start += BATCH) {
+    signal?.throwIfAborted()
     const batch = missing.slice(start, start + BATCH)
-    const vectors = await callService(options.url, options.model, batch.map((item) => item.text), options.timeoutMs)
+    const vectors = await callService(options.url, options.model, batch.map((item) => item.text), options.timeoutMs, signal)
     for (let index = 0; index < batch.length; index += 1) {
       const encoded = encode(vectors[index]!)
       const item = batch[index]!
       if (item.persist) {
         cache.vectors[item.key] = encoded
-        persistedNew = true
+        newlyEmbedded += 1
       } else {
         ephemeral.set(item.key, encoded)
       }
     }
   }
-  if (persistedNew) {
+  if (newlyEmbedded > 0) {
     await mkdir(dirname(path), { recursive: true })
     const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
     try {
@@ -169,10 +345,48 @@ export async function embed(
       throw error
     }
   }
+  return { cache, ephemeral, newlyEmbedded }
+}
+
+/**
+ * Embed texts, reusing the on-disk cache.
+ *
+ * Failures propagate: the caller decides whether to fall back. The cache is
+ * written atomically only after every batch succeeded, so a partial run never
+ * poisons it. Ephemeral texts (like one-off queries) can pass `persistCount`
+ * to avoid bloating the on-disk cache with unshared query vectors.
+ *
+ * @param texts - texts to embed, in order.
+ * @param options - service location, model, and cache directory.
+ * @param persistCount - how many leading items belong in the persistent cache (defaults to all).
+ * @param signal - optional abort signal.
+ * @returns one unit vector per text.
+ */
+export async function embed(
+  texts: readonly string[],
+  options: DenseOptions,
+  persistCount = texts.length,
+  signal?: AbortSignal,
+): Promise<Float32Array[]> {
+  const { cache, ephemeral } = await embedInternal(texts, options, persistCount, signal)
   return texts.map((text) => {
     const key = hashOf(text)
     return decode(cache.vectors[key] ?? ephemeral.get(key) ?? '')
   })
+}
+
+/**
+ * Warm the on-disk vector cache for a batch of entries without decoding vectors
+ * or suppressing failures.
+ */
+export async function warmEmbeddings(
+  entries: readonly MemoryEntry[],
+  options: DenseOptions,
+  signal?: AbortSignal,
+): Promise<{ readonly total: number; readonly newlyEmbedded: number }> {
+  if (entries.length === 0) return { total: 0, newlyEmbedded: 0 }
+  const { newlyEmbedded } = await embedInternal(entries.map(documentText), options, entries.length, signal)
+  return { total: entries.length, newlyEmbedded }
 }
 
 /**
