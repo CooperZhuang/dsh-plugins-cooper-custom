@@ -41,4 +41,4 @@ pnpm --dir ~/.dsh/profiles/desktop add --ignore-scripts \
 
 ## 实测
 
-`2026-12-16`，DSH `0.3.0-rc.3`、`deepseek-account/deepseek-flash`：模式下暴露 3 个工具（`bash`、`read_image`、`web_fetch`），工具 schema 2,692 B，系统提示 1,292 字符。文字、图片、链接各实测写入成功并删除测试事件：文字一次工具调用，图片和链接各两次（先读取、再写入）；信息不足时只回一个问题、不调用工具。
+`2026-12-16`，DSH `0.3.0-rc.3`、`deepseek-account/deepseek-flash`：模式下暴露 3 个工具（`bash`、`read_image`、`web_fetch`），工具 schema 2,692 B，系统提示 1,292 字符。纯文字请求实测 2 次模型调用、1 次 bash、合计 3,586 tokens（含缓存读取）。文字、图片、链接各实测写入成功并删除测试事件：文字一次工具调用，图片和链接各两次（先读取、再写入）；信息不足时只回一个问题、不调用工具。
