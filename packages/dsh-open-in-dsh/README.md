@@ -124,7 +124,7 @@ bundle 自带的 `cordis.patch.yml` 只是默认值；覆盖写在 profile 的 `
 
 桌面外壳从 2.0.19 起不再接受 `--dsh-desktop-workspace` 启动参数（Chromium 选项解析会直接 `bad option` 退出），所以快速操作走插件自己的 Unix 域套接字（默认 `~/.dsh/run/dsh-open-in-dsh.sock`，权限 0600）：启动器把同样的 JSON 打到套接字上，与 Windows 那条 HTTP 路由共用同一个 handler；就绪探测走套接字上的 status 路由。macOS 桌面版端口不固定（默认 43120，被占用自动 +1），而且外壳在进路由前就把非 Electron renderer 的请求拒成 403，所以这条链路只能走套接字，不能走浏览器 URL。
 
-启动器（`scripts/macos/open-in-dsh`）把路径规范化（软链、相对路径、结尾斜杠、空格与引号）→ 找 app（先看正在跑的那个，再看 `/Applications` 与 `~/Applications`，最后按 bundle ID 走 Spotlight）：
+启动器（`scripts/macos/open-in-dsh`）把路径规范化（软链、相对路径、结尾斜杠、空格与引号）→ 找 app（先看正在跑的那个，再看 `/Applications` 与 `~/Applications`，最后按 bundle ID 走 Spotlight）。候选按名称分组：正式版 `DeepSeek Harness.app`（bundle id `com.deepseek.dsh`，旧名 `DSH Desktop.app`）排在测试版 `DSH Desktop Beta.app` 前面；正在运行的实例优先，测试版只在它正在运行或正式版不存在时才会被打开。
 
 - 已经开着：`curl --unix-socket <socket>` 投路径，然后不带参数再执行一次 app 可执行文件把窗口提到最前。
 - 没开：`open -a "<app>"` 起应用，等宿主把套接字绑上（默认最多 30 s，`DSH_OPEN_WAIT` 可改）再投递。

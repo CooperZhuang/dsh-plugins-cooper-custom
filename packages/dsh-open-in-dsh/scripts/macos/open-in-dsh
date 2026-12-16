@@ -143,7 +143,9 @@ is_running() {
 # looking at, not for another install that happens to be checked first. Then an
 # installed bundle, then Spotlight, so a non-standard location still resolves.
 # The stable app precedes the beta because a machine with both runs the stable
-# one for real work.
+# one for real work. The official release ships as "DeepSeek Harness.app"
+# (com.deepseek.dsh); "DSH Desktop.app" is its older name and the beta is a
+# separate bundle (ai.deepseek.dsh.desktop.beta), never an alias for either.
 resolve_app() {
   if [ -n "$app_override" ]; then
     if [ -d "$app_override" ]; then
@@ -152,11 +154,14 @@ resolve_app() {
     fi
     log "warning: not an app bundle: $app_override (falling back to detection)"
   fi
-  for _app in \
+  set -- \
+    '/Applications/DeepSeek Harness.app' \
+    "$HOME/Applications/DeepSeek Harness.app" \
     '/Applications/DSH Desktop.app' \
-    '/Applications/DSH Desktop Beta.app' \
     "$HOME/Applications/DSH Desktop.app" \
-    "$HOME/Applications/DSH Desktop Beta.app"; do
+    '/Applications/DSH Desktop Beta.app' \
+    "$HOME/Applications/DSH Desktop Beta.app"
+  for _app in "$@"; do
     _exe=$(bundle_executable "$_app") || _exe=''
     [ -n "$_exe" ] || continue
     if is_running "$_exe"; then
@@ -164,17 +169,13 @@ resolve_app() {
       return 0
     fi
   done
-  for _app in \
-    '/Applications/DSH Desktop.app' \
-    '/Applications/DSH Desktop Beta.app' \
-    "$HOME/Applications/DSH Desktop.app" \
-    "$HOME/Applications/DSH Desktop Beta.app"; do
-    if [ -d "$_app" ]; then
-      printf '%s' "$_app"
-      return 0
-    fi
+  for _app in "$@"; do
+    _exe=$(bundle_executable "$_app") || _exe=''
+    [ -n "$_exe" ] || continue
+    printf '%s' "$_app"
+    return 0
   done
-  for _bundle_id in ai.deepseek.dsh.desktop ai.deepseek.dsh.desktop.beta; do
+  for _bundle_id in com.deepseek.dsh ai.deepseek.dsh.desktop ai.deepseek.dsh.desktop.beta; do
     _hit=$(mdfind "kMDItemCFBundleIdentifier == '$_bundle_id'" 2>/dev/null | head -n 1)
     if [ -n "$_hit" ] && [ -d "$_hit" ]; then
       printf '%s' "$_hit"
@@ -308,4 +309,3 @@ for target in "$@"; do
   fi
 done
 exit $status
-

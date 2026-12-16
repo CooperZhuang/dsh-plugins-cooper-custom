@@ -111,6 +111,57 @@ test('is_running matches an executable that carries arguments, and nothing short
   }
 })
 
+test('resolve_app prefers the official DeepSeek Harness app, and a running beta still wins', () => {
+  // The Quick Action used to open DSH Desktop Beta on a machine where the
+  // official DeepSeek Harness.app was installed and running: the candidate
+  // list only knew the old "DSH Desktop" names and bundle ids, so detection
+  // fell through to the beta. Pin the order with stubbed bundle lookup and
+  // process checks, independent of what is installed on this machine.
+  const source = read('scripts/macos/open-in-dsh')
+  const resolveSource = source.match(/^resolve_app\(\) \{[\s\S]*?\n\}/m)?.[0]
+  assert.ok(resolveSource, 'launcher no longer defines resolve_app')
+
+  const resolve = (installed: string, running: string) => {
+    const script = [
+      "app_override=''",
+      'log() { :; }',
+      'bundle_executable() {',
+      '  case "$1" in',
+      '    *"DeepSeek Harness.app") _key=official ;;',
+      '    *"DSH Desktop Beta.app") _key=beta ;;',
+      '    *"DSH Desktop.app") _key=legacy ;;',
+      '    *) return 1 ;;',
+      '  esac',
+      '  case ":' + installed + ':" in *":$_key:"*) printf "%s" "$1/Contents/MacOS/x" ;; *) return 1 ;; esac',
+      '}',
+      'is_running() {',
+      '  case "$1" in',
+      '    *"DeepSeek Harness.app/"*) _key=official ;;',
+      '    *"DSH Desktop Beta.app/"*) _key=beta ;;',
+      '    *"DSH Desktop.app/"*) _key=legacy ;;',
+      '    *) return 1 ;;',
+      '  esac',
+      '  [ "$_key" = "' + running + '" ]',
+      '}',
+      resolveSource,
+      'resolve_app',
+    ].join('\n')
+    const result = spawnSync('sh', ['-c', script], { encoding: 'utf8', env: { ...process.env, LANG: 'C' } })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim()
+  }
+
+  assert.equal(resolve('official:beta', ''), '/Applications/DeepSeek Harness.app')
+  assert.equal(resolve('beta', ''), '/Applications/DSH Desktop Beta.app')
+  assert.equal(resolve('official:beta', 'official'), '/Applications/DeepSeek Harness.app')
+  assert.equal(resolve('official:beta', 'beta'), '/Applications/DSH Desktop Beta.app',
+    'a running instance must win over the installed stable app')
+  assert.equal(resolve('legacy:beta', ''), '/Applications/DSH Desktop.app')
+
+  // Spotlight fallback must know the official bundle id too.
+  assert.match(source, /for _bundle_id in com\.deepseek\.dsh ai\.deepseek\.dsh\.desktop ai\.deepseek\.dsh\.desktop\.beta/)
+})
+
 test('the launcher and the host half agree on the handoff socket path', () => {
   assert.match(read('lib/index.js'), /DEFAULT_SOCKET_PATH = join\(homedir\(\), '\.dsh', 'run', 'dsh-open-in-dsh\.sock'\)/)
   assert.match(read('scripts/macos/open-in-dsh'), /SOCKET_PATH_DEFAULT="\$HOME\/\.dsh\/run\/dsh-open-in-dsh\.sock"/)
@@ -380,4 +431,3 @@ test('uninstall removes the workflow and the command, and leaves other files alo
   assert.equal(existsSync(join(bin, 'dsh-open')), false)
   assert.equal(existsSync(unrelated), true)
 })
-
