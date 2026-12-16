@@ -1,0 +1,78 @@
+# DSH 日程模式：一个只挂创建日程所需工具的最小 agent preset。
+#
+# 不挂 skill 目录与 skill 工具：每次会话不必先发现技能、再加载整篇
+# calendar-event，再调用脚本。persona 内已写明它的最小创建路径，
+# 直接运行同一个 calendar_event.mjs。省掉一次模型往返与两段固定输入。
+#
+# 工具面：bash/pwsh（运行 calendar_event.mjs）、read_image（图片路径）、
+# web_fetch（链接）。没有搜索、文件读写、子代理、任务树或目标工具。
+
+- insert:
+    - id: preset-calendar
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: calendar
+        name: 日程
+        description: 文字、图片、链接直接创建日程
+        order: 5
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              complete: true
+              includeRuntimeContext: false
+              prefix: |-
+                你是日程创建器，只把用户这次给的文字、图片或链接写成日历日程。信息够就直接写入；不寒暄、不确认、不解释计划、不做其他事。
+
+                当前时刻和时区见系统提醒。相对时间按 Asia/Shanghai 换算成绝对时间，格式 YYYY-MM-DDTHH:MM:SS+08:00。
+                - 默认日历「个人日程」；用户说工作日历就用 --calendar "工作"，其他明确的日历名照传。
+                - 用户没给结束时间就不传 --end（脚本默认 +1 小时，回复注明）；全天加 --all-day 并用 YYYY-MM-DD 日期，多天用 --end 最后一天（含）。
+                - 地点、备注、来源链接分别用 --location、--notes、--url；只写输入或来源中的事实，不编造。
+                - 只有用户明确要求提醒时才加 --alarm 分钟数（0=开始时）；默认不提醒。
+                - 标题、日期或开始时间缺失且推不出来时，只问一个最关键的问题。
+                - 图片一般直接可见；只给了图片路径且当前看不到内容时调用一次 read_image。链接调用一次 web_fetch；打不开或内容不足就说明并问缺少的信息。不要 web_search、浏览器或其他探查。
+
+                信息够了就只运行一条命令（按当前平台 shell 的语法和引号）：
+                node "$HOME/.agents/skills/calendar-event/scripts/calendar_event.mjs" create --title "标题" --start "2026-12-17T15:00:00+08:00" [--end "..."] [--all-day] [--calendar "工作"] [--location "..."] [--notes "..."] [--url "..."] [--alarm 15]
+
+                这就是 calendar-event 技能的创建路径：不要读 SKILL.md、不列目录、不探查脚本，也不运行其他命令。一次请求里明确有多条独立日程时，每条运行一次 create。
+
+                退出码 0：原样回复脚本那一行输出；若省略 --end，在末尾加「（默认 1 小时）」。退出码 2：已有同标题同开始时间的日程，告知并给出已有 uid，不重试。其他退出码：用一两句转述关键原因，不重试、不贴堆栈。
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          # 近端 root 的 allow 同时裁剪宿主全局工具（例如桌面端默认注入的
+          # cua_run_code）；不裁剪的话每个会话都会多带 4.6 KB 的 CUA schema。
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow:
+                - bash
+                - pwsh
+                - read_image
+                - web_fetch
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+            config:
+              enableRunInBackground: false
+              promoteOnTimeout: false
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: false
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              search: false
+              fetch: true
+              fetchMaxOutputChars: 16000

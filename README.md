@@ -17,6 +17,7 @@
 | [`dsh-open-in-dsh`](packages/dsh-open-in-dsh) | [![npm](https://img.shields.io/npm/v/dsh-open-in-dsh.svg)](https://www.npmjs.com/package/dsh-open-in-dsh) | 从系统里用 DSH 打开文件夹（资源管理器 / Finder / QSpace） | Windows / macOS |
 | [`@cooper-zhuang/dsh-workspace-sort`](packages/dsh-workspace-sort) | [![npm](https://img.shields.io/npm/v/@cooper-zhuang/dsh-workspace-sort.svg)](https://www.npmjs.com/package/@cooper-zhuang/dsh-workspace-sort) | 侧栏工作区按最近一次人工提问排序，顺序写进宿主 | 全平台 |
 | [`dsh-refusal-guard`](packages/dsh-refusal-guard) | — | DeepSeek 内容审查拒答时自动重试，仍被拒就排一条续跑消息让工作继续 | 全平台 |
+| [`dsh-calendar-preset`](packages/dsh-calendar-preset) | — | DSH「日程」模式：文字、图片、链接直接写成日历日程 | 全平台 |
 
 ## 快速开始
 
@@ -82,6 +83,12 @@ dsh plugin --profile desktop add dsh-cross-memory
 - DeepSeek 以内容安全审查拒答（`CONTENT_REFUSED`）时先重试同一步（默认 2 次，指数退避）。
 - 重试仍被拒：通过 `Agent.followup()` 排一条带 `cordis-host-runner` source 的续跑消息，这一轮以错误结束，下一轮自动接着干。
 - 只认这一个失败码，不改请求内容、不绕过内容审查；每会话续跑次数有上限，防止卡死话题打转。
+
+### dsh-calendar-preset
+
+- 只给 DSH 增加一个「日程」模式：把文字、截图或图片路径、链接直接写成日历日程，不查询、不修改、不删除。
+- 复用 `calendar-event` skill 的脚本与凭据，persona 只留最小创建路径；工具只挂单次命令、`read_image`、`web_fetch`，不挂技能目录、搜索、文件读写、子代理或任务树。
+- 典型文字请求 1 次工具调用；图片和链接先读取再多 1 次。依赖 `calendar-event` skill 与本机凭据，本包不包含两者。
 
 ## 在插件市场里
 
@@ -163,6 +170,7 @@ packages/
   dsh-open-in-dsh/      系统右键/服务项集成（TS；另含 PowerShell / shell / VBScript 安装器）
   dsh-workspace-sort/   工作区侧栏按人工提问重排（@cooper-zhuang/dsh-workspace-sort，手写 JS）
   dsh-refusal-guard/    内容审查拒答自动重试 + 续跑（手写 JS）
+  dsh-calendar-preset/  「日程」模式（DSH agent preset，配置型 bundle）
 scripts/
   verify-profile-links.mts   profile 硬链接一致性校验
   patches/                   本地补丁与操作记录（dsh-better-sidebar 会话行尾图标）

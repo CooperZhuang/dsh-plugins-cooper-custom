@@ -11,6 +11,8 @@ importers:
 
   .: {}
 
+  packages/dsh-calendar-preset: {}
+
   packages/dsh-cross-memory:
     dependencies:
       '@deepseek-ai/cosmokit':
