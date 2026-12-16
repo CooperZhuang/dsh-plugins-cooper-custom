@@ -169,7 +169,7 @@ const FIELDS = [
   {
     field: 'noticesEnabled', kind: 'boolean',
     label: { zh: '允许它主动开口', en: 'Let it speak first' },
-    hint: { zh: '每天一条整理简报、待裁决积压超时提醒、到期承诺提醒，以系统通知的形式送达。关掉则只在你问的时候回答。', en: 'A daily digest, a backlog warning, and overdue-promise reminders, delivered as system notifications. Off means it only answers.' },
+    hint: { zh: '每天一条整理简报与到期承诺提醒，以系统通知的形式送达。关掉则只在你问的时候回答。', en: 'A daily digest and overdue-promise reminders, delivered as system notifications. Off means it only answers.' },
   },
   {
     field: 'noticeQuietHours', kind: 'text',
@@ -182,14 +182,34 @@ const FIELDS = [
     hint: { zh: '每会话开头注入的「关于你」块的上限。它由合并子代理从 voice=user 的记忆里维护，是整轮对话的上下文，不占记忆摘要的预算；设为 0 关闭。', en: 'Upper bound for the profile block injected once per conversation. It is maintained by the consolidation pass from voice=user memories and is turn-level context, so it does not compete with the memory summary budget. 0 disables it.' },
   },
   {
-    field: 'autoDecide', kind: 'boolean',
-    label: { zh: '合并争议交给 AI 裁决', en: 'Let an AI adjudicate merge disputes' },
-    hint: { zh: '合并里那些「只是判断、不是承诺」的变更（例如这条被读过 2 次就想退役、改写后正文变短）改由一次受限子代理裁决：它只回答"有没有丢信息"，答 accept 或 reject 并给置信度。永久保留、人手写两类仍然等你（作用域不归合并改，已有记忆钉在原作用域）。关掉则全部进「待裁决」。', en: 'Changes blocked only because they are a judgement rather than a promise are adjudicated by one tool-free child that answers accept or reject with a confidence. Permanent and user-written items still wait for you; a merge never moves a memory between scopes. Off sends everything to the panel.' },
-  },
-  {
     field: 'autoDecideMinConfidence', kind: 'number', min: 0, max: 1, step: 0.05,
     label: { zh: 'AI 裁决的最低置信度', en: 'AI verdict confidence floor' },
-    hint: { zh: '低于该置信度视为「没有答案」，条目留在待裁决。', en: 'Below this the verdict counts as no answer and the item stays in the panel.' },
+    hint: { zh: '所有合并与冲突争议均由 AI 自行裁决。低于该置信度时保守驳回，原记忆保持不变。', en: 'All consolidation and conflict disputes are adjudicated autonomously by AI. Below this confidence floor the change is conservatively rejected and the original entry stays unchanged.' },
+  },
+  {
+    field: 'solidifyEnabled', kind: 'boolean',
+    label: { zh: '通用记忆自动固化', en: 'Auto-solidify universal memories' },
+    hint: { zh: '高频使用的全局通用记忆经 AI 确认后自动固化，免于过期归档和容量淘汰，并按周期复审。', en: 'Automatically solidify frequently used durable global memories after AI verification so they survive retention and eviction, with periodic review.' },
+  },
+  {
+    field: 'solidifyMinUses', kind: 'number', min: 1, step: 1,
+    label: { zh: '固化最少使用次数', en: 'Min uses to solidify' },
+    hint: { zh: '全局记忆至少被读到或命中多少次，才进入自动固化候选。', en: 'Minimum recorded uses before a global memory qualifies as a solidification candidate.' },
+  },
+  {
+    field: 'solidifyMinAgeDays', kind: 'number', min: 0, step: 1,
+    label: { zh: '固化最短沉淀天数', en: 'Min age to solidify (days)' },
+    hint: { zh: '全局记忆至少沉淀多少天后，才允许进入自动固化候选；0 表示不限天数。', en: 'Minimum age in days before a global memory can be considered for auto-solidification; 0 means no age wait.' },
+  },
+  {
+    field: 'solidifyReviewIntervalDays', kind: 'number', min: 1, step: 1,
+    label: { zh: '固化复审周期（天）', en: 'Solidified review interval (days)' },
+    hint: { zh: '每隔多少天由 AI 对已固化的通用记忆做一次定期复审（保留、降级或退役）。', en: 'Days between periodic AI audits of solidified global memories (keep, demote, or retire).' },
+  },
+  {
+    field: 'solidifyMaxEntries', kind: 'number', min: 1, step: 5,
+    label: { zh: '固化记忆上限', en: 'Max solidified memories' },
+    hint: { zh: '全局作用域同时允许保持自动固化的记忆条数上限。', en: 'Maximum number of global memories allowed to remain auto-solidified at once.' },
   },
   {
     field: 'evidenceMaxDf', kind: 'number', min: 0, max: 1, step: 0.05,
@@ -339,11 +359,6 @@ const FIELDS = [
     field: 'consolidateModel', kind: 'text',
     label: { zh: '合并模型', en: 'Consolidation model' },
     hint: { zh: '合并用的模型；留空则先回退到抽取路由，再回退到会话路由。', en: 'Model for consolidation. Empty falls back to the extraction route, then the session route.' },
-  },
-  {
-    field: 'consolidateProposalMaxAgeHours', kind: 'number', min: 0, step: 6,
-    label: { zh: '合并提案保鲜期（小时）', en: 'Proposal lifetime (hours)' },
-    hint: { zh: '待确认的合并提案等多久还没被 /memories apply 或 reject，后续的自动整理才可以换一份新的。窗口内后台不重复生成（生成一次是模型调用，覆盖一个没人回答的问题没有意义）；/memories consolidate 无视这个窗口。0 表示一直等你的答复。', en: 'Hours a staged consolidation proposal waits for /memories apply or reject before a background pass may replace it with a fresh one. Inside the window a pass leaves the pending question alone; /memories consolidate always proposes now. 0 keeps it until answered.' },
   },
   {
     field: 'enableTool', kind: 'boolean',

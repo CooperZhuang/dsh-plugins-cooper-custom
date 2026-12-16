@@ -18,8 +18,9 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { stat, unlink } from 'node:fs/promises'
+import { join } from 'node:path'
+import { downgradeReasoningEffort } from './extract.js'
 import { PERSONA_MAX_SOURCE_CHARS } from './persona.js'
 import { carriesForward } from './storage.js'
 import { toMemoryKind } from './types.js'
@@ -811,6 +812,7 @@ export async function runConsolidationDirect(llm: LlmRuntime, request: Consolida
     source: { kind: MEMORY_SOURCE_KIND },
   })]
   const timeout = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)])
+  const reasoningEffort = downgradeReasoningEffort(route.reasoningEffort) ?? ('low' as NonNullable<GenerateOptions['reasoningEffort']>)
   const options: GenerateOptions = {
     provider: route.provider,
     model: route.model,
@@ -820,6 +822,7 @@ export async function runConsolidationDirect(llm: LlmRuntime, request: Consolida
     purpose: 'compaction',
     sessionId: request.parent.session.id,
     signal: timeout,
+    reasoningEffort,
   }
   const assembler = new BlockAssembler()
   for await (const chunk of llm.stream(options)) assembler.push(chunk)
@@ -935,7 +938,7 @@ export interface ConsolidationDispute {
  * panel does. Kept next to {@link classifyPlan} so the two lists cannot drift.
  */
 function isHardStopReason(reason: string): boolean {
-  return reason.includes('人手写') || reason.includes('置顶') || reason.includes('永久保留')
+  return reason.includes('人手写') || reason.includes('置顶') || reason.includes('永久保留') || reason.includes('已固化')
 }
 
 /**
@@ -1038,6 +1041,7 @@ export function classifyPlan(
     if (previous.source === 'user') reasons.push('这条是人手写的')
     if (previous.pinned === true) reasons.push('这条是置顶的')
     if (previous.permanent === true) reasons.push('这条标记为永久保留')
+    if (previous.solidified === true) reasons.push('这条是已固化的通用记忆')
     const lostCitations = citationCount(previous.body) - citationCount(item.body)
     if (lostCitations > 0) reasons.push(`新版少了 ${lostCitations} 处文件路径引用`)
     // A body that shrinks by half is not a rewrite, it is a summary — and what
@@ -1069,6 +1073,7 @@ export function classifyPlan(
     if (previous.source === 'user') reasons.push('这条是人手写的')
     if (previous.pinned === true) reasons.push('这条是置顶的')
     if (previous.permanent === true) reasons.push('这条标记为永久保留')
+    if (previous.solidified === true) reasons.push('这条是已固化的通用记忆')
     const hard = reasons.length > 0
     // Tier 1, deterministic and free: if the plan itself folds this entry into a
     // successor that provably carries its material, the retirement destroys
@@ -1103,26 +1108,6 @@ export function classifyPlan(
   }
 }
 
-/**
- * Whether one waiting row still carries the plan fragment that applies it.
- *
- * The rows and the plan are stored side by side, so a row can outlive its
- * fragment: a sync conflict used to stage `upserts: []` beside real questions,
- * and applying that empty plan "succeeded" without writing anything, after
- * which the row — the only visible trace — was dropped. A row that has no
- * matching upsert (rewrite) or retire entry has nothing to apply, and saying so
- * is the only honest answer.
- *
- * @param plan - the plan stored with the pending rows.
- * @param row - the decision a person is answering.
- * @returns true when applying this row is more than a no-op.
- */
-export function hasApplicableFragment(plan: ConsolidationPlan, row: ConsolidationDispute): boolean {
-  return row.action === 'retire'
-    ? plan.retire.includes(row.id)
-    : plan.upserts.some((item) => item.id === row.id)
-}
-
 /** Apply one plan against a store-like target. */
 export interface ConsolidationTarget {
   /** Write one entry, keeping `keepId` when given. */
@@ -1140,124 +1125,22 @@ export interface ConsolidationResult {
   readonly notes: string
 }
 
-/** A plan waiting for a human, as stored between passes. */
-export interface PendingPlan {
-  /** The disputed part of the plan, so accepting one is a matter of applying it. */
-  readonly plan: ConsolidationPlan
-  /** One row per decision being asked about, for the reader. */
-  readonly disputes: readonly ConsolidationDispute[]
-  /** Workspace root the plan was prepared for, or `''` for a global-only pass. */
-  readonly projectRoot: string
-  /** When the pass produced it. */
-  readonly at: number
-  /** Scope label shown to the reader. */
-  readonly label: string
-}
-
-/** Where a pending proposal lives, one per store. */
+/** Where a legacy pending proposal used to live, one per store. */
 export function pendingPlanPath(memoriesDir: string): string {
   return join(memoriesDir, 'pending', 'consolidation.json')
 }
 
 /**
- * Stage a plan instead of applying it.
- *
- * A background pass rewrites memories with no model of what it is destroying: on
- * a real store one such pass erased the trigger phrase from 32 memories, demoted
- * 8 hand-written rules to "extracted guess", and turned Chinese titles back into
- * English — all silently, and all found only in a later audit. A proposal has the
- * same power and none of the risk: nothing changes until a person says so.
+ * Drop any legacy pending proposal left on disk by older versions.
  *
  * @param memoriesDir - the store root.
- * @param pending - the plan and where it came from.
- */
-export async function writePendingPlan(memoriesDir: string, pending: PendingPlan): Promise<void> {
-  const target = pendingPlanPath(memoriesDir)
-  await mkdir(dirname(target), { recursive: true })
-  await writeFile(target, `${JSON.stringify(pending, undefined, 2)}\n`, 'utf8')
-}
-
-/**
- * Read the pending proposal, if any.
- *
- * @param memoriesDir - the store root.
- * @returns the proposal, or `undefined` when there is none or it is unreadable.
- */
-export async function readPendingPlan(memoriesDir: string): Promise<PendingPlan | undefined> {
-  try {
-    const text = await readFile(pendingPlanPath(memoriesDir), 'utf8')
-    const parsed = JSON.parse(text) as PendingPlan
-    if (typeof parsed !== 'object' || parsed === null || typeof parsed.plan !== 'object' || parsed.plan === null) return undefined
-    if (!Array.isArray(parsed.plan.upserts) || !Array.isArray(parsed.plan.retire)) return undefined
-    // A file written before disputes existed carries no rows to show; it is
-    // treated as empty rather than as an unreadable file, so an upgrade cannot
-    // strand a question nobody can see.
-    return { ...parsed, disputes: Array.isArray(parsed.disputes) ? parsed.disputes : [] }
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Merge newly disputed decisions into the ones already waiting.
- *
- * A later pass must not silently replace a question: the reader may be part-way
- * through deciding, and the same id can legitimately be disputed twice (the pass
- * proposes something else about it). Newest wins for an id, older rows stay.
- *
- * @param memoriesDir - the store root.
- * @param pending - the rows and the plan fragment that would apply them.
- * @returns how many rows are waiting after the merge.
- */
-export async function mergePendingPlan(memoriesDir: string, pending: PendingPlan): Promise<number> {
-  const existing = await readPendingPlan(memoriesDir)
-  if (existing === undefined) {
-    await writePendingPlan(memoriesDir, pending)
-    return pending.disputes.length
-  }
-  const byId = new Map(existing.disputes.map((row) => [`${row.action}\u0000${row.id}`, row]))
-  for (const row of pending.disputes) byId.set(`${row.action}\u0000${row.id}`, row)
-  const disputes = [...byId.values()]
-  // The plan fragment follows the rows: keep the upsert/retire for every id that
-  // is still waiting, so applying a row later needs no second model call.
-  const ids = new Set(disputes.map((row) => row.id))
-  const plan: ConsolidationPlan = {
-    upserts: [...existing.plan.upserts, ...pending.plan.upserts].filter((item) => item.id !== null && ids.has(item.id)),
-    retire: [...new Set([...existing.plan.retire, ...pending.plan.retire])].filter((id) => ids.has(id)),
-    skills: [],
-    notes: pending.plan.notes,
-  }
-  await writePendingPlan(memoriesDir, { plan, disputes, projectRoot: pending.projectRoot, at: pending.at, label: pending.label })
-  return disputes.length
-}
-
-/**
- * Whether a staged proposal is still worth leaving alone.
- *
- * A proposal is a question, and questions go stale: entries keep arriving while
- * it waits, so an old proposal describes a store that no longer exists. Inside
- * the window a background pass does not spend a model call to overwrite a
- * question nobody has answered; past it, the fresh proposal wins.
- *
- * @param pending - the staged proposal.
- * @param maxAgeHours - the window; `0` means "wait for an answer".
- * @param now - clock.
- * @returns true when a running pass should leave it in place.
- */
-export function proposalIsFresh(pending: PendingPlan, maxAgeHours: number, now: number): boolean {
-  if (maxAgeHours <= 0) return true
-  return now - pending.at < maxAgeHours * 3_600_000
-}
-
-/**
- * Drop the pending proposal.
- *
- * @param memoriesDir - the store root.
- * @returns whether one was there.
+ * @returns true when a file was actually present and removed.
  */
 export async function clearPendingPlan(memoriesDir: string): Promise<boolean> {
+  const path = pendingPlanPath(memoriesDir)
   try {
-    await rm(pendingPlanPath(memoriesDir), { force: true })
+    await stat(path)
+    await unlink(path)
     return true
   } catch {
     return false
@@ -1287,6 +1170,7 @@ export async function applyPlan(
   const touched: { scope: MemoryScope; id: string }[] = []
   /** Retirements already archived, so a failed plan can put them back. */
   const archived: { scope: MemoryScope; id: string }[] = []
+  const hasProjectRoot = projectRoot !== undefined && projectRoot.length > 0
   try {
     for (const item of plan.upserts) {
       // A rewrite keeps the provenance of what it rewrites. Stamping every
@@ -1314,8 +1198,8 @@ export async function applyPlan(
       touched.push({ scope: result.entry.scope, id: result.entry.id })
     }
     for (const id of plan.retire) {
-      if (await target.archive('global', projectRoot, id)) archived.push({ scope: 'global', id })
-      if (await target.archive('project', projectRoot, id)) archived.push({ scope: 'project', id })
+      if (await target.archive('global', undefined, id)) archived.push({ scope: 'global', id })
+      if (hasProjectRoot && await target.archive('project', projectRoot, id)) archived.push({ scope: 'project', id })
     }
     return { written: plan.upserts.length, retired: plan.retire.length, notes: plan.notes }
   } catch (error) {
@@ -1335,7 +1219,9 @@ export async function applyPlan(
     // exactly; without this the store would lose entries to a plan that failed
     // for an unrelated reason later in the same run.
     for (const item of archived) {
-      await target.restore(item.scope, projectRoot, item.id).catch(() => undefined)
+      if (item.scope === 'global' || hasProjectRoot) {
+        await target.restore(item.scope, item.scope === 'project' ? projectRoot : undefined, item.id).catch(() => undefined)
+      }
     }
     throw error
   }
@@ -1373,17 +1259,17 @@ export const ADJUDICATE_JSON_SCHEMA = {
   },
 } as const
 
-/** What the adjudicator is asked to judge. */
+/** What the adjudicator is asked to judge (final autonomous decision-maker). */
 export const ADJUDICATE_SYSTEM = [
-  'You are the reviewer of a memory store. A merge pass proposed the changes below, and the plugin would not apply them without a second opinion.',
-  'Your only question for each item: does the proposed change keep everything a future reader needs? Facts, paths, numbers, commands, qualifiers, and the reason a rule exists must survive an ACCEPT. Anything dropped is gone — the old copy is archived, not read on demand.',
+  'You are the final reviewer of a memory store. A merge pass proposed the changes below, and your verdict is final — there is no manual review queue after you.',
+  'Your only question for each item: does the proposed change keep everything a future reader needs, or safely retire genuinely obsolete/contradicted material? Facts, paths, numbers, commands, qualifiers, and the reason a rule exists must survive an ACCEPT.',
   '',
   'Rules:',
   '- ACCEPT a rewrite only when the new body keeps every substantive fact of the old one, and the new body is not a vaguer restatement.',
-  '- ACCEPT a retirement only when the note says another memory now carries this content, and that is true of the text you were given.',
-  '- REJECT when you cannot see the replacement, or when the change narrows a rule (drops a condition, a scope, or a caveat).',
-  '- When unsure, REJECT with a low confidence. Nothing is lost by keeping both copies.',
-  '- Never accept a change because the entry was rarely read. Read counts are not evidence of value.',
+  '- ACCEPT a retirement only when the reason shows another memory carries this content, OR when it is clearly superseded/contradicted by the named newer rule, OR when it is stale historical status.',
+  '- Items marked `protected: yes` (pinned, permanent, user-written, or solidified universal rules) require an EXTRA-HIGH bar: ACCEPT only when every original constraint survives or the rule is unambiguously superseded.',
+  '- REJECT when you cannot verify the replacement or when the change narrows/drops a condition, path, number, or caveat. Rejecting conservatively keeps the original memory unchanged.',
+  '- Never accept a change solely because the entry was rarely read. Read counts are not evidence of value.',
   '',
   'Reply with JSON only: {"decisions":[{"id":string,"accept":boolean,"confidence":number,"reason":string}]}',
   'confidence is 0..1. reason is one short sentence.',
@@ -1399,9 +1285,10 @@ export function renderAdjudicationInput(disputes: readonly ConsolidationDispute[
     `### ${dispute.id} (${dispute.action})`,
     `title: ${dispute.title}`,
     `flagged because: ${dispute.reason}`,
+    ...dispute.hard === true ? ['protected: yes (apply stricter bar)'] : [],
     'BEFORE:',
     dispute.before,
-    dispute.action === 'rewrite' ? 'AFTER:' : 'AFTER: (retired; no replacement text given here)',
+    dispute.action === 'rewrite' ? 'AFTER:' : 'AFTER: (retired; check reason for successor/supersession)',
     dispute.action === 'rewrite' ? dispute.after : '',
   ].join('\n'))
   return blocks.join('\n\n')
@@ -1415,37 +1302,13 @@ export interface DisputeVerdict {
   readonly accept: boolean
   /** 0..1; the caller drops anything under its floor. */
   readonly confidence: number
-  /** One short sentence, for the log and the pending panel. */
+  /** One short sentence, for the log. */
   readonly reason: string
 }
 
-/**
- * Ask a restricted child to adjudicate the disputes a person used to answer.
- *
- * Same seam, same preset and same fence as the consolidation pass itself, so the
- * child still has no tools: it reads the two bodies and answers. Anything the
- * child does not return, returns twice, or returns unparseably is treated as
- * "no verdict" and stays with the human — this layer can only ever ADD an answer,
- * never suppress a question.
- *
- * @param seam - the `ctx.subagents` service.
- * @param request - route, preset, caps and the parent agent.
- * @param disputes - items to adjudicate; hard stops must already be filtered out.
- * @returns one verdict per answered id, possibly empty.
- */
-export async function adjudicateDisputes(
-  seam: SubagentSeam,
-  request: ConsolidateRequest,
-  disputes: readonly ConsolidationDispute[],
-): Promise<readonly DisputeVerdict[]> {
-  if (disputes.length === 0) return []
-  const timeout = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)])
-  const prompt = [{ type: 'text' as const, text: `${ADJUDICATE_SYSTEM}\n\n---\n\n${renderAdjudicationInput(disputes)}` }]
-  const reply = await runChild(seam, prompt, request, timeout, ADJUDICATE_JSON_SCHEMA)
-  if (reply === undefined) return []
-  // The same brace scan the plan parse uses: the adjudicator's reply can be
-  // wrapped in prose or preceded by a quoted sketch just like the plan's.
-  const record0 = scanJsonObjects(reply.text, (parsed) => typeof parsed === 'object' && parsed !== null ? parsed as Record<string, unknown> : undefined)
+/** Parse adjudicator JSON text into validated verdicts. */
+export function parseAdjudicationVerdicts(text: string, disputes: readonly ConsolidationDispute[]): DisputeVerdict[] {
+  const record0 = scanJsonObjects(text, (parsed) => typeof parsed === 'object' && parsed !== null ? parsed as Record<string, unknown> : undefined)
   if (record0 === undefined) return []
   const rows = Array.isArray(record0['decisions']) ? record0['decisions'] : []
   const known = new Set(disputes.map((dispute) => dispute.id))
@@ -1467,6 +1330,65 @@ export async function adjudicateDisputes(
     })
   }
   return verdicts
+}
+
+/**
+ * Ask a restricted child to adjudicate consolidation disputes autonomously.
+ *
+ * @param seam - the `ctx.subagents` service.
+ * @param request - route, preset, caps and the parent agent.
+ * @param disputes - items to adjudicate (including protected and conflict items).
+ * @returns one verdict per answered id, possibly empty.
+ */
+export async function adjudicateDisputes(
+  seam: SubagentSeam,
+  request: ConsolidateRequest,
+  disputes: readonly ConsolidationDispute[],
+): Promise<readonly DisputeVerdict[]> {
+  if (disputes.length === 0) return []
+  const timeout = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)])
+  const prompt = [{ type: 'text' as const, text: `${ADJUDICATE_SYSTEM}\n\n---\n\n${renderAdjudicationInput(disputes)}` }]
+  const reply = await runChild(seam, prompt, request, timeout, ADJUDICATE_JSON_SCHEMA)
+  if (reply === undefined) return []
+  return parseAdjudicationVerdicts(reply.text, disputes)
+}
+
+/**
+ * Adjudicate consolidation disputes via a plain tool-free LLM call when the
+ * subagent seam is unavailable.
+ */
+export async function adjudicateDisputesDirect(
+  llm: LlmRuntime,
+  request: ConsolidateRequest,
+  disputes: readonly ConsolidationDispute[],
+): Promise<readonly DisputeVerdict[]> {
+  if (disputes.length === 0 || request.route === undefined) return []
+  const timeout = AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)])
+  const reasoningEffort = downgradeReasoningEffort(request.route.reasoningEffort) ?? ('low' as NonNullable<GenerateOptions['reasoningEffort']>)
+  const options: GenerateOptions = {
+    provider: request.route.provider,
+    model: request.route.model,
+    messages: [createUserMessage({
+      content: [{ type: 'text', text: renderAdjudicationInput(disputes) }],
+      source: { kind: MEMORY_SOURCE_KIND },
+    })],
+    system: ADJUDICATE_SYSTEM,
+    maxTokens: request.maxOutputTokens ?? DEFAULT_CONSOLIDATE_MAX_OUTPUT_TOKENS,
+    purpose: 'compaction',
+    sessionId: request.parent.session.id,
+    signal: timeout,
+    reasoningEffort,
+  }
+  const assembler = new BlockAssembler()
+  for await (const chunk of llm.stream(options)) assembler.push(chunk)
+  const finish = assembler.finish
+  if (finish.kind === 'error' || finish.kind === 'aborted') return []
+  const text = assembler.blocks()
+    .filter((block): block is { type: 'text'; text: string } => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n')
+  if (text.trim().length === 0) return []
+  return parseAdjudicationVerdicts(text, disputes)
 }
 
 /**

@@ -15,7 +15,9 @@ import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { MemorySync, STORE_GITIGNORE, entryStamp, isEmptyCommitFailure, isEntryPath, isHostDescriptorPath, isPersonaPath, isReflectionPath, isSessionNotePath, mergeLoopLedgers, mergeNoticeQueues, mergePersona, mergeReflectionFiles, newerEntry, newerHostDescriptor, newerSessionNote, nextClockDelay } from '../sync.js'
-import { applyConflictPlan, isArchivedEntryPath, projectRootOf } from '../sync-runtime.js'
+import { StoreSyncService, applyConflictPlan, isArchivedEntryPath, projectRootOf } from '../sync-runtime.js'
+import { MEMORIES_SETTINGS_DEFAULTS } from '../config.js'
+import { pendingPlanPath } from '../consolidate.js'
 import { slugify } from '../storage.js'
 import type { EntryConflict } from '../sync.js'
 
@@ -562,4 +564,62 @@ test('conflicting daily reflection files merge insights from both machines witho
   const pushed = execFileSync('git', ['-C', remote, 'show', 'main:reflections/2026-12-09.md'], { encoding: 'utf8' })
   assert.match(pushed, /Mac 补充/u)
   assert.match(pushed, /PC 视角/u)
+})
+
+test('StoreSyncService conflict resolution downgrades reasoningEffort, raises maxTokens, and never writes pending queue', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-sync-resolve-'))
+  try {
+    const seen: Record<string, unknown>[] = []
+    const fakeLlm = {
+      stream: (options: Record<string, unknown>) => {
+        seen.push(options)
+        return (async function* () {
+          // Reply drops a cited path so applyConflictPlan returns disputes rather than merged text.
+          yield {
+            type: 'text-delta',
+            index: 0,
+            text: JSON.stringify({
+              memories: [{ id: 'shared', scope: 'global', kind: 'fact', title: 'Shared', body: 'lossy summary', tags: [], keys: [], appliesTo: 'when' }],
+              retire: [],
+              skills: [],
+              notes: 'lossy',
+            }),
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      },
+    }
+    const service = new StoreSyncService({
+      memoriesDir: dir,
+      settings: () => ({ ...MEMORIES_SETTINGS_DEFAULTS, extractProvider: 'deepseek-account', extractModel: 'deepseek-flash' }),
+      llm: () => fakeLlm as never,
+      log: quietLog,
+    })
+    const resolver = (service as unknown as { resolve: (conflict: EntryConflict) => Promise<string | undefined> }).resolve.bind(service)
+    const ours = [
+      '---',
+      'id: shared',
+      'scope: global',
+      'kind: fact',
+      'title: Shared',
+      'tags:',
+      'created: 2026-12-01T00:00:00.000Z',
+      'updated: 2026-12-02T00:00:00.000Z',
+      'source: auto',
+      'uses: 0',
+      'lastUsed: never',
+      'lastSurfaced: never',
+      '---',
+      '',
+      'See scripts/check.py for the check.',
+      '',
+    ].join('\n')
+    const merged = await resolver({ path: 'entries/shared.md', ours, theirs: ours })
+    assert.equal(merged, undefined, 'lossy merge falls back to timestamp rule')
+    assert.equal(seen[0]?.maxTokens, 4096)
+    assert.equal(seen[0]?.reasoningEffort, 'low')
+    assert.equal(existsSync(pendingPlanPath(dir)), false, 'never stages pending/consolidation.json')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

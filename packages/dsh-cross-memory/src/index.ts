@@ -65,16 +65,15 @@ import type { ExtractionRoute, KnownTitleCandidate } from './extract.js'
 import { decodeSessionLogAsync, findSessionLogs, parseSessionLog, planWindows, zstdAvailable } from './backfill.js'
 import type { BackfillLog, BackfillWindow } from './backfill.js'
 import { backgroundDelayMs, cappedBackoffMs, extractionDelayMs, formatDelay, parsePeakHours, peakDelayMs } from './schedule.js'
-import { CONSOLIDATE_PRESET_ID, adjudicateDisputes, applyPlan, applyVerdicts, classifyPlan, clearPendingPlan, conflictDisputes, denyToolsFor, hasApplicableFragment, mergePendingPlan, pinExistingScopes, proposalIsFresh, readPendingPlan, runConsolidation, runConsolidationDirect, selectForConsolidation, writePendingPlan } from './consolidate.js'
+import { CONSOLIDATE_PRESET_ID, adjudicateDisputes, adjudicateDisputesDirect, applyPlan, applyVerdicts, classifyPlan, clearPendingPlan, conflictDisputes, denyToolsFor, pinExistingScopes, runConsolidation, runConsolidationDirect, selectForConsolidation } from './consolidate.js'
 import type { ConsolidateRequest, ConsolidationDispute, DisputeVerdict } from './consolidate.js'
+import { SOLIDIFY_CHECK_INTERVAL_MS, runSolidifyPromote, runSolidifyReview, selectSolidifiedForReview, selectSolidifyCandidates } from './solidify.js'
 import { discardDraft, listDrafts, promote, writeDraft } from './skills.js'
 import type { ConsolidationPlan, ConsolidationTarget, SubagentSeam } from './consolidate.js'
 import { MEMORY_KINDS, MEMORY_SOURCE_KIND } from './types.js'
-import type { MemoryDraft, MemoryEntry, MemoryKind, MemoryScope, SessionMode } from './types.js'
+import type { MemoryDraft, MemoryEntry, MemoryKind, MemoryScope, RetentionRow, SessionMode } from './types.js'
 import type { RawExcerpt } from './raw-recall.js'
 import { registerMemoryTool } from './tool.js'
-import { PROPOSAL_ACTION, PROPOSAL_SKILL, registerProposalCard } from './cards.js'
-import type { ProposalCardRuntime, ProposalCards, ProposalSkills } from './cards.js'
 import { REMOTE_CONTRIBUTION, REMOTE_NAMESPACE, REMOTE_SERVICE, createRemoteService } from './remote.js'
 import type { TypertRegistryLike } from './remote.js'
 
@@ -1042,159 +1041,6 @@ export class MemoriesRuntime {
   }
 
   /**
-   * The consolidation decisions waiting for a person.
-   *
-   * @returns one row per decision, newest pass first.
-   */
-  async disputes(): Promise<readonly ConsolidationDispute[]> {
-    const pending = await readPendingPlan(this.store.memoriesDir)
-    return pending === undefined ? [] : pending.disputes
-  }
-
-  /**
-   * Accept or reject one waiting decision.
-   *
-   * Accepting applies only that item — the plan fragment stored beside the row —
-   * so a person can take the safe-looking half of a pass without taking all of
-   * it. Rejecting changes nothing: the entry stays exactly as it was.
-   *
-   * @param id - entry id the decision is about.
-   * @param decision - `accept` applies it, `reject` drops it.
-   * @returns a human-readable outcome, or `undefined` when nothing matched.
-   */
-  async resolveDispute(id: string, decision: 'accept' | 'reject'): Promise<string | undefined> {
-    const pending = await readPendingPlan(this.store.memoriesDir)
-    if (pending === undefined) return undefined
-    const row = pending.disputes.find((item) => item.id === id)
-    if (row === undefined) return undefined
-    const root = pending.projectRoot.length > 0 ? pending.projectRoot : undefined
-    if (decision === 'accept') {
-      // A row staged without its plan fragment (older sync conflicts wrote an
-      // empty plan) would make applyPlan succeed on nothing, and the code below
-      // would then drop the row and report a rewrite — a lie that also destroys
-      // the only record the question existed. Refuse and keep the row instead.
-      if (!hasApplicableFragment(pending.plan, row)) {
-        this.log.warn('dsh-cross-memory: the decision for %s has no stored plan fragment, so nothing was applied', id)
-        return 'This decision carries no stored change (the proposal fragment is missing), so there is nothing to apply. Keep it as it is instead.'
-      }
-      const upsert = pending.plan.upserts.find((item) => item.id === id)
-      const retire = pending.plan.retire.includes(id)
-      const entries = await this.scopeEntries(root)
-      const snapshot = entries.filter((entry) => entry.id === id)
-      try {
-        await applyPlan(
-          { upserts: upsert === undefined ? [] : [upsert], retire: retire ? [id] : [], skills: [], notes: '' },
-          this.consolidationTarget(),
-          root,
-          { entries: snapshot },
-        )
-        this.log.info('dsh-cross-memory: accepted the consolidation decision for %s (%s)', id, row.action)
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        this.log.warn('dsh-cross-memory: accepting the decision for %s failed and was rolled back: %s', id, message)
-        return `Applying that decision failed and was rolled back: ${message}`
-      }
-    } else {
-      this.log.info('dsh-cross-memory: rejected the consolidation decision for %s (%s)', id, row.action)
-    }
-    await this.removeDispute(id)
-    return decision === 'accept'
-      ? `Applied: ${row.action === 'retire' ? 'retired' : 'rewrote'} “${row.title}”.`
-      : `Kept “${row.title}” unchanged.`
-  }
-
-  /** Load the entries of one scope pair, for a single-item apply. */
-  private async scopeEntries(root: string | undefined): Promise<readonly MemoryEntry[]> {
-    const global = await this.store.list('global', undefined, { fresh: true })
-    const project = root === undefined ? [] : await this.store.list('project', root, { fresh: true })
-    return [...global, ...project]
-  }
-
-  /** Drop one row from the waiting set, clearing the file when it empties. */
-  private async removeDispute(id: string): Promise<void> {
-    const pending = await readPendingPlan(this.store.memoriesDir)
-    if (pending === undefined) return
-    const disputes = pending.disputes.filter((row) => row.id !== id)
-    if (disputes.length === 0) {
-      await clearPendingPlan(this.store.memoriesDir)
-      return
-    }
-    await writePendingPlan(this.store.memoriesDir, {
-      plan: {
-        upserts: pending.plan.upserts.filter((item) => item.id !== id),
-        retire: pending.plan.retire.filter((item) => item !== id),
-        skills: [],
-        notes: pending.plan.notes,
-      },
-      disputes,
-      projectRoot: pending.projectRoot,
-      at: pending.at,
-      label: pending.label,
-    })
-  }
-
-  /**
-   * Describe the decisions waiting for a person.
-   *
-   * @returns a human-readable summary, or `undefined` when nothing is staged.
-   */
-  async pendingPlan(): Promise<string | undefined> {
-    const pending = await readPendingPlan(this.store.memoriesDir)
-    if (pending === undefined) return undefined
-    const lines = [
-      `${pending.disputes.length} consolidation decision${pending.disputes.length === 1 ? '' : 's'} need you (${pending.label}, staged ${new Date(pending.at).toISOString()}):`,
-    ]
-    for (const row of pending.disputes.slice(0, 12)) {
-      lines.push(`  [${row.action === 'retire' ? '退役' : '改写'}] ${row.title}`)
-      lines.push(`      ${row.reason}`)
-    }
-    if (pending.disputes.length > 12) lines.push(`  … ${pending.disputes.length - 12} more`)
-    lines.push('', '在 设置 → 记忆 → 待裁决 里逐条处理，或 /memories apply 全部接受 / /memories reject 全部丢弃。')
-    return lines.join('\n')
-  }
-
-  /**
-   * Apply every waiting decision.
-   *
-   * @param _parent - the agent asking; the stored rows carry their own scope.
-   * @returns the command's report plus the counts the action-card decision
-   *   records, or `undefined` when nothing is staged.
-   */
-  async applyPendingPlan(_parent: Agent): Promise<{ text: string; written: number; retired: number } | undefined> {
-    const pending = await readPendingPlan(this.store.memoriesDir)
-    if (pending === undefined) return undefined
-    const root = pending.projectRoot.length > 0 ? pending.projectRoot : undefined
-    const entries = await this.scopeEntries(root)
-    try {
-      const result = await applyPlan(pending.plan, this.consolidationTarget(), root, { entries })
-      await clearPendingPlan(this.store.memoriesDir)
-      this.log.info('dsh-cross-memory: applied %d waiting consolidation decision(s): %d written, %d retired', pending.disputes.length, result.written, result.retired)
-      return {
-        text: `Applied ${pending.disputes.length} decision${pending.disputes.length === 1 ? '' : 's'}: ${result.written} written, ${result.retired} retired.`,
-        written: result.written,
-        retired: result.retired,
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      this.log.warn('dsh-cross-memory: applying the waiting decisions failed: %s', message)
-      return { text: `Applying them failed and the store was rolled back: ${message}`, written: 0, retired: 0 }
-    }
-  }
-
-  /**
-   * Discard every waiting decision, leaving the store untouched.
-   *
-   * @returns how many decisions were dropped, or `undefined` when nothing was staged.
-   */
-  async rejectPendingPlan(): Promise<number | undefined> {
-    const pending = await readPendingPlan(this.store.memoriesDir)
-    if (pending === undefined) return undefined
-    await clearPendingPlan(this.store.memoriesDir)
-    this.log.info('dsh-cross-memory: discarded %d waiting consolidation decision(s)', pending.disputes.length)
-    return pending.disputes.length
-  }
-
-  /**
    * A warning when this workspace's memory directory is shared with another
    * repository of the same name.
    *
@@ -1243,29 +1089,13 @@ export class MemoriesRuntime {
    * @returns the note, or `undefined` when nothing is waiting.
    */
   private async draftNote(): Promise<string | undefined> {
-    const lines: string[] = []
-    const pending = await readPendingPlan(this.store.memoriesDir).catch(() => undefined)
-    if (pending !== undefined) {
-      // The counts alone described the plan, not the questions: a sync conflict
-      // staged 17 rows with an empty plan, so the banner read "0 to write, 0 to
-      // retire" and nobody could see that 17 decisions were waiting.
-      const needDecision = pending.disputes.length > 0 ? `, ${pending.disputes.length} need you` : ''
-      lines.push(`Pending consolidation proposal for ${pending.label}: ${pending.plan.upserts.length} to write, ${pending.plan.retire.length} to retire${needDecision} — review with /memories plan, then /memories apply or /memories reject.`)
-      // The card is the in-answer path to the same question, but only the model
-      // decides to offer it: the skill has to be loaded in the turn and the
-      // block has to be the last thing in the answer. Naming the exact fields
-      // here is what keeps count/stagedAt honest instead of invented.
-      lines.push(`When the user asks about memory changes or pending decisions (记忆变更 / 待确认 / 待裁决), load the ${PROPOSAL_SKILL} skill first, then end the final answer with one \`action-card\` block for this proposal: action "${PROPOSAL_ACTION}", label ${JSON.stringify(pending.label)}, count ${pending.disputes.length}, stagedAt ${pending.at}.`)
-    }
     // `dshHome` filters out drafts whose promoted copy is byte-identical: the
     // banner used to report already-promoted skills as pending forever.
     const drafts = await listDrafts(this.store.memoriesDir, this.deployment.dshHome).catch(() => [])
-    if (drafts.length > 0) {
-      const names = drafts.slice(0, 3).map((draft) => draft.name).join(', ')
-      const more = drafts.length > 3 ? `, +${drafts.length - 3} more` : ''
-      lines.push(`Pending skill drafts (${drafts.length}): ${names}${more} — promote with /memories promote <name> or discard with /memories discard <name>.`)
-    }
-    return lines.length === 0 ? undefined : lines.join(' ')
+    if (drafts.length === 0) return undefined
+    const names = drafts.slice(0, 3).map((draft) => draft.name).join(', ')
+    const more = drafts.length > 3 ? `, +${drafts.length - 3} more` : ''
+    return `Pending skill drafts (${drafts.length}): ${names}${more} — promote with /memories promote <name> or discard with /memories discard <name>.`
   }
 
   /**
@@ -2602,6 +2432,10 @@ export class MemoriesRuntime {
       // is the only place that reliably has a session to route the call through.
       await this.runReflectionIfDue(routed.session)
     }
+    const maintenanceSession = routed?.session ?? live[0]?.session
+    if (maintenanceSession !== undefined) {
+      await this.runSolidifyIfDue(maintenanceSession)
+    }
   }
 
   /** Live agents from the harness registry, when the deployment composes one. */
@@ -3351,18 +3185,8 @@ export class MemoriesRuntime {
       this.consolidateSkip = 'consolidate is turned off in settings (consolidate: false)'
       return undefined
     }
-    // A proposal is a question, and a background pass must not spend a model call
-    // to overwrite one nobody has answered yet. Inside the window it leaves the
-    // pending question alone; past it the store has moved on and a fresh proposal
-    // is the honest one. A user who types the command forces it.
-    // An unanswered question goes stale: entries keep arriving while it waits, so
-    // a decision nobody made inside the window is DROPPED rather than applied —
-    // the store has moved on, and changing nothing is the conservative outcome.
-    const pending = await readPendingPlan(this.store.memoriesDir).catch(() => undefined)
-    if (pending !== undefined && options.force !== true && !proposalIsFresh(pending, this.settings.consolidateProposalMaxAgeHours, Date.now())) {
-      await clearPendingPlan(this.store.memoriesDir)
-      this.log.info('dsh-cross-memory: dropped %d unanswered consolidation decision(s) staged %sh ago; the store has moved on',
-        pending.disputes.length, Math.round((Date.now() - pending.at) / 3_600_000))
+    if (await clearPendingPlan(this.store.memoriesDir).catch(() => false)) {
+      this.log.info('dsh-cross-memory: cleared legacy pending consolidation queue (all disputes are now auto-adjudicated)')
     }
     // A manual pass creates the job when none exists: the cooldown gates the
     // BACKGROUND pass, and a user who types the command is asking for it now.
@@ -3453,12 +3277,17 @@ export class MemoriesRuntime {
       // A mutable copy the adjudicator may fold accepted verdicts into; the
       // classified plan itself is readonly on purpose.
       const safe = { upserts: [...classified.upserts], retire: [...classified.retire] }
-      // The classified plan is deterministic; what it cannot judge is whether a
-      // rewrite kept the meaning. That question goes to one tool-free child, and
-      // only for the items that are a judgement rather than a promise — see
-      // `decideFlagged`.
-      const disputes = await this.decideFlagged(parent, plan, safe, flagged, entries, root)
-      const result = await applyPlan({ ...classified, upserts: safe.upserts, retire: safe.retire }, this.consolidationTarget(), root, { entries })
+      // All disputes (including protected and conflict items) are adjudicated
+      // autonomously by AI; rejected items stay unchanged.
+      const adjudicated = await this.decideFlagged(parent, plan, safe, flagged, entries, root)
+      const applyUpserts = root === undefined
+        ? safe.upserts.filter((item) => {
+          if (item.scope !== 'project') return true
+          this.log.decision('dsh-cross-memory: dropped project-scoped upsert %s because this session has no workspace root', item.title)
+          return false
+        })
+        : safe.upserts
+      const result = await applyPlan({ ...classified, upserts: applyUpserts, retire: safe.retire }, this.consolidationTarget(), root, { entries })
       // Record the review, so the next pass starts from whatever has waited
       // longest instead of from the same newest page again.
       this.state.markConsolidated(entries.map((entry) => ({ scope: entry.scope, id: entry.id })))
@@ -3487,38 +3316,14 @@ export class MemoriesRuntime {
           this.log.warn('dsh-cross-memory: could not stage skill draft %s: %o', draft.name, error)
         }
       }
-      // A decision worth asking about is stored, not applied, and it merges with
-      // whatever is already waiting so a later pass cannot silently replace a
-      // question somebody is part-way through answering.
-      let waiting = 0
-      if (disputes.length > 0) {
-        const disputedIds = new Set(disputes.map((row) => row.id))
-        const label = root === undefined ? NO_PROJECT_LABEL : this.store.target('project', root).label
-        // A conflict's losing id is retired by the pending plan when the user
-        // accepts it, and that id is usually NOT in plan.retire (the merge child
-        // preferred to report the contradiction instead of acting on it).
-        const retireForPending = [...new Set([...plan.retire, ...conflicts.map((conflict) => conflict.drop)])]
-        waiting = await mergePendingPlan(this.store.memoriesDir, {
-          plan: {
-            upserts: plan.upserts.filter((item) => item.id !== null && disputedIds.has(item.id)),
-            retire: retireForPending.filter((id) => disputedIds.has(id)),
-            skills: [],
-            notes: plan.notes,
-          },
-          disputes,
-          projectRoot: root ?? '',
-          at: Date.now(),
-          label,
-        })
-      }
       this.state.deleteJob(CONSOLIDATE_JOB)
       this.state.clearLimit()
-      this.log.info('dsh-cross-memory: consolidated %d written, %d retired, %d skill drafts, %d decision(s) needing a person (%d waiting) for session %s',
-        result.written, result.retired, staged.length, disputes.length, waiting, parent.session.id)
+      this.log.info('dsh-cross-memory: consolidated %d written, %d retired, %d skill drafts, %d disputed (%d auto-accepted, %d auto-rejected) for session %s',
+        result.written, result.retired, staged.length, flagged.length, adjudicated.accepted, adjudicated.rejected, parent.session.id)
       return [
         `Consolidated ${entries.length} memories: ${result.written} written, ${result.retired} retired.`,
         staged.length > 0 ? `Staged skill drafts: ${staged.join(', ')} (promote with /memories promote <name>).` : '',
-        disputes.length > 0 ? `${disputes.length} decision${disputes.length === 1 ? '' : 's'} need you (${waiting} waiting): review in 设置 → 记忆 → 待裁决, or with /memories plan.` : '',
+        flagged.length > 0 ? `Adjudicated ${flagged.length} dispute(s): ${adjudicated.accepted} accepted, ${adjudicated.rejected} rejected.` : '',
         result.notes,
       ].filter((line) => line.length > 0).join(' ')
     } catch (error) {
@@ -3822,6 +3627,207 @@ export class MemoriesRuntime {
   }
 
   /**
+   * Auto-solidify frequently used universal (`global`) memories and periodically
+   * re-audit existing solidified memories (`keep` / `demote` / `retire`).
+   */
+  async runSolidifyIfDue(session?: Session, options: { force?: boolean } = {}): Promise<string | undefined> {
+    const force = options.force === true
+    if (!force && !this.settings.solidifyEnabled) return undefined
+    const now = Date.now()
+    if (!force) {
+      if (this.backgroundPaused()) return undefined
+      if (peakDelayMs(this.settings.peakHours, new Date(now)) > 0) return undefined
+      const lastAt = Number(this.state.getMeta('solidify:lastAt') ?? '0')
+      if (lastAt > 0 && now - lastAt < SOLIDIFY_CHECK_INTERVAL_MS) return undefined
+      const lastAttempt = Number(this.state.getMeta('solidify:lastAttemptAt') ?? '0')
+      if (lastAttempt > 0 && now - lastAttempt < 6 * 3_600_000) return undefined
+    }
+    if (session === undefined) {
+      this.log.decision('dsh-cross-memory: solidify skipped, no session to route through')
+      return undefined
+    }
+
+    const globalEntries = await this.store.list('global', undefined, { fresh: true })
+    const usageRows = this.state.retentionRows()
+    const usageMap = new Map<string, RetentionRow>(usageRows.map((row) => [retentionKey(row.scope, row.id), row]))
+    const candidates = selectSolidifyCandidates(globalEntries, usageRows, {
+      minUses: this.settings.solidifyMinUses,
+      minAgeDays: this.settings.solidifyMinAgeDays,
+      maxEntries: this.settings.solidifyMaxEntries,
+      now,
+    })
+    const dueReview = selectSolidifiedForReview(globalEntries, {
+      reviewIntervalDays: this.settings.solidifyReviewIntervalDays,
+      now,
+    })
+
+    if (candidates.length === 0 && dueReview.length === 0) {
+      this.state.putMeta('solidify:lastAt', String(now))
+      if (force) {
+        const currentSolidified = globalEntries.filter((entry) => entry.solidified === true).length
+        return `Nothing to solidify or review right now (${currentSolidified} solidified global memories).`
+      }
+      return undefined
+    }
+
+    this.state.putMeta('solidify:lastAttemptAt', String(now))
+    const routeOverride = consolidationRouteOf(this.settings)
+    let promoted = 0
+    let kept = 0
+    let demoted = 0
+    let retired = 0
+    let failed = false
+
+    if (candidates.length > 0) {
+      const currentCount = globalEntries.filter((entry) => entry.solidified === true).length
+      const maxApprove = Math.max(0, this.settings.solidifyMaxEntries - currentCount)
+      const outcome = await runSolidifyPromote({
+        llm: this.llm,
+        session,
+        candidates,
+        usageMap,
+        maxApprove,
+        ...routeOverride,
+        timeoutMs: 60_000,
+        signal: this.lifecycle.signal,
+      })
+      if (outcome.skipped !== undefined && outcome.skipped !== 'empty') {
+        failed = true
+        this.log.warn('dsh-cross-memory: solidify promotion skipped (%s): %s', outcome.skipped, outcome.reason)
+      } else {
+        const byId = new Map(candidates.map((entry) => [entry.id, entry]))
+        for (const decision of outcome.decisions) {
+          if (!decision.solidify) continue
+          const entry = byId.get(decision.id)
+          if (entry === undefined) continue
+          await this.store.upsert(
+            {
+              scope: 'global',
+              kind: entry.kind,
+              title: entry.title,
+              body: entry.body,
+              tags: entry.tags,
+              keys: entry.keys,
+              ...entry.entities === undefined ? {} : { entities: entry.entities },
+              ...entry.appliesTo === undefined ? {} : { appliesTo: entry.appliesTo },
+              solidified: true,
+              solidifiedAt: entry.solidifiedAt ?? now,
+              reviewedAt: now,
+            },
+            undefined,
+            entry.source,
+            now,
+            entry.id,
+          )
+          promoted += 1
+          this.log.info('dsh-cross-memory: solidified global/%s (%s)', entry.id, decision.reason || 'universal rule')
+        }
+      }
+    }
+
+    if (dueReview.length > 0) {
+      const roots = citationRoots(undefined, [this.deployment.dshHome])
+      const ignored = ignoredUnder(this.deployment.dshHome)
+      const staleById = new Map<string, readonly string[]>()
+      if (roots.length > 0) {
+        for (const entry of dueReview) {
+          const missing = missingCitations(entry.body, roots, undefined, { isIgnored: ignored })
+          if (missing.length > 0) staleById.set(entry.id, missing)
+        }
+      }
+      const cutoffRecent = now - 14 * 86_400_000
+      const dueIds = new Set(dueReview.map((entry) => entry.id))
+      const recentGlobal = globalEntries
+        .filter((entry) => !dueIds.has(entry.id) && entry.updatedAt >= cutoffRecent)
+        .sort((left, right) => right.updatedAt - left.updatedAt)
+        .slice(0, 25)
+
+      const reviewOutcome = await runSolidifyReview({
+        llm: this.llm,
+        session,
+        entries: dueReview,
+        recentGlobal,
+        staleById,
+        usageMap,
+        ...routeOverride,
+        timeoutMs: 60_000,
+        signal: this.lifecycle.signal,
+      })
+      if (reviewOutcome.skipped !== undefined && reviewOutcome.skipped !== 'empty') {
+        failed = true
+        this.log.warn('dsh-cross-memory: solidify review skipped (%s): %s', reviewOutcome.skipped, reviewOutcome.reason)
+      } else {
+        const byId = new Map(dueReview.map((entry) => [entry.id, entry]))
+        for (const review of reviewOutcome.reviews) {
+          const entry = byId.get(review.id)
+          if (entry === undefined) continue
+          if (review.action === 'retire') {
+            if (await this.store.archive('global', undefined, entry.id, now, 'solidify-review')) {
+              retired += 1
+              this.log.info('dsh-cross-memory: solidify review retired global/%s (%s)', entry.id, review.reason || 'obsolete')
+            }
+            continue
+          }
+          const keepSolidified = review.action === 'keep'
+          await this.store.upsert(
+            {
+              scope: 'global',
+              kind: entry.kind,
+              title: entry.title,
+              body: entry.body,
+              tags: entry.tags,
+              keys: entry.keys,
+              ...entry.entities === undefined ? {} : { entities: entry.entities },
+              ...entry.appliesTo === undefined ? {} : { appliesTo: entry.appliesTo },
+              solidified: keepSolidified,
+              ...keepSolidified ? { solidifiedAt: entry.solidifiedAt ?? now } : {},
+              reviewedAt: now,
+            },
+            undefined,
+            entry.source,
+            now,
+            entry.id,
+          )
+          if (keepSolidified) {
+            kept += 1
+          } else {
+            demoted += 1
+            this.log.info('dsh-cross-memory: solidify review demoted global/%s (%s)', entry.id, review.reason || 'no longer universal')
+          }
+        }
+      }
+    }
+
+    if (!failed) this.state.putMeta('solidify:lastAt', String(now))
+    if (promoted + kept + demoted + retired > 0) this.markStoreChanged()
+    const summary = `Solidify pass: ${promoted} solidified, ${kept} kept, ${demoted} demoted, ${retired} retired (${candidates.length} candidate(s), ${dueReview.length} due for review).`
+    this.log.info('dsh-cross-memory: %s', summary)
+    return summary
+  }
+
+  /** List all solidified universal global memories for `/memories core`. */
+  async coreReport(): Promise<string> {
+    const globalEntries = await this.store.list('global', undefined, { fresh: true })
+    const core = globalEntries
+      .filter((entry) => entry.solidified === true)
+      .sort((left, right) => right.uses - left.uses || right.updatedAt - left.updatedAt)
+    if (core.length === 0) {
+      return `No solidified universal memories yet (auto-solidify ${this.settings.solidifyEnabled ? 'on' : 'off'}, minUses=${this.settings.solidifyMinUses}, minAgeDays=${this.settings.solidifyMinAgeDays}, reviewEvery=${this.settings.solidifyReviewIntervalDays}d).`
+    }
+    const lastReview = Number(this.state.getMeta('solidify:lastAt') ?? '0')
+    const lines = [
+      `${core.length}/${this.settings.solidifyMaxEntries} solidified universal memories (review every ${this.settings.solidifyReviewIntervalDays}d${lastReview > 0 ? `, last check ${new Date(lastReview).toISOString().slice(0, 10)}` : ''}):`,
+    ]
+    for (const entry of core) {
+      const reviewed = entry.reviewedAt !== undefined && entry.reviewedAt > 0
+        ? new Date(entry.reviewedAt).toISOString().slice(0, 10)
+        : (entry.solidifiedAt !== undefined ? new Date(entry.solidifiedAt).toISOString().slice(0, 10) : '—')
+      lines.push(`- [${entry.kind}] ${entry.title} (uses ${entry.uses}, reviewed ${reviewed})`)
+    }
+    return lines.join('\n')
+  }
+
+  /**
    * Send one deliberate notification, so the channel can be checked on demand.
    *
    * The digest is once a day and the backlog warning needs a pending plan, so
@@ -3937,24 +3943,11 @@ export class MemoriesRuntime {
     flagged: readonly ConsolidationDispute[],
     entries: readonly MemoryEntry[],
     root: string | undefined,
-  ): Promise<readonly ConsolidationDispute[]> {
-    if (flagged.length === 0) return flagged
-    if (!this.settings.autoDecide) return flagged
-    const adjudicable = flagged.filter((dispute) => dispute.hard !== true)
-    if (adjudicable.length === 0) {
-      this.log.decision('dsh-cross-memory: %d decision(s) are promises (permanent / written by a person), so they wait for a person', flagged.length)
-      return flagged
-    }
+  ): Promise<{ accepted: number; rejected: number }> {
+    if (flagged.length === 0) return { accepted: 0, rejected: 0 }
     if (this.backgroundPaused()) {
-      this.log.decision('dsh-cross-memory: auto-decide skipped, background passes are paused by a quota cooldown')
-      return flagged
-    }
-    const seam = this.subagents
-    if (seam === undefined || typeof seam.startActivation !== 'function' || !this.consolidatePresetReady) {
-      // Adjudication needs the same tool-free child the pass uses; without it the
-      // honest answer is "still a question", not a guessed decision.
-      this.log.decision('dsh-cross-memory: auto-decide needs the tool-free child, so %d decision(s) wait for a person', adjudicable.length)
-      return flagged
+      this.log.decision('dsh-cross-memory: auto-decide skipped, background passes are paused by a quota cooldown; %d dispute(s) conservatively kept unchanged', flagged.length)
+      return { accepted: 0, rejected: flagged.length }
     }
     const request: ConsolidateRequest = {
       parent,
@@ -3968,24 +3961,61 @@ export class MemoriesRuntime {
       signal: this.lifecycle.signal,
       agentPreset: CONSOLIDATE_PRESET_ID,
     }
-    const verdicts = await adjudicateDisputes(seam, request, adjudicable)
-      .catch((error: unknown) => {
-        this.log.warn('dsh-cross-memory: auto-decide failed, every decision stays with a person: %s',
-          error instanceof Error ? error.message : String(error))
-        return []
-      })
-    const remaining = applyVerdicts(safe, plan, flagged, verdicts, this.settings.autoDecideMinConfidence)
+    const seam = this.subagents
+    let verdicts: readonly DisputeVerdict[] = []
+    if (seam !== undefined && typeof seam.startActivation === 'function' && this.consolidatePresetReady) {
+      verdicts = await adjudicateDisputes(seam, request, flagged)
+        .catch((error: unknown) => {
+          this.log.warn('dsh-cross-memory: auto-decide subagent failed, keeping original entries unchanged: %s',
+            error instanceof Error ? error.message : String(error))
+          return []
+        })
+    } else if (this.llm !== undefined) {
+      const route = resolveLlmRoute(parent.session, request.provider, request.model, consolidationRouteOf(this.settings))
+      if (route !== undefined) {
+        verdicts = await adjudicateDisputesDirect(this.llm, {
+          ...request,
+          route: {
+            provider: route.provider,
+            model: route.model,
+            ...route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort },
+          },
+        }, flagged).catch((error: unknown) => {
+          this.log.warn('dsh-cross-memory: auto-decide direct call failed, keeping original entries unchanged: %s',
+            error instanceof Error ? error.message : String(error))
+          return []
+        })
+      } else {
+        this.log.decision('dsh-cross-memory: auto-decide has no model route; %d dispute(s) conservatively kept unchanged', flagged.length)
+      }
+    } else {
+      this.log.decision('dsh-cross-memory: auto-decide has no subagent seam or LLM runtime; %d dispute(s) conservatively kept unchanged', flagged.length)
+    }
+
+    applyVerdicts(safe, plan, flagged, verdicts, this.settings.autoDecideMinConfidence)
     const byId = new Map(verdicts.map((verdict) => [verdict.id, verdict]))
+    let accepted = 0
+    let rejected = 0
     for (const dispute of flagged) {
-      const verdict: DisputeVerdict | undefined = byId.get(dispute.id)
-      if (verdict === undefined) continue
-      this.log.info('dsh-cross-memory: auto-decide %s %s/%s (confidence %s): %s',
-        verdict.accept ? 'accepted' : 'rejected', dispute.scope, dispute.id, verdict.confidence.toFixed(2), verdict.reason)
+      const verdict = byId.get(dispute.id)
+      if (verdict !== undefined && verdict.accept && verdict.confidence >= this.settings.autoDecideMinConfidence) {
+        accepted += 1
+        this.log.info('dsh-cross-memory: auto-decide accepted %s/%s (confidence %s): %s',
+          dispute.scope, dispute.id, verdict.confidence.toFixed(2), verdict.reason)
+      } else {
+        rejected += 1
+        if (verdict === undefined) {
+          this.log.info('dsh-cross-memory: auto-decide rejected %s/%s (no verdict; kept original)', dispute.scope, dispute.id)
+        } else if (verdict.accept) {
+          this.log.info('dsh-cross-memory: auto-decide rejected %s/%s (confidence %s < %s; kept original): %s',
+            dispute.scope, dispute.id, verdict.confidence.toFixed(2), this.settings.autoDecideMinConfidence.toFixed(2), verdict.reason)
+        } else {
+          this.log.info('dsh-cross-memory: auto-decide rejected %s/%s (confidence %s): %s',
+            dispute.scope, dispute.id, verdict.confidence.toFixed(2), verdict.reason)
+        }
+      }
     }
-    if (remaining.length > 0) {
-      this.log.info('dsh-cross-memory: %d decision(s) still need a person after auto-decide', remaining.length)
-    }
-    return remaining
+    return { accepted, rejected }
   }
 
   private async runConsolidationPass(
@@ -4610,13 +4640,14 @@ export class MemoriesRuntime {
    * @returns the line.
    */
   private async consolidationLine(): Promise<string> {
-    if (!this.settings.consolidate) return 'off'
-    const pending = await readPendingPlan(this.store.memoriesDir).catch(() => undefined)
-    if (pending === undefined) {
-      return `no proposal staged; a background pass proposes (never writes) after ${this.settings.consolidateCooldownHours}h of cooldown`
-    }
-    const ageHours = Math.round((Date.now() - pending.at) / 3_600_000)
-    return `proposal staged ${ageHours}h ago for ${pending.label}: ${pending.plan.upserts.length} to write, ${pending.plan.retire.length} to retire (review with /memories plan, then apply or reject)`
+    const globalEntries = await this.store.list('global', undefined, { fresh: true }).catch(() => [])
+    const solidifiedCount = globalEntries.filter((entry) => entry.solidified === true).length
+    const lastReview = Number(this.state.getMeta('solidify:lastAt') ?? '0')
+    const solidifyStatus = this.settings.solidifyEnabled
+      ? `${solidifiedCount}/${this.settings.solidifyMaxEntries} solidified${lastReview > 0 ? `, last review ${new Date(lastReview).toISOString().slice(0, 10)}` : ''}`
+      : `solidify off (${solidifiedCount} solidified)`
+    if (!this.settings.consolidate) return `off (${solidifyStatus})`
+    return `autonomous AI adjudication (cooldown ${this.settings.consolidateCooldownHours}h); ${solidifyStatus}`
   }
 
   /** Render one scope's entries for a human-facing command. */
@@ -4692,10 +4723,9 @@ function helpText(): string {
     '  mode [on|off]           switch memory off or on for this session',
     '  mine                    extract memories from this session now',
     '  backfill [--apply] [--days N] [--limit N]   mine persisted sessions this process never saw',
-    '  consolidate             run a merge/reconcile pass now (safe changes apply at once)',
-    '  plan                    list the consolidation decisions waiting for you',
-    '  apply                   accept every waiting decision',
-    '  reject                  discard every waiting decision',
+    '  consolidate             run a merge/reconcile pass now (AI adjudicates disputes)',
+    '  core                    list auto-solidified universal global memories',
+    '  review                  run solidification & periodic review pass now',
     '  sweep                   archive unused memories now',
     '  notices [test]          list raised notices, or send a test system notification',
     '  notices ack <id> [kind] answer a notice: acted (default), dismissed, snoozed',
@@ -4795,37 +4825,6 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   runtime = activeRuntime
   if (pendingLogSinkError !== undefined) activeRuntime.logSinkError = pendingLogSinkError
   ctx.effect(() => () => activeRuntime.dispose(), 'dsh-cross-memory.lifecycle')
-  // A staged consolidation proposal can also wait as an answer-embedded action
-  // card: the model offers it from its skill, and the buttons apply or discard
-  // the whole batch. Both services are optional, and an older action-card
-  // service has no `skillProvider`; in either case the command and the settings
-  // panel stay the only confirmation paths, which is the degradation this
-  // plugin has always supported.
-  ctx.inject(['actionCards', 'skills'], (child) => {
-    const { actionCards, skills } = child as unknown as {
-      actionCards?: ProposalCards
-      skills?: ProposalSkills
-    }
-    if (actionCards === undefined || skills === undefined) return
-    if (typeof actionCards.skillProvider !== 'function') {
-      log.info('dsh-cross-memory: the action-card service predates answer cards; the confirmation card is skipped')
-      return
-    }
-    const seam: ProposalCardRuntime = {
-      pending: async () => {
-        const pending = await readPendingPlan(activeRuntime.store.memoriesDir).catch(() => undefined)
-        return pending === undefined
-          ? undefined
-          : { label: pending.label, count: pending.disputes.length, stagedAt: pending.at }
-      },
-      apply: async (agent) => {
-        const result = await activeRuntime.applyPendingPlan(agent)
-        return result === undefined ? undefined : { written: result.written, retired: result.retired }
-      },
-      reject: () => activeRuntime.rejectPendingPlan(),
-    }
-    child.effect(() => registerProposalCard(actionCards, skills, seam), 'dsh-cross-memory.proposalCard')
-  })
   // The consolidation child needs a composition of its own. Since 0.2.1-rc.2 a
   // subagent takes its tool set from the preset it names, and a child that
   // names none inherits the parent's composition — the parent's tools, which is
@@ -4883,8 +4882,6 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
       const service = createRemoteService({
         store: activeRuntime.store,
         dshHome: deployment.dshHome,
-        disputes: () => activeRuntime.disputes(),
-        resolveDispute: (id, decision) => activeRuntime.resolveDispute(id, decision),
       })
       // Provided on the plugin's own context, not the child's: the gateway is a
       // sibling scope and resolves the service as a peer.
@@ -5195,20 +5192,16 @@ async function handleCommand(runtime: MemoriesRuntime, invocation: CommandInvoca
       // every silent path now records why it declined.
       return { kind: 'success', text: summary ?? `No consolidation plan was produced: ${runtime.consolidateSkipReason ?? 'unknown reason'}` }
     }
-    case 'plan': {
-      const pending = await runtime.pendingPlan()
-      return { kind: 'success', text: pending ?? 'No consolidation proposal is waiting.' }
+    case 'core':
+      return { kind: 'success', text: await runtime.coreReport() }
+    case 'review': {
+      const summary = await runtime.runSolidifyIfDue(session, { force: true })
+      return { kind: 'success', text: summary ?? 'Solidification review skipped (no LLM or route configured).' }
     }
-    case 'apply': {
-      const summary = await runtime.applyPendingPlan(invocation.agent)
-      return { kind: 'success', text: summary?.text ?? 'No consolidation proposal is waiting.' }
-    }
-    case 'reject': {
-      const dropped = await runtime.rejectPendingPlan()
-      return dropped === undefined
-        ? { kind: 'success', text: 'No consolidation proposal is waiting.' }
-        : { kind: 'success', text: `Discarded ${dropped} waiting decision${dropped === 1 ? '' : 's'}. The store is unchanged.` }
-    }
+    case 'plan':
+    case 'apply':
+    case 'reject':
+      return { kind: 'success', text: '人工待裁决队列已移除，合并与冲突争议均由 AI 自动裁决。' }
     case 'mine': {
       const count = await runtime.mineNow(invocation.agent)
       return { kind: 'success', text: count === 0 ? 'Nothing new worth remembering.' : `Stored ${count} memories.` }

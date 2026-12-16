@@ -426,6 +426,7 @@ test('SQLite vector store persists vectors across cache clears and migrates lega
       assert.equal(calls, 1, 'only the query was embedded after migrating legacy JSON')
       const dbStat = await stat(join(cacheDir, 'dense.db'))
       assert.ok(dbStat.size > 0, 'dense.db is created on migration')
+      await assert.rejects(() => stat(join(cacheDir, 'dense-test-model.json')), /ENOENT/u, 'legacy JSON is removed after migration')
 
       clearDenseMemoryCache()
       const reloaded = await denseTopK([legacyEntry], 'second query', {

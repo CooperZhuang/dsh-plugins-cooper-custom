@@ -21,6 +21,12 @@ import { isVolatile, type Volatile } from '@deepseek-ai/cosmokit'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
+import {
+  SOLIDIFY_DEFAULT_MAX_ENTRIES,
+  SOLIDIFY_DEFAULT_MIN_AGE_DAYS,
+  SOLIDIFY_DEFAULT_MIN_USES,
+  SOLIDIFY_DEFAULT_REVIEW_INTERVAL_DAYS,
+} from './solidify.js'
 import { logPath, toLogLevel } from './log.js'
 
 /**
@@ -375,19 +381,6 @@ export const DEFAULT_MAX_SESSIONS_PER_PASS = 2
 /** Default hours between consolidation passes. */
 export const DEFAULT_CONSOLIDATE_COOLDOWN_HOURS = 6
 
-/**
- * Default hours a consolidation proposal waits for a decision before a new pass
- * may replace it.
- *
- * A proposal is a question, and questions go stale: entries keep being written
- * while it waits, so an old proposal describes a store that no longer exists.
- * Inside this window a running pass leaves the pending one alone — proposing
- * again would spend a model call to overwrite a question nobody has answered —
- * and past it the fresh proposal wins. `/memories consolidate` ignores the
- * window, because a user who types the command is asking now.
- */
-export const DEFAULT_CONSOLIDATE_PROPOSAL_MAX_AGE_HOURS = 72
-
 /** Default cap on entries one consolidation pass considers. */
 export const DEFAULT_CONSOLIDATE_MAX_ENTRIES = 64
 
@@ -558,9 +551,14 @@ export const Config = z.object({
   maxSessionsPerPass: z.number().default(DEFAULT_MAX_SESSIONS_PER_PASS).description('How many sessions one extraction pass may mine, newest first.').volatile(),
   consolidate: z.boolean().default(true).description('After new memories land, merge and reconcile them through a restricted sub-agent.').volatile(),
   consolidateCooldownHours: z.number().default(DEFAULT_CONSOLIDATE_COOLDOWN_HOURS).description('Minimum hours between consolidation passes; bounds background quota use.').volatile(),
-  consolidateProposalMaxAgeHours: z.number().default(DEFAULT_CONSOLIDATE_PROPOSAL_MAX_AGE_HOURS).description('Hours a staged consolidation proposal waits for /memories apply or reject before a later pass may replace it with a fresh one. Inside the window a background pass leaves the pending question alone (proposing again would spend a model call to overwrite it); /memories consolidate always proposes now. 0 keeps a proposal until it is answered.').volatile(),
   consolidateMaxEntries: z.number().default(DEFAULT_CONSOLIDATE_MAX_ENTRIES).description('How many memories one consolidation pass may consider.').volatile(),
   consolidateTimeoutMs: z.number().default(DEFAULT_CONSOLIDATE_TIMEOUT_MS).description('Timeout for one consolidation sub-agent run.').volatile(),
+  /** Auto-solidify frequently used durable global memories and periodically review them. */
+  solidifyEnabled: z.boolean().default(true).description('Automatically solidify frequently used durable global memories so they survive retention and eviction, and periodically re-audit them with AI.').volatile(),
+  solidifyMinUses: z.number().default(SOLIDIFY_DEFAULT_MIN_USES).description('Minimum recorded uses before a global memory can be considered for auto-solidification.').volatile(),
+  solidifyMinAgeDays: z.number().default(SOLIDIFY_DEFAULT_MIN_AGE_DAYS).description('Minimum age in days before a global memory can be considered for auto-solidification.').volatile(),
+  solidifyReviewIntervalDays: z.number().default(SOLIDIFY_DEFAULT_REVIEW_INTERVAL_DAYS).description('Days between periodic AI reviews of solidified global memories (keep, demote, or retire).').volatile(),
+  solidifyMaxEntries: z.number().default(SOLIDIFY_DEFAULT_MAX_ENTRIES).description('Maximum number of auto-solidified global memories allowed at once.').volatile(),
   /** Stop background passes while the provider is refusing for quota or rate. */
   pauseOnQuotaError: z.boolean().default(true).description('Stop background extraction and consolidation after a rate-limit or exhausted-quota error, until the cooldown elapses.').volatile(),
   /** Wait after the first such refusal; doubles per consecutive refusal. */
@@ -571,17 +569,8 @@ export const Config = z.object({
   extractProvider: z.string().default('').description("Provider route for extraction. Empty reuses the session's own logged route.").volatile(),
   /** Explicit extraction model; empty reuses the session route. */
   extractModel: z.string().default('').description("Model for extraction. Empty reuses the session's own logged route.").volatile(),
-  /**
-   * Whether an AI may decide the consolidation questions that used to wait for a person.
-   *
-   * Every merge used to stop at the human panel as soon as an entry had been read
-   * once, which on a real store meant all nine proposals waited — and the panel is
-   * where automation can be added safely, because the alternative to a decision is
-   * not "safer", it is "nothing ever happens".
-   */
-  autoDecide: z.boolean().default(true).description('Let an AI adjudicate the consolidation changes that would otherwise wait for you: it is asked only whether the change loses information, and answers accept or reject with a confidence. Permanent and user-written memories still wait for you. Off sends everything to the 待裁决 panel.').volatile(),
-  /** Confidence floor under which an AI verdict is treated as "no answer". */
-  autoDecideMinConfidence: z.number().default(0.7).description('Below this confidence an AI adjudication is ignored and the item stays in 待裁决. 0 accepts every verdict; 1 accepts none unless certain.').volatile(),
+  /** Confidence floor under which an AI adjudication verdict is conservatively rejected. */
+  autoDecideMinConfidence: z.number().default(0.7).description('Confidence floor for autonomous AI adjudication of risky consolidation changes. Below this threshold the change is conservatively rejected and the original memory stays unchanged. 0 accepts every verdict; 1 accepts none unless certain.').volatile(),
   /** Explicit consolidation provider route; empty falls back to the extraction route. */
   consolidateProvider: z.string().default('').description('Provider route for consolidation. Empty falls back to the extraction route, then the session route.').volatile(),
   /** Explicit consolidation model; empty falls back to the extraction route. */
@@ -685,15 +674,17 @@ export interface MemoriesSettings {
   /** Consolidation: the restricted sub-agent pass that merges new memories. */
   consolidate: boolean
   consolidateCooldownHours: number
-  consolidateProposalMaxAgeHours: number
   consolidateMaxEntries: number
   consolidateTimeoutMs: number
+  solidifyEnabled: boolean
+  solidifyMinUses: number
+  solidifyMinAgeDays: number
+  solidifyReviewIntervalDays: number
+  solidifyMaxEntries: number
   pauseOnQuotaError: boolean
   quotaCooldownMinutes: number
   quotaCooldownMaxMinutes: number
-  /** Whether an AI may adjudicate what would otherwise wait for a person. */
-  autoDecide: boolean
-  /** Confidence floor under which an AI verdict counts as no answer. */
+  /** Confidence floor under which an AI verdict is conservatively rejected. */
   autoDecideMinConfidence: number
   /** Byte budget for the injected persona block. */
   personaMaxBytes: number
@@ -779,11 +770,13 @@ export const MEMORIES_SETTINGS_DEFAULTS: MemoriesSettings = {
   syncDebounceSeconds: DEFAULT_SYNC_DEBOUNCE_SECONDS,
   consolidate: true,
   consolidateCooldownHours: DEFAULT_CONSOLIDATE_COOLDOWN_HOURS,
-  consolidateProposalMaxAgeHours: DEFAULT_CONSOLIDATE_PROPOSAL_MAX_AGE_HOURS,
   consolidateMaxEntries: DEFAULT_CONSOLIDATE_MAX_ENTRIES,
   consolidateTimeoutMs: DEFAULT_CONSOLIDATE_TIMEOUT_MS,
-  autoDecide: true,
-  autoDecideMinConfidence: 0.7,
+  solidifyEnabled: true,
+  solidifyMinUses: SOLIDIFY_DEFAULT_MIN_USES,
+  solidifyMinAgeDays: SOLIDIFY_DEFAULT_MIN_AGE_DAYS,
+  solidifyReviewIntervalDays: SOLIDIFY_DEFAULT_REVIEW_INTERVAL_DAYS,
+  solidifyMaxEntries: SOLIDIFY_DEFAULT_MAX_ENTRIES,
   personaMaxBytes: 12000,
   noticeGate: true,
   reflectionEnabled: true,
@@ -792,6 +785,7 @@ export const MEMORIES_SETTINGS_DEFAULTS: MemoriesSettings = {
   pauseOnQuotaError: true,
   quotaCooldownMinutes: DEFAULT_QUOTA_COOLDOWN_MINUTES,
   quotaCooldownMaxMinutes: DEFAULT_QUOTA_COOLDOWN_MAX_MINUTES,
+  autoDecideMinConfidence: 0.7,
   extractProvider: '',
   extractModel: '',
   consolidateProvider: '',
@@ -952,10 +946,13 @@ export function normalizeSettings(input: Partial<MemoriesSettings> | undefined):
     syncDebounceSeconds: positive(value.syncDebounceSeconds, DEFAULT_SYNC_DEBOUNCE_SECONDS, 0),
     consolidate: value.consolidate ?? true,
     consolidateCooldownHours: decimal(value.consolidateCooldownHours, DEFAULT_CONSOLIDATE_COOLDOWN_HOURS),
-    consolidateProposalMaxAgeHours: decimal(value.consolidateProposalMaxAgeHours, DEFAULT_CONSOLIDATE_PROPOSAL_MAX_AGE_HOURS, 0),
     consolidateMaxEntries: positive(value.consolidateMaxEntries, DEFAULT_CONSOLIDATE_MAX_ENTRIES),
     consolidateTimeoutMs: positive(value.consolidateTimeoutMs, DEFAULT_CONSOLIDATE_TIMEOUT_MS),
-    autoDecide: value.autoDecide ?? true,
+    solidifyEnabled: value.solidifyEnabled ?? true,
+    solidifyMinUses: positive(value.solidifyMinUses, SOLIDIFY_DEFAULT_MIN_USES),
+    solidifyMinAgeDays: nonNegative(value.solidifyMinAgeDays, SOLIDIFY_DEFAULT_MIN_AGE_DAYS),
+    solidifyReviewIntervalDays: positive(value.solidifyReviewIntervalDays, SOLIDIFY_DEFAULT_REVIEW_INTERVAL_DAYS),
+    solidifyMaxEntries: positive(value.solidifyMaxEntries, SOLIDIFY_DEFAULT_MAX_ENTRIES),
     autoDecideMinConfidence: clampUnit(value.autoDecideMinConfidence, 0.7),
     personaMaxBytes: positive(value.personaMaxBytes, 12000, 0),
     noticeGate: value.noticeGate ?? true,

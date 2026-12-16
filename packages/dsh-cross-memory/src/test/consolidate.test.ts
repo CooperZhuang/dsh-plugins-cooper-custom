@@ -8,29 +8,29 @@
  * @module dsh-cross-memory/test/consolidate.test
  */
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { assertObjectJsonSchema, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { MemoriesRuntime } from '../index.js'
+import { MemoryStore } from '../storage.js'
 import {
   CONSOLIDATE_DENY_TOOLS,
   CONSOLIDATE_JSON_SCHEMA,
   CONSOLIDATE_SYSTEM,
+  adjudicateDisputesDirect,
   clearPendingPlan,
   classifyPlan,
   denyToolsFor,
   applyPlan,
-  hasApplicableFragment,
   parsePlan,
+  pendingPlanPath,
   pinExistingScopes,
-  proposalIsFresh,
-  readPendingPlan,
   renderConsolidationInput,
   runConsolidation,
   runConsolidationDirect,
-  writePendingPlan,
 } from '../consolidate.js'
 import type { ConsolidateRequest, ConsolidationPlan, ConsolidationTarget, SubagentSeam } from '../consolidate.js'
 import type { MemoryDraft, MemoryEntry, MemoryScope } from '../types.js'
@@ -307,39 +307,15 @@ test('runConsolidation reads the structured result when the provider returns one
   assert.equal(plan?.upserts[0]?.title, 'From schema')
 })
 
-test('a proposal is left alone while fresh, and replaced once it is stale', () => {
-  const hour = 3_600_000
-  const pending = { plan: { upserts: [], retire: [], skills: [], notes: '' }, disputes: [], projectRoot: '', at: 0, label: 'global' }
-  // Inside the window a decision nobody made is left alone; past it the store has
-  // moved on, so the conservative outcome is to drop the question, not apply it.
-  assert.equal(proposalIsFresh(pending, 72, 24 * hour), true)
-  assert.equal(proposalIsFresh(pending, 72, 100 * hour), false, 'the store moved on, so the question is stale')
-  assert.equal(proposalIsFresh(pending, 0, 10_000 * hour), true, '0 means wait for an answer')
-})
-
-test('a proposal round-trips through disk and can be dropped', async (t) => {
+test('clearPendingPlan deletes a legacy pending proposal if present and reports false when absent', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-pending-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const plan = {
-    upserts: [{ id: 'a', scope: 'global' as const, kind: 'fact' as const, title: 'A', body: 'a', tags: [] }],
-    retire: ['b'],
-    skills: [],
-    notes: 'merged two',
-  }
-  const disputes = [{ id: 'a', scope: 'global' as const, action: 'rewrite' as const, title: 'A', reason: 'r', before: 'a', after: 'a2' }]
-  await writePendingPlan(dir, { plan, disputes, projectRoot: '', at: 1_700_000_000_000, label: 'global' })
-  const read = await readPendingPlan(dir)
-  assert.equal(read?.plan.retire[0], 'b')
-  assert.equal(read?.disputes[0]?.id, 'a')
-  assert.equal(read?.label, 'global')
+  assert.equal(await clearPendingPlan(dir), false)
+  await mkdir(join(dir, 'pending'), { recursive: true })
+  await writeFile(pendingPlanPath(dir), '{}', 'utf8')
   assert.equal(await clearPendingPlan(dir), true)
-  assert.equal(await readPendingPlan(dir), undefined)
-})
-
-test('an absent or unreadable proposal reads as none', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-pending2-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
-  assert.equal(await readPendingPlan(dir), undefined)
+  assert.equal(existsSync(pendingPlanPath(dir)), false)
+  assert.equal(await clearPendingPlan(dir), false)
 })
 
 test('classification applies what is reversible and asks about what is not', () => {
@@ -391,24 +367,6 @@ test('classification applies what is reversible and asks about what is not', () 
   const created = classifyPlan(plan([{ id: null, scope: 'global', kind: 'fact', title: 'New', body: 'x', tags: [] }]), { entries: [] })
   assert.equal(created.disputes.length, 0)
   assert.equal(created.safe.upserts.length, 1)
-})
-
-test('a row without its plan fragment has nothing to apply', () => {
-  const row = { id: 'a', scope: 'global' as const, action: 'rewrite' as const, title: 'A', reason: 'r', before: 'a', after: 'a2' }
-  const empty = { upserts: [], retire: [], skills: [], notes: '' }
-  const withUpsert = {
-    upserts: [{ id: 'a', scope: 'global' as const, kind: 'fact' as const, title: 'A', body: 'a2', tags: [] }],
-    retire: [],
-    skills: [],
-    notes: '',
-  }
-  // A rewrite is applied by its upsert; without one, accepting it can only be a no-op.
-  assert.equal(hasApplicableFragment(empty, row), false)
-  assert.equal(hasApplicableFragment(withUpsert, row), true)
-  // A retirement reads the other half of the same plan, so the two cannot stand in for each other.
-  const retireRow = { ...row, action: 'retire' as const, after: '' }
-  assert.equal(hasApplicableFragment(withUpsert, retireRow), false)
-  assert.equal(hasApplicableFragment({ ...empty, retire: ['a'] }, retireRow), true)
 })
 
 test('applyPlan merges and retires through the target', async () => {
@@ -666,4 +624,144 @@ test('MemoriesRuntime consolidation tolerates a tools service without .schemas()
   assert.equal(outcome, undefined)
   assert.equal(activated, true)
   assert.equal(warnings.some((line) => line.includes('schemas is not a function')), false)
+})
+
+test('applyPlan with real MemoryStore and undefined projectRoot retires global entries cleanly', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-consolidate-noworkspace-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const store = new MemoryStore(dir)
+  const first = (await store.upsert({ scope: 'global', title: 'Keep me', body: 'Keep body', tags: [] }, undefined, 'auto')).entry
+  const second = (await store.upsert({ scope: 'global', title: 'Retire me', body: 'Old body', tags: [] }, undefined, 'auto')).entry
+  const result = await applyPlan(
+    {
+      upserts: [{ id: first.id, scope: 'global', kind: 'fact', title: first.title, body: 'Keep body updated', tags: [] }],
+      retire: [second.id],
+      skills: [],
+      notes: 'retired stale global entry without workspace',
+    },
+    {
+      upsert: (draft, projectRoot, source, keepId) => store.upsert(draft, projectRoot, source, Date.now(), keepId),
+      archive: (scope, projectRoot, id) => store.archive(scope, projectRoot, id, Date.now(), 'consolidation'),
+      restore: (scope, projectRoot, id) => store.restore(scope, projectRoot, id),
+    },
+    undefined,
+    { entries: [first, second] },
+  )
+  assert.equal(result.retired, 1)
+  assert.equal(await store.read('global', undefined, second.id), undefined)
+  assert.equal((await store.listArchived('global', undefined)).some((item) => item.id === second.id), true)
+})
+
+test('MemoriesRuntime.consolidateNow without workspace auto-adjudicates all disputes and clears legacy pending', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-consolidate-auto-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await mkdir(join(dir, 'pending'), { recursive: true })
+  await writeFile(pendingPlanPath(dir), '{"stale":true}', 'utf8')
+
+  const warnings: string[] = []
+  let childCalls = 0
+  const fakeSubagents = {
+    startActivation: async () => {
+      childCalls += 1
+      if (childCalls === 1) {
+        return {
+          result: Promise.resolve({
+            output: [{
+              type: 'text',
+              text: JSON.stringify({
+                memories: [
+                  { id: 'user-rule', scope: 'global', kind: 'preference', title: 'User rule', body: 'Updated user rule with full detail.', tags: [], keys: [], appliesTo: 'always' },
+                  { id: null, scope: 'project', kind: 'fact', title: 'Hallucinated project', body: 'Should be dropped without workspace.', tags: [], keys: [], appliesTo: 'never' },
+                ],
+                retire: ['old-unused'],
+                conflicts: [{ keep: 'user-rule', drop: 'conflict-loser', reason: 'superseded by user-rule' }],
+                skills: [],
+                notes: 'auto-consolidated without workspace',
+              }),
+            }],
+            stopReason: 'end_turn',
+          }),
+        }
+      }
+      // Second call is the autonomous adjudicator deciding user-rule (rewrite, hard) + conflict-loser (retire, hard).
+      return {
+        result: Promise.resolve({
+          output: [{
+            type: 'text',
+            text: JSON.stringify({
+              decisions: [
+                { id: 'user-rule', accept: true, confidence: 0.92, reason: 'keeps all facts' },
+                { id: 'conflict-loser', accept: true, confidence: 0.95, reason: 'superseded by user-rule' },
+              ],
+            }),
+          }],
+          stopReason: 'end_turn',
+        }),
+      }
+    },
+  }
+  const runtime = new MemoriesRuntime({
+    get: (key: string) => (key === 'subagents' ? fakeSubagents : undefined),
+    logger: {
+      info: () => undefined,
+      warn: (fmt: string, ...args: unknown[]) => warnings.push(`${fmt} ${args.join(' ')}`),
+      debug: () => undefined,
+    },
+  } as never, { memoriesDir: dir, autoExtract: false, consolidate: true, consolidateTimeoutMs: 5_000 })
+  runtime.markConsolidatePresetReady(true)
+  t.after(() => runtime.dispose())
+
+  await runtime.store.upsert({ scope: 'global', title: 'User rule', body: 'Original user rule.', tags: [] }, undefined, 'user')
+  await runtime.store.upsert({ scope: 'global', title: 'Old unused', body: 'Unused fact.', tags: [] }, undefined, 'auto')
+  await runtime.store.upsert({ scope: 'global', title: 'Conflict loser', body: 'Old contradicting rule.', tags: [] }, undefined, 'auto')
+
+  const parent = {
+    session: { id: 's-noworkspace', header: { version: 0, id: 's-noworkspace', createdAt: 0, isSeeded: false } },
+  } as never
+  const summary = await runtime.consolidateNow(parent, { force: true })
+  assert.ok(summary !== undefined)
+  assert.match(summary, /Adjudicated 2 dispute\(s\): 2 accepted, 0 rejected/u)
+  assert.equal(warnings.length, 0)
+  assert.equal(existsSync(pendingPlanPath(dir)), false, 'legacy pending/consolidation.json is cleared and never recreated')
+  assert.equal((await runtime.store.read('global', undefined, 'user-rule'))?.body, 'Updated user rule with full detail.')
+  assert.equal(await runtime.store.read('global', undefined, 'old-unused'), undefined)
+  assert.equal(await runtime.store.read('global', undefined, 'conflict-loser'), undefined)
+})
+
+test('adjudicateDisputesDirect works as tool-free fallback and downgrades reasoningEffort', async () => {
+  const seenOptions: Record<string, unknown>[] = []
+  const fakeLlm: LlmRuntime = {
+    stream: (options: Record<string, unknown>) => {
+      seenOptions.push(options)
+      return (async function* () {
+        yield {
+          type: 'text-delta',
+          index: 0,
+          text: JSON.stringify({
+            decisions: [{ id: 'a', accept: true, confidence: 0.88, reason: 'keeps all facts' }],
+          }),
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  } as unknown as LlmRuntime
+
+  const verdicts = await adjudicateDisputesDirect(fakeLlm, {
+    ...modernRequest({
+      parent: { session: { id: 's-direct' } } as never,
+      route: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' },
+    }),
+  }, [{
+    id: 'a',
+    scope: 'global',
+    action: 'rewrite',
+    title: 'A',
+    reason: '这条是已固化的通用记忆',
+    before: 'old text',
+    after: 'new text',
+    hard: true,
+  }])
+  assert.equal(verdicts.length, 1)
+  assert.equal(verdicts[0]?.accept, true)
+  assert.equal(seenOptions[0]?.reasoningEffort, 'low')
 })

@@ -42,14 +42,7 @@ const SECTION_COPY = {
     tabMemories: '记忆',
     tabPersona: '画像',
     tabConfig: '配置',
-    tabDisputes: '待裁决',
-    disputesTitle: '合并时需要你拍板的事',
-    disputesIntro: '后台合并会自动执行可逆的改动（合并重复、收紧措辞、退役从没被读过的条目）。只有下面这些会伤到内容，才留给你决定——接受就按它改，驳回就原样保留，不动它过 72 小时会自动作废。',
-    disputeRetire: '建议退役',
-    disputeRewrite: '建议改写',
-    accept: '接受',
-    reject: '保留原样',
-    noDisputes: '没有待裁决的事项。',
+    solidifiedBadge: '固化',
     unavailable: '本部署没有把 memories 远程接口暴露给浏览器，只能编辑可调项。',
     uses: '使用',
     session: '来自会话',
@@ -96,14 +89,7 @@ const SECTION_COPY = {
     tabMemories: 'Memories',
     tabPersona: 'Persona',
     tabConfig: 'Configuration',
-    tabDisputes: 'Needs review',
-    disputesTitle: 'Decisions consolidation will not make on its own',
-    disputesIntro: 'Background consolidation applies what is reversible by itself: folding duplicates, sharpening wording, retiring memories nothing ever read. The rows below would lose something — accept applies the change, reject keeps the memory as it is, and doing nothing expires the question after 72 hours.',
-    disputeRetire: 'retire',
-    disputeRewrite: 'rewrite',
-    accept: 'Accept',
-    reject: 'Keep as is',
-    noDisputes: 'Nothing needs your decision.',
+    solidifiedBadge: 'Core',
     unavailable: 'This deployment does not expose the memories Remote API to the browser; only the tunables can be edited.',
     uses: 'used',
     session: 'from',
@@ -132,113 +118,6 @@ function whenText(ms) {
 }
 
 /**
- * Split one disputed body into comparable tokens.
- *
- * CJK is compared character by character (a word boundary would hide the one
- * character a rewrite actually changed), a latin run stays whole so `uses 12`
- * does not turn into three one-letter diffs, and whitespace groups with the
- * token after it so a moved space renders as part of the surrounding change.
- */
-const DIFF_TOKEN = /[A-Za-z0-9_]+|\s+|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[^\s]/gu
-
-/** Tokenize `text` for the word diff. */
-function diffSplit(text) {
-  return text.match(DIFF_TOKEN) ?? []
-}
-
-/**
- * The word-level difference between two bodies.
- *
- * Common prefix and suffix are trimmed before the LCS pass, so the quadratic
- * table only ever covers the changed span; adjacent tokens of the same kind are
- * merged, and the result is a run list a renderer can walk in order.
- *
- * @param before - the body as stored today.
- * @param after - the body the pass wants instead.
- * @returns unchanged, removed, and added runs, in reading order.
- */
-function diffTokens(before, after) {
-  const left = diffSplit(before)
-  const right = diffSplit(after)
-  let head = 0
-  while (head < left.length && head < right.length && left[head] === right[head]) head += 1
-  let tail = 0
-  while (tail < left.length - head && tail < right.length - head && left[left.length - 1 - tail] === right[right.length - 1 - tail]) tail += 1
-
-  const leftMid = left.slice(head, left.length - tail)
-  const rightMid = right.slice(head, right.length - tail)
-  const cols = rightMid.length + 1
-  // `table[i][j]` is the longest common subsequence of `leftMid[i..]` and
-  // `rightMid[j..]`, filled backwards so the walk below can go forwards and
-  // emit each run at the position it is read at.
-  const table = new Int32Array((leftMid.length + 1) * cols)
-  for (let i = leftMid.length - 1; i >= 0; i -= 1) {
-    for (let j = rightMid.length - 1; j >= 0; j -= 1) {
-      table[i * cols + j] = leftMid[i] === rightMid[j]
-        ? table[(i + 1) * cols + (j + 1)] + 1
-        : Math.max(table[(i + 1) * cols + j], table[i * cols + (j + 1)])
-    }
-  }
-
-  const runs = []
-  const push = (kind, text) => {
-    const last = runs[runs.length - 1]
-    if (last !== undefined && last.kind === kind) last.text += text
-    else runs.push({ kind, text })
-  }
-  for (const token of left.slice(0, head)) push('same', token)
-  let i = 0
-  let j = 0
-  while (i < leftMid.length && j < rightMid.length) {
-    if (leftMid[i] === rightMid[j]) { push('same', leftMid[i]); i += 1; j += 1 }
-    else if (table[(i + 1) * cols + j] >= table[i * cols + (j + 1)]) { push('del', leftMid[i]); i += 1 }
-    else { push('ins', rightMid[j]); j += 1 }
-  }
-  while (i < leftMid.length) { push('del', leftMid[i]); i += 1 }
-  while (j < rightMid.length) { push('ins', rightMid[j]); j += 1 }
-  for (const token of left.slice(left.length - tail)) push('same', token)
-  return runs
-}
-
-/** The scope sentence older proposals put in a rewrite reason (no longer produced). */
-const SCOPE_REASON = /^作用域要从\s*(\S+)\s*改成\s*(\S+)$/u
-
-/**
- * Split a dispute reason into its grounds and its scope move.
- *
- * Consolidation joins grounds with `；` and states a move as
- * `作用域要从 <from> 改成 <to>`. A move is not a ground — it is a fact about
- * where the memory lives — so it is lifted out for the header instead of
- * sitting in the middle of the reasons as one more sentence.
- *
- * @param reason - the reason text the pass wrote.
- * @returns the scope move, if any, and the remaining grounds.
- */
-function splitDisputeReason(reason) {
-  const reasons = []
-  let scope = null
-  const parts = typeof reason === 'string' ? reason.split('；') : []
-  for (const part of parts) {
-    const text = part.trim()
-    if (text.length === 0) continue
-    const move = SCOPE_REASON.exec(text)
-    if (move !== null && scope === null) {
-      scope = { from: move[1], to: move[2] }
-      continue
-    }
-    reasons.push(text)
-  }
-  return { scope, reasons }
-}
-
-/** The locale label for a memory scope, falling back to the raw value. */
-function scopeText(copy, scope) {
-  if (scope === 'global') return copy.global
-  if (scope === 'project') return copy.project
-  return scope
-}
-
-/**
  * Build the section component.
  *
  * @param React - the shell's React instance.
@@ -247,25 +126,6 @@ function scopeText(copy, scope) {
  */
 function createMemoriesSection(React, Card) {
   const h = React.createElement
-
-  /**
-   * One disputed body as a single reading line.
-   *
-   * There is no "before"/"after" pair any more: unchanged words read exactly as
-   * stored, words the pass removes are struck, words it adds are highlighted, so
-   * the difference is the layout instead of a caption. A retirement has no
-   * replacement; identical text is still shown once, because deciding whether a
-   * memory belongs where it is cannot be done without reading it.
-   */
-  function disputeBody(row) {
-    if (row.action === 'retire') return h('p', { key: 'diff', className: 'dshm-diff dshm-retire' }, row.before)
-    if (row.before === row.after) return h('p', { key: 'diff', className: 'dshm-diff' }, row.before)
-    return h('p', { key: 'diff', className: 'dshm-diff' }, diffTokens(row.before, row.after).map((run, at) => {
-      if (run.kind === 'same') return run.text
-      const name = run.kind === 'del' ? 'dshm-del' : 'dshm-ins'
-      return h(run.kind === 'del' ? 'del' : 'ins', { key: `${name}-${at}`, className: name }, run.text)
-    }))
-  }
 
   /** One entry row. */
   function EntryRow(props) {
@@ -277,6 +137,7 @@ function createMemoriesSection(React, Card) {
         h('h4', { key: 'title', className: 'dshm-entry-title' }, entry.title),
         badge(copy.kindLabels[entry.kind] ?? entry.kind),
         badge(entry.scope === 'global' ? copy.global : copy.project, entry.scope === 'global'),
+        entry.solidified === true ? badge(copy.solidifiedBadge, true) : null,
       ]),
       h('p', { key: 'body', className: 'dshm-body' }, entry.body),
       h('div', { key: 'meta', className: 'dshm-meta' }, [
@@ -345,7 +206,6 @@ function createMemoriesSection(React, Card) {
     const [project, setProject] = React.useState('')
     const [formOpen, setFormOpen] = React.useState(false)
     const [tab, setTab] = React.useState('memories')
-    const [disputes, setDisputes] = React.useState([])
     const [draft, setDraft] = React.useState({ scope: 'global', kind: 'fact', title: '', body: '', tags: '' })
     const [personaDraft, setPersonaDraft] = React.useState('')
     const [personaLocked, setPersonaLocked] = React.useState(false)
@@ -388,18 +248,6 @@ function createMemoriesSection(React, Card) {
       return () => clearTimeout(timer)
     }, [query])
 
-    // A decision waits for a person, so the count has to be visible without
-    // opening the tab — otherwise it is a question nobody knows was asked.
-    const loadDisputes = React.useCallback(async () => {
-      if (api === undefined || typeof api.disputes !== 'function') return
-      try {
-        const result = await api.disputes()
-        setDisputes(result?.disputes ?? [])
-      } catch (failure) {
-        setError(errorText(failure))
-      }
-    }, [api])
-
     const loadPersona = React.useCallback(async () => {
       if (api === undefined || typeof api.persona !== 'function') return
       try {
@@ -421,7 +269,6 @@ function createMemoriesSection(React, Card) {
 
     React.useEffect(() => { void loadOverview() }, [loadOverview])
     React.useEffect(() => { void loadEntries() }, [loadEntries])
-    React.useEffect(() => { void loadDisputes() }, [loadDisputes])
 
     // Preselect the newest project so the project filter has a subject.
     React.useEffect(() => {
@@ -431,29 +278,7 @@ function createMemoriesSection(React, Card) {
     }, [overview, project])
 
     const refresh = async () => {
-      await Promise.all([loadOverview(), loadEntries(), loadDisputes()])
-    }
-
-    /** Accept or reject one waiting decision, then reload what it changed. */
-    const onResolve = async (row, decision) => {
-      if (api === undefined || typeof api.resolveDispute !== 'function') {
-        setError(copy.unavailable)
-        return
-      }
-      setBusy(true)
-      setNotice(null)
-      try {
-        // One object keyed by the descriptor's own parameter names: the Remote
-        // wrapper maps those fields onto the gateway's positional arguments, so
-        // a positional call arrives as no arguments at all.
-        setNotice(await api.resolveDispute({ id: row.id, decision }))
-        await refresh()
-        setError(null)
-      } catch (failure) {
-        setError(errorText(failure))
-      } finally {
-        setBusy(false)
-      }
+      await Promise.all([loadOverview(), loadEntries()])
     }
 
     const onSavePersona = async () => {
@@ -694,14 +519,6 @@ function createMemoriesSection(React, Card) {
         className: `dshm-tab${tab === 'config' ? ' dshm-tab-active' : ''}`,
         onClick: () => setTab('config'),
       }, copy.tabConfig),
-      h('button', {
-        key: 'disputes',
-        type: 'button',
-        role: 'tab',
-        'aria-selected': tab === 'disputes',
-        className: `dshm-tab${tab === 'disputes' ? ' dshm-tab-active' : ''}${disputes.length > 0 ? ' dshm-tab-alert' : ''}`,
-        onClick: () => setTab('disputes'),
-      }, disputes.length > 0 ? `${copy.tabDisputes} (${disputes.length})` : copy.tabDisputes),
     ])
 
     // The two tabs keep the store's CONTENT and the plugin's SETTINGS apart: one
@@ -769,57 +586,10 @@ function createMemoriesSection(React, Card) {
       error !== null ? h('p', { key: 'error', className: 'dshm-status dshm-error' }, error) : null,
     ])
 
-    // Only the decisions a pass refused to make alone. Each row is one reading
-    // of the disputed text with the change marked in place, and a scope move is
-    // stated in the head rather than buried in the reason sentence.
-    const disputeRows = disputes.map((row) => {
-      const parsed = splitDisputeReason(row.reason)
-      return h('li', { key: `${row.action}:${row.id}`, className: 'dshm-entry' }, [
-        h('div', { key: 'head', className: 'dshm-entry-head' }, [
-          h('h4', { key: 'title', className: 'dshm-entry-title' }, row.title),
-          parsed.scope === null ? null : h('span', { key: 'scope', className: 'dshm-scope' }, [
-            h('span', { key: 'from' }, scopeText(copy, parsed.scope.from)),
-            h('span', { key: 'arrow', className: 'dshm-scope-arrow', 'aria-hidden': true }, '→'),
-            h('span', { key: 'to' }, scopeText(copy, parsed.scope.to)),
-          ]),
-          h('span', { key: 'action', className: 'dshm-badge dshm-badge-global' }, row.action === 'retire' ? copy.disputeRetire : copy.disputeRewrite),
-        ]),
-        parsed.reasons.length === 0 ? null : h('div', { key: 'reasons', className: 'dshm-reasons' }, parsed.reasons.map((text, at) =>
-          h('span', { key: `${at}:${text}`, className: 'dshm-badge' }, text))),
-        disputeBody(row),
-        h('div', { key: 'actions', className: 'dshm-actions' }, [
-          h('button', {
-            key: 'accept',
-            type: 'button',
-            className: 'dshm-btn dshm-btn-primary',
-            disabled: busy,
-            onClick: () => onResolve(row, 'accept'),
-          }, copy.accept),
-          h('button', {
-            key: 'reject',
-            type: 'button',
-            className: 'dshm-btn',
-            disabled: busy,
-            onClick: () => onResolve(row, 'reject'),
-          }, copy.reject),
-        ]),
-      ])
-    })
-    const disputesPanel = h('div', { key: 'panel-disputes', role: 'tabpanel', className: 'dshm-panel' }, [
-      h('h3', { key: 'title', className: 'dshm-section-title' }, copy.disputesTitle),
-      h('p', { key: 'intro', className: 'dshm-note' }, copy.disputesIntro),
-      api === undefined ? h('p', { key: 'unavailable', className: 'dshm-status dshm-error' }, copy.unavailable) : null,
-      disputeRows.length > 0
-        ? h('ul', { key: 'list', className: 'dshm-list' }, disputeRows)
-        : h('p', { key: 'empty', className: 'dshm-note' }, copy.noDisputes),
-      notice !== null ? h('p', { key: 'notice', className: 'dshm-status dshm-ok' }, notice) : null,
-      error !== null ? h('p', { key: 'error', className: 'dshm-status dshm-error' }, error) : null,
-    ])
-
     const children = [head]
     if (overview !== null) children.push(h('p', { key: 'store', className: 'dshm-path' }, `${copy.store}: ${overview.storePath}`))
     children.push(tabList)
-    children.push(tab === 'config' ? configPanel : tab === 'disputes' ? disputesPanel : tab === 'persona' ? personaPanel : memoriesPanel)
+    children.push(tab === 'config' ? configPanel : tab === 'persona' ? personaPanel : memoriesPanel)
     return h('div', { className: 'dshm-page' }, children)
   }
 }

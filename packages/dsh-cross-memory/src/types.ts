@@ -114,6 +114,12 @@ export interface MemoryEntry {
    * is how a changed mind is meant to be expressed.
    */
   readonly permanent?: boolean
+  /** Whether this global memory was auto-solidified as a durable universal rule. */
+  readonly solidified?: boolean
+  /** Unix epoch milliseconds when this memory was solidified. */
+  readonly solidifiedAt?: number
+  /** Unix epoch milliseconds when periodic solidification review last confirmed/updated it. */
+  readonly reviewedAt?: number
   /**
    * Keep this memory in the injected summary whenever it fits.
    *
@@ -309,6 +315,12 @@ export interface MemoryDraft {
   readonly pinned?: boolean
   /** Whether this memory is kept until a person decides otherwise; see {@link MemoryEntry.permanent}. */
   readonly permanent?: boolean
+  /** Whether this global memory was auto-solidified as a durable universal rule. */
+  readonly solidified?: boolean
+  /** Unix epoch milliseconds when this memory was solidified. */
+  readonly solidifiedAt?: number
+  /** Unix epoch milliseconds when periodic solidification review last confirmed/updated it. */
+  readonly reviewedAt?: number
   /** Id of a memory this one replaces. */
   readonly supersedes?: string
   /** Session the draft came from, recorded as {@link MemoryEntry.sourceSession}. */

@@ -101,13 +101,15 @@ test('runReflection falls back on empty provider/model and reports stream finish
   }))
   const session = {
     id: 'reflect-session',
-    requestHeader: () => ({ config: { provider: 'deepseek-account', model: 'deepseek-flash' } }),
+    requestHeader: () => ({ config: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' } }),
   } as unknown as Session
-  const seen: { provider?: string; model?: string } = {}
+  const seen: { provider?: string; model?: string; maxTokens?: number | undefined; reasoningEffort?: string | undefined } = {}
   const okLlm = {
-    stream: (options: { provider: string; model: string }) => {
+    stream: (options: { provider: string; model: string; maxTokens?: number; reasoningEffort?: string }) => {
       seen.provider = options.provider
       seen.model = options.model
+      seen.maxTokens = options.maxTokens
+      seen.reasoningEffort = options.reasoningEffort
       return (async function* () {
         yield { type: 'text-delta', index: 0, text: JSON.stringify({ insights: [{ text: '他总是在同一个项目上先写测试再改实现', evidence: ['mem-a'] }] }) }
         yield { type: 'finish', reason: { kind: 'stop' } }
@@ -126,6 +128,8 @@ test('runReflection falls back on empty provider/model and reports stream finish
   })
   assert.equal(seen.provider, 'deepseek-account')
   assert.equal(seen.model, 'deepseek-flash')
+  assert.equal(seen.maxTokens, 8192)
+  assert.equal(seen.reasoningEffort, 'low')
   assert.equal(outcome.insights.length, 1)
 
   const errLlm = {

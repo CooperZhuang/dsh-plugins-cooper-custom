@@ -165,3 +165,18 @@ test('a conflict naming ids outside the page, or the same id twice, is dropped',
   }), known, 10)
   assert.deepEqual(plan?.conflicts, [{ keep: 'a', drop: 'b', reason: 'real' }])
 })
+
+test('classifyPlan flags rewriting or retiring a solidified memory for stricter AI review', () => {
+  const core = { ...entry('core-rule', 100), body: 'keep scripts/check.py', solidified: true }
+  const plan = {
+    upserts: [{ id: 'core-rule', scope: 'global' as const, kind: 'fact' as const, title: 'core-rule', body: 'keep scripts/check.py updated', tags: [] }],
+    retire: ['core-rule'],
+    skills: [],
+    notes: '',
+  }
+  const { safe, disputes } = classifyPlan(plan, { entries: [core] })
+  assert.equal(safe.upserts.length, 0)
+  assert.equal(safe.retire.length, 0)
+  assert.equal(disputes.length, 2)
+  assert.equal(disputes.every((item) => item.hard === true && /已固化/u.test(item.reason)), true)
+})

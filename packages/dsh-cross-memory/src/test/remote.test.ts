@@ -127,37 +127,6 @@ test('the settings page can read, save and lock the persona profile', async (t) 
   assert.deepEqual(await service.persona(), { text: '', locked: false }, 'saving an empty document clears it')
 })
 
-test('the settings page can list and resolve the decisions waiting for a person', async (t) => {
-  const { store, dshHome } = await roots(t)
-  const seen: { id: string; decision: string }[] = []
-  // A store without a runtime has no decisions: the page must render, not fail.
-  const bare = createRemoteService({ store, dshHome })
-  assert.deepEqual(await bare.disputes(), { disputes: [] })
-  assert.match(await bare.resolveDispute('x', 'accept'), /No decisions are waiting/u)
-
-  const service = createRemoteService({
-    store,
-    dshHome,
-    disputes: async () => [{
-      id: 'a', scope: 'global', action: 'retire', title: 'A', reason: '它被读到过 3 次', before: 'body', after: '',
-    }],
-    resolveDispute: async (id, decision) => {
-      seen.push({ id, decision })
-      return `Kept “${id}”.`
-    },
-  })
-  const listed = await service.disputes()
-  assert.equal(listed.disputes[0]?.reason, '它被读到过 3 次')
-  assert.equal(listed.disputes[0]?.action, 'retire')
-  assert.equal(await service.resolveDispute('a', 'reject'), 'Kept “a”.')
-  assert.deepEqual(seen, [{ id: 'a', decision: 'reject' }])
-  // A missing id, or an unknown decision word, must not reach the runtime as a
-  // destructive default.
-  assert.match(await service.resolveDispute('', 'accept'), /No decision id/u)
-  await service.resolveDispute('a', 'delete-everything')
-  assert.equal(seen[1]?.decision, 'accept', 'anything that is not reject is treated as accept')
-})
-
 test('the service carries the typertRemote binding the gateway validates', async (t) => {
   const { store, dshHome } = await roots(t)
   const service = createRemoteService({ store, dshHome })
@@ -227,6 +196,25 @@ test('list browses, searches, and filters without leaving the store', async (t) 
   // An unknown slug is an empty project scope, never a path the caller chose.
   const unknown = await service.list('../../etc', 'project', '', '', 50)
   assert.deepEqual(unknown.entries, [])
+
+  await store.upsert({
+    scope: 'global',
+    title: 'Solidified core',
+    body: 'Always verify tests.',
+    tags: ['test'],
+    kind: 'preference',
+    solidified: true,
+    solidifiedAt: 1_700_000_000_000,
+    reviewedAt: 1_700_100_000_000,
+  }, undefined, 'auto')
+  const coreHit = await service.list(slug, 'global', 'Solidified', '', 50)
+  assert.equal(coreHit.entries[0]?.solidified, true)
+  assert.equal(coreHit.entries[0]?.reviewedAt, 1_700_100_000_000)
+  const entriesCodec = REMOTE_CONTRIBUTION.invocations.find((item) => item.method === 'list')?.result
+  assert.ok(entriesCodec !== undefined)
+  const validated = entriesCodec.create().parse(coreHit) as { entries: { solidified?: boolean; reviewedAt?: number }[] }
+  assert.equal(validated.entries[0]?.solidified, true)
+  assert.equal(validated.entries[0]?.reviewedAt, 1_700_100_000_000)
 })
 
 test('add writes through the store and rejects what it cannot store', async (t) => {

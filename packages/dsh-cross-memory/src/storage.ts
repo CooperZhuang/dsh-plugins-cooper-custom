@@ -207,6 +207,9 @@ export function formatEntry(entry: MemoryEntry): string {
     ...entry.durability === 'snapshot' && entry.asOf !== undefined ? [`asOf: ${new Date(entry.asOf).toISOString()}`] : [],
     ...entry.pinned === true ? ['pinned: true'] : [],
     ...entry.permanent === true ? ['permanent: true'] : [],
+    ...entry.solidified === true ? ['solidified: true'] : [],
+    ...entry.solidified === true && entry.solidifiedAt !== undefined && entry.solidifiedAt > 0 ? [`solidifiedAt: ${new Date(entry.solidifiedAt).toISOString()}`] : [],
+    ...entry.reviewedAt !== undefined && entry.reviewedAt > 0 ? [`reviewedAt: ${new Date(entry.reviewedAt).toISOString()}`] : [],
     ...entry.voice === 'user' ? ['voice: user'] : [],
     ...entry.supersedes !== undefined && entry.supersedes.length > 0 ? [`supersedes: ${entry.supersedes}`] : [],
     ...entry.sourceSession !== undefined && entry.sourceSession.length > 0 ? [`session: ${entry.sourceSession}`] : [],
@@ -269,6 +272,9 @@ export function parseEntry(text: string, scope: MemoryScope, fallbackId: string)
   const asOf = parseTime(fields.get('asof'), 0)
   const pinned = fields.get('pinned') === 'true'
   const permanent = fields.get('permanent') === 'true'
+  const solidified = fields.get('solidified') === 'true'
+  const solidifiedAt = parseTime(fields.get('solidifiedat'), 0)
+  const reviewedAt = parseTime(fields.get('reviewedat'), 0)
   const voice = fields.get('voice') === 'user' ? 'user' as const : undefined
   const supersedes = fields.get('supersedes')
   const sourceSession = fields.get('session')
@@ -295,6 +301,8 @@ export function parseEntry(text: string, scope: MemoryScope, fallbackId: string)
     ...durability === 'snapshot' ? { durability, ...asOf > 0 ? { asOf } : {} } : {},
     ...pinned ? { pinned: true } : {},
     ...permanent ? { permanent: true } : {},
+    ...solidified ? { solidified: true, ...solidifiedAt > 0 ? { solidifiedAt } : {} } : {},
+    ...reviewedAt > 0 ? { reviewedAt } : {},
     ...voice === undefined ? {} : { voice },
     ...supersedes !== undefined && supersedes.length > 0 ? { supersedes } : {},
     ...sourceSession !== undefined && sourceSession.length > 0 ? { sourceSession } : {},
@@ -689,7 +697,7 @@ export function carriesForward(previous: MemoryEntry, draft: MemoryDraft): boole
 }
 
 /** Why one entry left the live store. Recorded so an irreversible action stays explainable. */
-export type RetireReason = 'evict' | 'superseded' | 'near-duplicate' | 'retention' | 'consolidation'
+export type RetireReason = 'evict' | 'superseded' | 'near-duplicate' | 'retention' | 'consolidation' | 'solidify-review'
 
 /** One retirement, reported to whoever owns the store and therefore owns the log. */
 export interface RetireInfo {
@@ -1122,6 +1130,8 @@ export class MemoryStore {
         ...entry.durability === 'snapshot' ? { durability: entry.durability, ...entry.asOf === undefined ? {} : { asOf: entry.asOf } } : {},
         ...entry.pinned === true ? { pinned: true } : {},
         ...entry.permanent === true ? { permanent: true } : {},
+        ...entry.solidified === true ? { solidified: true } : {},
+        ...entry.reviewedAt !== undefined && entry.reviewedAt > 0 ? { reviewedAt: entry.reviewedAt } : {},
         ...entry.voice === undefined ? {} : { voice: entry.voice },
         ...entry.supersedes === undefined ? {} : { supersedes: entry.supersedes },
         createdAt: entry.createdAt,
@@ -1249,6 +1259,9 @@ export class MemoryStore {
     const pinned = draft.pinned ?? existing?.pinned ?? false
     // Same rule as `pinned`: a rewrite that does not mention permanence keeps it.
     const permanent = draft.permanent ?? existing?.permanent ?? false
+    const solidified = draft.solidified ?? existing?.solidified ?? false
+    const solidifiedAt = solidified ? (draft.solidifiedAt ?? existing?.solidifiedAt) : undefined
+    const reviewedAt = draft.reviewedAt ?? existing?.reviewedAt
     // And whose words it is: a consolidation that re-words a memory must not
     // quietly turn the user's own statement into the assistant's conclusion.
     const voice = draft.voice ?? existing?.voice
@@ -1321,6 +1334,8 @@ export class MemoryStore {
       ...durability === 'snapshot' ? { durability, ...asOf === undefined || asOf <= 0 ? { asOf: now } : { asOf } } : {},
       ...pinned ? { pinned: true } : {},
       ...permanent ? { permanent: true } : {},
+      ...solidified ? { solidified: true, ...solidifiedAt !== undefined && solidifiedAt > 0 ? { solidifiedAt } : {} } : {},
+      ...reviewedAt !== undefined && reviewedAt > 0 ? { reviewedAt } : {},
       ...voice === undefined ? {} : { voice },
       ...supersedes !== undefined && supersedes.length > 0 ? { supersedes } : {},
       // Provenance survives a rewrite: a consolidation that re-words an entry
@@ -1512,7 +1527,7 @@ export class MemoryStore {
     let archived = 0
     for (const entry of oldestFirst) {
       if (archived >= excess) break
-      if (entry.pinned === true || entry.permanent === true || entry.source === 'user') continue
+      if (entry.pinned === true || entry.permanent === true || entry.solidified === true || entry.source === 'user') continue
       if (await this.archive(scope, projectRoot, entry.id, Date.now(), 'evict')) archived += 1
     }
   }

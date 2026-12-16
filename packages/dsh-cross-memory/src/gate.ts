@@ -20,7 +20,7 @@
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
-import { resolveLlmRoute } from './extract.js'
+import { downgradeReasoningEffort, resolveLlmRoute } from './extract.js'
 import { MEMORY_SOURCE_KIND } from './types.js'
 
 /** One thing the assistant could say, for the gate to judge. */
@@ -120,6 +120,7 @@ export async function gateNotices(request: GateRequest): Promise<GateOutcome> {
     content: [{ type: 'text', text: framed }],
     source: { kind: MEMORY_SOURCE_KIND },
   })]
+  const reasoningEffort = downgradeReasoningEffort(route.reasoningEffort) ?? ('low' as NonNullable<GenerateOptions['reasoningEffort']>)
   const options: GenerateOptions = {
     provider: route.provider,
     model: route.model,
@@ -129,6 +130,7 @@ export async function gateNotices(request: GateRequest): Promise<GateOutcome> {
     purpose: 'compaction',
     sessionId: request.session.id,
     signal: AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)]),
+    reasoningEffort,
   }
 
   let text = ''

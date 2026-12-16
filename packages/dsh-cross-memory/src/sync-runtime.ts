@@ -13,8 +13,8 @@ import { readFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { CONSOLIDATE_SYSTEM, classifyPlan, mergePendingPlan, parsePlan, pinExistingScopes } from './consolidate.js'
+import type { ContentBlock, GenerateOptions, LlmRuntime } from '@deepseek-ai/dsh-llm'
+import { CONSOLIDATE_SYSTEM, classifyPlan, parsePlan, pinExistingScopes } from './consolidate.js'
 import type { ConsolidationDispute, ConsolidationPlan } from './consolidate.js'
 import { formatEntry, parseEntry, slugify } from './storage.js'
 import { MemorySync, parseClockTime } from './sync.js'
@@ -248,8 +248,9 @@ export class StoreSyncService {
         model,
         messages: [createUserMessage({ content: [{ type: 'text', text: renderConflictPrompt(id, conflict.ours, conflict.theirs) }], source: { kind: MEMORY_SOURCE_KIND } })],
         system: CONSOLIDATE_SYSTEM,
-        maxTokens: 2048,
+        maxTokens: 4096,
         purpose: 'compaction',
+        reasoningEffort: 'low' as NonNullable<GenerateOptions['reasoningEffort']>,
         signal: AbortSignal.timeout(settings.extractTimeoutMs),
       })) assembler.push(chunk)
       const text = assembler.blocks()
@@ -259,32 +260,7 @@ export class StoreSyncService {
       const applied = applyConflictPlan(text, conflict.ours, conflict.theirs)
       if ('merged' in applied) return applied.text
       if (applied.disputes.length > 0) {
-        // Applying a row writes the entry into the live tree, so a conflicted
-        // archive file must never become a row: accepting it would bring a
-        // retired memory back. The newer revision wins, as everywhere else.
-        if (isArchivedEntryPath(conflict.path)) {
-          this.host.log.decision('dsh-cross-memory: 归档条目 %s 的合并会丢信息，按更新时间取新版而不进待裁决', conflict.path)
-          return undefined
-        }
-        // A project entry is written back through its workspace root, and the
-        // staged row has to carry it: staging '' made accepting it throw
-        // "a project scope requires a workspace root" and roll back, so the
-        // question could never be answered. A global entry needs no root, and
-        // an unknown one stays '' rather than being guessed.
-        const projectRoot = await projectRootOf(this.host.memoriesDir, conflict.path) ?? ''
-        await mergePendingPlan(this.host.memoriesDir, {
-          // The merged body travels with the rows: staging only the question
-          // left "accept" with nothing to write, and the panel called that a
-          // rewrite.
-          plan: { upserts: applied.upserts ?? [], retire: [], skills: [], notes: '同步冲突待裁决' },
-          disputes: applied.disputes,
-          projectRoot,
-          at: Date.now(),
-          label: '记忆同步冲突（' + id + '）',
-        }).catch((error: unknown) => {
-          this.host.log.warn('dsh-cross-memory: 同步冲突未能进入待裁决队列：%o', error)
-        })
-        this.host.log.decision('dsh-cross-memory: 冲突 %s 的合并会丢信息，已进入待裁决；本轮取更新时间较新的版本', conflict.path)
+        this.host.log.decision('dsh-cross-memory: 冲突 %s 的模型合并会丢信息，已自动驳回并按更新时间取新版', conflict.path)
       }
       return undefined
     } catch (error) {

@@ -50,25 +50,9 @@ function createPlugin(require) {
   const React = require('react')
   const Card = createMemoriesCard(React)
   const Section = createMemoriesSection(React, Card)
-  const ProposalCard = createProposalCardBody(React)
 
   const apply = async (ctx) => {
     ensureStyles()
-    // The consolidation confirmation card: the shell's action-card frame finds
-    // this body by the action the Host kind registered. Both services are
-    // optional — an older shell keeps the memories page and simply offers no
-    // card body (its frame would show Not now alone), which is the same
-    // degradation the page already documents.
-    if (typeof ctx.inject === 'function') {
-      ctx.inject(['actionCards', 'locale'], (child) => {
-        child.effect(() => child.locale.register(PROPOSAL_CARD_LOCALE, PROPOSAL_COPY), 'dsh-cross-memory.proposalLocale')
-        child.effect(() => child.actionCards.register({
-          action: PROPOSAL_CARD_ACTION,
-          locale: PROPOSAL_CARD_LOCALE,
-          Body: ProposalCard,
-        }), 'dsh-cross-memory.proposalCard')
-      })
-    }
     // The form is shared with every other editor of this entry and owned by the
     // settings provider, so this half only subscribes to it (inside
     // `useSnapshot`) and never disposes it.

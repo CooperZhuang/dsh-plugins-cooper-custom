@@ -26,12 +26,15 @@ import { join } from 'node:path'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, LlmRuntime } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
-import { resolveLlmRoute } from './extract.js'
+import { downgradeReasoningEffort, resolveLlmRoute } from './extract.js'
 import { MEMORY_SOURCE_KIND } from './types.js'
 import type { MemoryEntry } from './types.js'
 
 /** Directory inside the memory store. */
 export const REFLECTION_DIR = 'reflections'
+
+/** Default output token cap for one reflection call (leaves headroom above reasoning). */
+export const REFLECTION_MAX_OUTPUT_TOKENS = 8_192
 
 /** How often the pass may run. */
 export const REFLECTION_INTERVAL_MS = 7 * 86_400_000
@@ -198,6 +201,7 @@ export interface ReflectionRequest {
   readonly previous?: readonly string[]
   readonly provider?: string
   readonly model?: string
+  readonly maxOutputTokens?: number
   readonly timeoutMs: number
   readonly signal: AbortSignal
 }
@@ -223,15 +227,17 @@ export async function runReflection(request: ReflectionRequest): Promise<Reflect
   if (route === undefined) return { insights: [], reason: 'no route configured', skipped: 'no-route' }
 
   const input = renderReflectionInput(request.entries, request.persona, request.previous)
+  const reasoningEffort = downgradeReasoningEffort(route.reasoningEffort) ?? ('low' as NonNullable<GenerateOptions['reasoningEffort']>)
   const options: GenerateOptions = {
     provider: route.provider,
     model: route.model,
     messages: [createUserMessage({ content: [{ type: 'text', text: input }], source: { kind: MEMORY_SOURCE_KIND } })],
     system: REFLECTION_SYSTEM,
-    maxTokens: 4_096,
+    maxTokens: request.maxOutputTokens ?? REFLECTION_MAX_OUTPUT_TOKENS,
     purpose: 'compaction',
     sessionId: request.session.id,
     signal: AbortSignal.any([request.signal, AbortSignal.timeout(request.timeoutMs)]),
+    reasoningEffort,
   }
   let text = ''
   let finishKind = 'stop'

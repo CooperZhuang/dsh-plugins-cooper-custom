@@ -61,7 +61,7 @@ function bullet(entry: MemoryEntry, maxChars: number, flag?: string): string {
   const stamp = entry.durability === 'snapshot'
     ? ` (${new Date(entry.asOf ?? entry.updatedAt).toISOString().slice(0, 10)} 快照)`
     : ` (${age})`
-  const pin = entry.pinned === true ? '📌 ' : ''
+  const pin = entry.pinned === true ? '📌 ' : entry.solidified === true ? '◆ ' : ''
   const warn = flag === undefined || flag.length === 0 ? '' : ` · ${flag}`
   return `- ${pin}${entry.title}${tags}${stamp} — ${preview(entry.body, maxChars)}${warn}`
 }

@@ -597,8 +597,12 @@ export function importanceOf(entry: MemoryEntry): number {
   // lets the profile's rules win a slot against heavily-read notes about the
   // plugin itself.
   const voiced = entry.voice === 'user' ? USER_VOICE_BONUS : 1
-  return (entry.source === 'auto' ? used : used * EXPLICIT_SOURCE_BONUS) * voiced
+  const solidified = entry.solidified === true ? SOLIDIFIED_BONUS : 1
+  return (entry.source === 'auto' ? used : used * EXPLICIT_SOURCE_BONUS) * voiced * solidified
 }
+
+/** Lift for an auto-solidified universal memory. */
+export const SOLIDIFIED_BONUS = 1.15
 
 /**
  * Lift for a memory whose claim came from the user.

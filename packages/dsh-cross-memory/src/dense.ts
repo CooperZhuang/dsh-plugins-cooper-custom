@@ -17,7 +17,7 @@
  */
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, stat } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { MemoryEntry } from './types.js'
@@ -404,6 +404,7 @@ async function loadResidentCache(options: Pick<DenseOptions, 'cacheDir' | 'model
   await mkdir(options.cacheDir, { recursive: true })
   const db = openVectorDb(dbPath)
   const decoded = new Map<string, Float32Array>()
+  let migratedLegacy = false
   try {
     const countRow = db.prepare('SELECT count(*) AS cnt FROM vectors WHERE model = ?').get(options.model) as { cnt: number } | undefined
     if ((countRow?.cnt ?? 0) === 0) {
@@ -417,11 +418,14 @@ async function loadResidentCache(options: Pick<DenseOptions, 'cacheDir' | 'model
             decoded.set(hash, vector)
           }
           db.exec('COMMIT')
+          migratedLegacy = true
         } catch (error) {
           db.exec('ROLLBACK')
           throw error
         }
       }
+    } else {
+      migratedLegacy = true
     }
     if (decoded.size === 0) {
       const rows = db.prepare('SELECT hash, vec FROM vectors WHERE model = ?').all(options.model) as { hash: string; vec: Uint8Array }[]
@@ -432,6 +436,9 @@ async function loadResidentCache(options: Pick<DenseOptions, 'cacheDir' | 'model
     }
   } finally {
     db.close()
+  }
+  if (migratedLegacy && decoded.size > 0) {
+    await rm(legacyPath, { force: true }).catch(() => undefined)
   }
 
   const dbSig = await dbSignature(dbPath)

@@ -1004,6 +1004,20 @@ export function effectiveMaxMemories(requested: number, messages: number): numbe
   return requested
 }
 
+/**
+ * Downgrade aggressive session reasoning efforts (`high`/`xhigh`/`max`) to `low`
+ * for background JSON-only model passes so reasoning tokens do not exhaust the
+ * output cap before any structured text is emitted.
+ */
+export function downgradeReasoningEffort(
+  effort: string | undefined,
+): NonNullable<GenerateOptions['reasoningEffort']> | undefined {
+  const normalized = effort?.toLowerCase()
+  return normalized === 'high' || normalized === 'xhigh' || normalized === 'max'
+    ? ('low' as NonNullable<GenerateOptions['reasoningEffort']>)
+    : undefined
+}
+
 export async function runExtraction(llm: LlmRuntime, request: ExtractionRequest): Promise<ExtractionOutcome> {
   if (request.window.text.trim().length === 0) return { kind: 'none', reason: 'empty-window' }
   const route = resolveLlmRoute(request.session, request.provider, request.model, request.fallbackRoute ?? {})
@@ -1046,10 +1060,7 @@ export async function runExtraction(llm: LlmRuntime, request: ExtractionRequest)
   // Background extraction only writes JSON; inheriting a high reasoning effort
   // from the interactive session can spend the entire output token cap before
   // emitting a single character of JSON.
-  const effort = route.reasoningEffort?.toLowerCase()
-  const downgradedEffort = effort === 'high' || effort === 'xhigh' || effort === 'max'
-    ? ('low' as GenerateOptions['reasoningEffort'])
-    : undefined
+  const downgradedEffort = downgradeReasoningEffort(route.reasoningEffort)
   const options: GenerateOptions = {
     provider: route.provider,
     model: route.model,
