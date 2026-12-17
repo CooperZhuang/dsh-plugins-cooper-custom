@@ -210,7 +210,7 @@ export function formatEntry(entry: MemoryEntry): string {
     ...entry.solidified === true ? ['solidified: true'] : [],
     ...entry.solidified === true && entry.solidifiedAt !== undefined && entry.solidifiedAt > 0 ? [`solidifiedAt: ${new Date(entry.solidifiedAt).toISOString()}`] : [],
     ...entry.reviewedAt !== undefined && entry.reviewedAt > 0 ? [`reviewedAt: ${new Date(entry.reviewedAt).toISOString()}`] : [],
-    ...entry.voice === 'user' ? ['voice: user'] : [],
+    ...entry.voice === 'user' || entry.voice === 'assistant' ? [`voice: ${entry.voice}`] : [],
     ...entry.supersedes !== undefined && entry.supersedes.length > 0 ? [`supersedes: ${entry.supersedes}`] : [],
     ...entry.sourceSession !== undefined && entry.sourceSession.length > 0 ? [`session: ${entry.sourceSession}`] : [],
     ...entry.quote !== undefined && entry.quote.length > 0 ? [`quote: ${entry.quote}`] : [],
@@ -275,7 +275,8 @@ export function parseEntry(text: string, scope: MemoryScope, fallbackId: string)
   const solidified = fields.get('solidified') === 'true'
   const solidifiedAt = parseTime(fields.get('solidifiedat'), 0)
   const reviewedAt = parseTime(fields.get('reviewedat'), 0)
-  const voice = fields.get('voice') === 'user' ? 'user' as const : undefined
+  const rawVoice = fields.get('voice')
+  const voice = rawVoice === 'user' || rawVoice === 'assistant' ? rawVoice : undefined
   const supersedes = fields.get('supersedes')
   const sourceSession = fields.get('session')
   const quote = fields.get('quote')

@@ -133,6 +133,23 @@ test('verdicts apply the accepted, drop the rejected, and keep the unheard', () 
   assert.deepEqual(safe.retire, ['a'], 'only the confident accept is applied')
   assert.deepEqual(remaining.map((row) => row.id), ['c'], 'a low-confidence verdict is not an answer')
 })
+
+test('applyVerdicts enforces stricter confidence floor (>= 0.9) on hard protected disputes', () => {
+  const plan = { upserts: [], retire: ['soft', 'hard-low', 'hard-high'], skills: [], notes: '' }
+  const disputes = [
+    { id: 'soft', scope: 'global' as const, action: 'retire' as const, title: 'soft', reason: 'r', before: 'x', after: '' },
+    { id: 'hard-low', scope: 'global' as const, action: 'retire' as const, title: 'hard-low', reason: '这条是已固化的通用记忆', before: 'x', after: '', hard: true },
+    { id: 'hard-high', scope: 'global' as const, action: 'retire' as const, title: 'hard-high', reason: '这条是已固化的通用记忆', before: 'x', after: '', hard: true },
+  ]
+  const safe = { upserts: [], retire: [] as string[] }
+  const remaining = applyVerdicts(safe, plan, disputes, [
+    { id: 'soft', accept: true, confidence: 0.75, reason: 'ok' },
+    { id: 'hard-low', accept: true, confidence: 0.85, reason: 'not high enough for protected' },
+    { id: 'hard-high', accept: true, confidence: 0.92, reason: 'unambiguously superseded' },
+  ], 0.7)
+  assert.deepEqual(safe.retire, ['soft', 'hard-high'])
+  assert.deepEqual(remaining.map((row) => row.id), ['hard-low'])
+})
 test('a contradiction is reported as a question for the user, never resolved silently', () => {
   const entries = [
     { ...entry('old-rule', 100), body: 'never push to main', uses: 3 },

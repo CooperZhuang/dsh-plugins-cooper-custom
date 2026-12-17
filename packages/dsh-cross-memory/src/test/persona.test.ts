@@ -73,6 +73,11 @@ test('the voice flag survives the storage round trip', async (t) => {
   await store.upsert({ scope: 'global', title: 'Said by the user', body: 'prefers short answers, always', tags: [] }, undefined, 'auto', 3)
   const reworded = (await store.list('global', undefined, { fresh: true })).find((entry) => entry.id === 'said-by-the-user')
   assert.equal(reworded?.voice, 'user')
+
+  // voice: 'assistant' also survives write + read round-trip without turning into 'user'.
+  await store.upsert({ scope: 'global', title: 'Suggested by assistant', body: 'try using sqlite wal mode', tags: [], voice: 'assistant' }, undefined, 'auto', 4)
+  const assistantEntry = await store.read('global', undefined, 'suggested-by-assistant')
+  assert.equal(assistantEntry?.voice, 'assistant')
 })
 test('a legacy single-file profile is still read as the human block', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-legacy-'))

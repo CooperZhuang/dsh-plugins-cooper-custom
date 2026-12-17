@@ -19,7 +19,7 @@ import type { MemoryEntry, MemoryHit, MemoryKind, MemoryScope } from './types.js
 import { queryMessages } from './query.js'
 import { parseTimeRange, within, type TimeRange } from './time.js'
 import { isNoise, termWeight, tokenize } from './tokenize.js'
-import { createBm25Index } from './bm25.js'
+import { bm25EntryKey, createBm25Index } from './bm25.js'
 
 export { tokenize, termWeight } from './tokenize.js'
 
@@ -150,10 +150,8 @@ function sharedRuns(queryRuns: readonly string[], field: string, minimum: number
   if (field.length === 0) return shared
   for (const run of queryRuns) {
     for (let start = 0; start + minimum <= run.length; start += 1) {
-      for (let end = start + minimum; end <= run.length; end += 1) {
-        const window = run.slice(start, end)
-        if (field.includes(window)) shared.add(window)
-      }
+      const window = run.slice(start, start + minimum)
+      if (field.includes(window)) shared.add(window)
     }
   }
   return shared
@@ -193,15 +191,19 @@ function words(field: string): Set<string> {
   return new Set(field.match(WORD) ?? [])
 }
 
-/** Lowercase one entry's fields once. */
+const searchableCache = new WeakMap<MemoryEntry, Searchable>()
+
+/** Lowercase one entry's fields once and cache per immutable entry object. */
 function searchable(entry: MemoryEntry): Searchable {
+  const cached = searchableCache.get(entry)
+  if (cached !== undefined) return cached
   const title = entry.title.toLowerCase()
   const body = entry.body.toLowerCase()
   const keys = entry.keys.join(' ').toLowerCase()
   const entities = (entry.entities ?? []).join(' ').toLowerCase()
   const tags = entry.tags.join(' ').toLowerCase()
   const appliesTo = (entry.appliesTo ?? '').toLowerCase()
-  return {
+  const built: Searchable = {
     title,
     body,
     keys,
@@ -215,6 +217,8 @@ function searchable(entry: MemoryEntry): Searchable {
     tagWords: words(tags),
     appliesWords: words(appliesTo),
   }
+  searchableCache.set(entry, built)
+  return built
 }
 
 /**
@@ -1210,11 +1214,11 @@ export function searchMemories(
       pool.push(entry)
     }
   }
-  const bm25 = createBm25Index(pool).score(query)
-  for (const entry of pool) {
+  const bm25 = createBm25Index(pool).scoreEntries(query)
+  for (const entry of prefilterEntries(pool, query)) {
     const { relevance, score } = rankEntry(entry, query, now, window)
     if (relevance <= 0) continue
-    hits.push({ entry, score, relevance, bm25: bm25.get(entry.id) ?? 0 })
+    hits.push({ entry, score, relevance, bm25: bm25.get(bm25EntryKey(entry)) ?? 0 })
   }
   const byWords = (left: (MemoryHit & { readonly relevance: number; readonly bm25: number }), right: (MemoryHit & { readonly relevance: number; readonly bm25: number })): number =>
     right.bm25 - left.bm25

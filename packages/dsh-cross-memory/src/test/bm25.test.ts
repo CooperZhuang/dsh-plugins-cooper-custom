@@ -11,7 +11,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { BM25_B, BM25_K1, bm25Rank, createBm25Index } from '../bm25.js'
+import { BM25_B, BM25_K1, bm25EntryKey, bm25Rank, createBm25Index } from '../bm25.js'
 import { relevanceOf, searchMemories } from '../search.js'
 import type { MemoryEntry, MemoryKind } from '../types.js'
 
@@ -98,6 +98,19 @@ test('CJK bigrams rank a Chinese query without a model call', () => {
   const ranked = bm25Rank(corpus, '该插件是否有日志')
   assert.equal(ranked[0]?.id, 'logs')
   assert.ok(!ranked.some((value) => value.id === 'cost'), 'an unrelated entry does not surface')
+})
+
+test('scoreEntries and bm25Rank isolate same-id entries across global and project scopes', () => {
+  const globalCopy = entry('shared-id', '通用构建规范', '普通描述。')
+  const projectCopy = {
+    ...entry('shared-id', '通用构建规范', '项目专属 pnpm build 与 verify-profile 细节。'),
+    scope: 'project' as const,
+  }
+  const index = createBm25Index([globalCopy, projectCopy])
+  const scores = index.scoreEntries('verify-profile pnpm build')
+  assert.ok((scores.get(bm25EntryKey(projectCopy)) ?? 0) > (scores.get(bm25EntryKey(globalCopy)) ?? 0))
+  const ranked = bm25Rank([globalCopy, projectCopy], 'verify-profile pnpm build')
+  assert.equal(ranked[0]?.scope, 'project')
 })
 
 test('the ranker changes the order, never the admitted set', () => {

@@ -27,7 +27,9 @@ test('MCP server supports initialize, tools/list, persona, write (with redaction
   }
 
   const init = await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }, options)
-  assert.equal((init?.result as { protocolVersion: string }).protocolVersion, '2025-03-26')
+  const initResult = init?.result as { protocolVersion: string; serverInfo: { version: string } }
+  assert.equal(initResult.protocolVersion, '2025-03-26')
+  assert.notEqual(initResult.serverInfo.version, '0.2.14')
 
   const listed = await handleMcpRequest({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, options)
   const toolNames = ((listed?.result as { tools: { name: string }[] }).tools).map((tool) => tool.name)
@@ -166,4 +168,52 @@ test('MCP memory_search falls back to denseTopK when lexical search finds zero m
   }, options)
   const text = (res?.result as { content: { text: string }[] }).content[0]!.text
   assert.match(text, /邮件写作风格/u)
+})
+
+test('MCP memory_search performs one-hop expansion along shared keys/tags', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-mcp-expand-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const store = new MemoryStore(dir)
+  await store.upsert({
+    scope: 'global',
+    title: 'Unrelated entry alpha',
+    body: 'Completely separate database backup policy.',
+    tags: ['sqlite'],
+  }, undefined, 'tool')
+  await store.upsert({
+    scope: 'global',
+    title: 'Unrelated entry beta',
+    body: 'Completely separate terminal font preference.',
+    tags: ['ui'],
+  }, undefined, 'tool')
+  await store.upsert({
+    scope: 'global',
+    title: 'Seed target',
+    body: 'Publish worker via wrangler.',
+    tags: ['cloudflare', 'edge-chain'],
+    keys: ['wrangler', 'edge-bundle'],
+  }, undefined, 'tool')
+  await store.upsert({
+    scope: 'global',
+    title: 'Follow-up secret check',
+    body: 'Verify credential rotation after rollouts.',
+    tags: ['cloudflare', 'edge-chain'],
+    keys: ['edge-bundle'],
+  }, undefined, 'tool')
+
+  const options: McpServerOptions = {
+    memoriesDir: dir,
+    denseEnabled: false,
+    denseUrl: 'http://127.0.0.1:11434',
+    denseModel: 'qwen3-embedding:0.6b',
+  }
+  const res = await handleMcpRequest({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: { name: 'memory_search', arguments: { query: 'wrangler', scope: 'global' } },
+  }, options)
+  const text = (res?.result as { content: { text: string }[] }).content[0]!.text
+  assert.match(text, /Seed target/u)
+  assert.match(text, /Follow-up secret check.*via=/u)
 })

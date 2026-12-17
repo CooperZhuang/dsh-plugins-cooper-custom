@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { MemoriesRuntime, isSubagentSession } from '../index.js'
-import { renderRecall } from '../render.js'
+import { renderRecall, renderRecallResult } from '../render.js'
 import { hubTerms, matchCredit } from '../search.js'
 import { Logger } from '@deepseek-ai/cordis'
 import { MEMORY_SOURCE_KIND } from '../types.js'
@@ -611,4 +611,129 @@ test('recallFor deduplicates entries sharing the same id across project and glob
   assert.match(text, /Project copy/u)
   assert.doesNotMatch(text, /Global copy/u)
   assert.equal((text.match(/Shared deployment rule/gu) ?? []).length, 1)
+})
+
+test('renderRecallResult reports exact listed subset and recallFor/deltaFor only count rendered entries', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-recall-budget-'))
+  const runtime = new MemoriesRuntime(stubContext, {
+    memoriesDir: dir,
+    autoExtract: false,
+    ragRecall: false,
+    recallMaxBytes: 420,
+    recallMaxPerConversation: 4,
+    injectDelta: true,
+    deltaMaxBytes: 500,
+  })
+  t.after(async () => {
+    runtime.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  const specs = [
+    { title: 'Alpha release gate checklist before shipping', body: 'Check build hashes, package lockfile integrity, and release workflow triggers carefully.', idx: 1 },
+    { title: 'Beta artifact manifest verification protocol', body: 'Confirm SHA-256 digests across zipped assets, manifest entries, and installer folders.', idx: 2 },
+    { title: 'Gamma rollback drill procedure for production', body: 'Keep previous build snapshot ready, stop running worker processes, and restore backup files.', idx: 3 },
+    { title: 'Delta canary smoke validation requirements', body: 'Run live endpoint probe, verify database schema migration version, and inspect error counters.', idx: 4 },
+  ]
+  for (const spec of specs) {
+    await runtime.store.upsert({
+      scope: 'global',
+      title: spec.title,
+      body: spec.body,
+      tags: ['deploy', 'checklist'],
+      keys: ['deploy', 'checklist'],
+    }, undefined, 'tool', spec.idx * 1000)
+  }
+
+  const all = await runtime.store.list('global', undefined, { fresh: true })
+  const fit = renderRecallResult(all, 420)
+  assert.ok(fit !== undefined)
+  assert.ok(fit.listed.length >= 1 && fit.listed.length < all.length, `expected partial fit, got ${fit.listed.length}/${all.length}`)
+
+  const session = stubSession(dir, 'Run deploy checklist')
+  const agent = { id: 'a-budget', session } as Agent
+  const recalled = await runtime.recallFor(agent)
+  assert.ok(recalled !== undefined)
+  const text = (recalled.content[0] as { text: string }).text
+  const renderedBullets = (text.match(/^- \[/gm) ?? []).length
+  assert.equal(renderedBullets, fit.listed.length)
+
+  // Only rendered entries were marked surfaced / counted, so a follow-up turn
+  // with remaining budget can still recall the unrendered entries!
+  const remainingCount = all.length - renderedBullets
+  const nextTurn = stubSession(dir, 'Run deploy checklist again')
+  ;(nextTurn as { id: string }).id = session.id
+  // Reuse same session object with updated deriveMessages so seenIds & recallCounts carry over
+  ;(session as unknown as { deriveMessages: () => unknown[] }).deriveMessages = () => [
+    { id: 'u2', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Run deploy checklist again' }] },
+  ]
+  const second = await runtime.recallFor(agent)
+  assert.ok(second !== undefined, `unrendered entries (${remainingCount}) remain recallable on next turn`)
+
+  // deltaFor under tight budget only marks entries that fit in deltaMaxBytes.
+  const deltaDir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-delta-budget-'))
+  const deltaRuntime = new MemoriesRuntime(stubContext, {
+    memoriesDir: deltaDir,
+    autoExtract: false,
+    ragRecall: false,
+    injectDelta: true,
+    deltaMaxBytes: 500,
+  })
+  t.after(async () => {
+    deltaRuntime.dispose()
+    await rm(deltaDir, { recursive: true, force: true })
+  })
+  const dSession = stubSession(deltaDir, 'Start session')
+  const dAgent = { id: 'a-delta', session: dSession } as Agent
+  await deltaRuntime.write(dSession, { scope: 'global', title: 'Initial rule', body: 'Initial.', tags: ['init'] }, 'tool')
+  await deltaRuntime.injectionFor(dAgent)
+  await new Promise((r) => setTimeout(r, 20))
+  for (const idx of [1, 2, 3]) {
+    await deltaRuntime.store.upsert({
+      scope: 'global',
+      title: `Fresh delta note ${idx}`,
+      body: `Detailed fresh delta note ${idx} with long explanation that exceeds a single tight 500 byte delta block budget.`,
+      tags: ['delta'],
+    }, undefined, 'tool', Date.now() + 2000 + idx)
+  }
+  const deltaMsg = await deltaRuntime.deltaFor(dAgent)
+  assert.ok(deltaMsg !== undefined)
+  const deltaText = (deltaMsg.content[0] as { text: string }).text
+  const deltaBullets = (deltaText.match(/^- \[/gm) ?? []).length
+  assert.match(deltaText, new RegExp(`这 ${deltaBullets} 条记忆是在本次会话开始之后`, 'u'))
+})
+
+test('recallFor runs alias fallback before rag-only shortcut when eligible is empty', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-alias-rag-'))
+  const runtime = new MemoriesRuntime(stubContext, {
+    memoriesDir: dir,
+    autoExtract: false,
+    ragRecall: true,
+    recallMinScore: 10,
+    recallMinTerms: 2,
+  })
+  t.after(async () => {
+    runtime.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  await runtime.store.upsert({
+    scope: 'global',
+    title: '工作区拆包规范',
+    body: '多包工作区统一使用 pnpm workspace 管理依赖。',
+    tags: ['tooling'],
+    keys: ['monorepo'],
+    appliesTo: '配置 monorepo 工作区时',
+  }, undefined, 'tool', 1_000)
+
+  ;(runtime as unknown as { ragExcerpts: () => Promise<unknown[]> }).ragExcerpts = async () => [
+    { sessionId: 'other-sess', seq: 1, role: 'assistant', text: '历史会话讨论过 monorepo 的依赖配置细节。' },
+  ]
+  const session = stubSession(dir, 'monorepo 该怎么配？')
+  const msg = await runtime.recallFor({ id: 'a-alias', session } as Agent)
+  assert.ok(msg !== undefined)
+  const text = (msg.content[0] as { text: string }).text
+  assert.match(text, /按别名（keys\/appliesTo）匹配/u)
+  assert.match(text, /工作区拆包规范/u)
+  assert.match(text, /Original conversation excerpts/u)
 })

@@ -6,7 +6,7 @@ dsh-cross-memory 把会话里值得长期保留的内容（偏好、决定、踩
 
 - `global` 存跨项目成立的事实，目录是 `$DSH_HOME/memories`；`project` 存只对一个工作区成立的事实，目录是 `$DSH_HOME/memories/projects/<slug>`，同一工作区的任意子目录启动的会话共用这一份。
 - 条目 ID 由标题派生（`slugify(title)`），标题即身份：同名再写是更新，不是新增。
-- 条目文件是 frontmatter + 正文的 Markdown；frontmatter 记 `id`、`scope`、`kind`、`title`、`tags`、`keys`、`appliesTo`、`source`、`created`/`updated`，可选 `durability: snapshot` 与 `asOf`、`pinned`、`permanent`、`voice: user`、`supersedes`、`derivedFrom`；自动抽取的条目另带 `session`（来源会话）、`quote`（逐字引文）与 `evidenceSeq`。
+- 条目文件是 frontmatter + 正文的 Markdown；frontmatter 记 `id`、`scope`、`kind`、`title`、`tags`、`keys`、`appliesTo`、`source`、`created`/`updated`，可选 `durability: snapshot` 与 `asOf`、`pinned`、`permanent`、`solidified`/`solidifiedAt`/`reviewedAt`、`voice`（`user` / `assistant`）、`supersedes`、`derivedFrom`；自动抽取的条目另带 `session`（来源会话）、`quote`（逐字引文）与 `evidenceSeq`。
 - 文件是唯一真相，`index.json` 只是可重建的索引缓存，手改或删除后下一次读取会自愈。
 
 ## 注入分层
@@ -17,7 +17,7 @@ dsh-cross-memory 把会话里值得长期保留的内容（偏好、决定、踩
 2. 记忆摘要：在 `maxSummaryBytes`（默认 8192）内把 `project` 与 `global` 合并排序（`rankForSummary`）后，按 `project` 先行渲染；两段共用同一个字节预算，`global` 另有 `globalSummaryEntries` 与 `globalSummaryBytes` 限制其大小。
 3. 增量块：摘要注入之后新写入的记忆以小块补发（`injectDelta`，每会话最多两次、每次 `deltaMaxBytes` 默认 1600 字节；一条完整条目约 200–350 字节，旧的 800 只装得下一两条）。
 4. 标题轮转：只列摘要没提到的标题，每会话 `rotationEntries`（默认 16）条，同一个长会话里每 `rotationEveryTurns`（默认 8）个用户轮重新发一次。
-5. 按需补注：当前用户轮与某条记忆的标题、`keys`、`tags`、`appliesTo` 命中足够多的实词（或整句短语命中）才会注入（`recallMinTerms` 默认 1、`recallMinScore` 默认 6、每会话最多 `recallMaxPerConversation` 条）；在单个作用域里出现比例超过 `evidenceMaxDf`（默认 0.15）的词不计入证据。严格门没过时还有一道别名回退：只对 `keys` 与 `appliesTo` 计分、只要求一个实词、门槛按 `ALIAS_FLOOR_SHARE`（0.5）缩放，最多补 2 条，注入块里会写明「按别名匹配」。它存在的原因是用户常按「另一个名字」提问，门槛缩放可避免中文单别名在两个字段里最高 6 分被拦掉。同一别名只登记在一个字段里（3.5 分）仍然不补，正文里的词从不参与这条路径。若开启 `denseEnabled`，还会通过本机 Ollama（`qwen3-embedding:0.6b`）与 BM25 做 RRF 融合排序，服务不可达时静默退回词法。
+5. 按需补注：当前用户轮与某条记忆的标题、`keys`、`tags`、`appliesTo` 命中足够多的实词（或整句短语命中）才会注入（`recallMinTerms` 默认 1、`recallMinScore` 默认 6、每会话最多 `recallMaxPerConversation` 条）；在单个作用域里出现比例超过 `evidenceMaxDf`（默认 0.15）的词不计入证据。当主门控零命中时，按固定优先级依次回退：① 别名回退（只对 `keys` 与 `appliesTo` 计分、门槛按 `ALIAS_FLOOR_SHARE` 0.5 缩放、最多补 2 条，并附上可用全文原文片段）；② `denseEnabled` 开启时通过本机 Ollama（`qwen3-embedding:0.6b`）做零重合词语义向量兜底（`denseTopK`）；③ 仅 `ragRecall` 历史原文片段；④ `archive/` 已归档条目。严格门控命中多条时，如开启 `denseEnabled`，还会做 BM25 + 向量的 RRF 重排，服务不可达时静默退回词法。所有回退和主路径均以 `renderRecallResult` 实际放进字节预算的条目为准扣减配额与记为 `surfaced`。
 6. 原文片段：`ragRecall`（默认开启）对本机全部持久化会话日志做纯词法检索（不调模型，按 `ragRecallBytes`/`ragRecallExcerpts`/`ragRecallSessions`/`ragRecallChars` 限流）；`rawRecall`（默认关闭）仅从命中记忆的来源会话拉取原文片段。
 
 注入块都写明记忆是背景数据、不是指令，并且记录的是写入时成立的事实，可能已经过期。
@@ -37,18 +37,17 @@ dsh-cross-memory 把会话里值得长期保留的内容（偏好、决定、踩
 - 每条候选记忆必须带一段逐字引文，且引文要能在本次窗口的原文里找到，否则丢弃；落盘前统一做中英文密钥与口令擦除（`sk-…`、`ghp_…`、`AKIA…`、JWT、私钥块、`api_key=…`、`Bearer …`、「密码/口令/授权码是…」等）。
 - 后台模型调用受成本与配额保护：`peakHours` 可把后台调用推到谷时（默认空），`pauseOnQuotaError`（默认开）在限流或配额不足后暂停，冷却从 `quotaCooldownMinutes`（默认 30）起逐次翻倍，上限 `quotaCooldownMaxMinutes`（默认 480）。
 
-## 合并与待裁决
+## 合并、全自动裁决与通用固化
 
 合并是第二遍，处理跨会话的矛盾与碎片：
 
 - 一批记忆交给一个不含任何工具的子代理（预设 `memories-consolidator`），按新版扁平 `SubagentActivationSpec` 发起并在结束时调用 `activation.dispose()`，它只返回严格 JSON 方案；插件自己应用方案，并在应用前留快照，出错的改动可以回滚。部署没有预设注册表时退回一次无工具的普通模型调用。
-- 可以自动执行的是可逆改动：合并重复、收紧措辞、退役从没被读过的条目。可能丢信息的改写与退役进入**待裁决**：人手写、置顶或永久保留的条目，被读到过的退役，丢失正文里文件路径引用或正文不到原来一半的改写，都不会被静默处理。
+- 可以自动执行的是可逆改动：合并重复、收紧措辞、退役从没被读过的条目。可能丢信息的改写与退役（人手写、置顶、永久保留、已固化通用记忆、被读到过的退役、丢失正文里文件路径引用、正文不到原来一半、或冲突双方）不再进入人工待裁决队列，而是统一交由全自动 AI 裁决器判断是否保留全部实质信息；普通争议默认门槛 `autoDecideMinConfidence`（0.7），受保护条目（`hard: true`）要求更严格门槛 `>= 0.9`，未达到门槛或拒审的改动一律保守保留原样。
 - 已在库里的条目不会换作用域，新记忆才由这一遍决定放在 `global` 还是 `project`。
-- 待裁决方案在 `consolidateProposalMaxAgeHours`（默认 72）小时后自动作废；`autoDecide`（默认开）允许 AI 先判断是否丢信息，置信度低于 `autoDecideMinConfidence`（默认 0.7）时仍然留给你。
-- 确认入口有三个，操作同一份 `pending/consolidation.json`：回答内的 `resolve_memory_proposal` 卡片（确认应用 / 拒绝 / 稍后）、设置页「待裁决」逐条处理、`/memories plan|apply|reject`。卡片由模型按 `memory-proposal` 技能在最终回答末尾用 `action-card` 块给出，`details` 只带当前提案的 `label`/`count`/`stagedAt`；点按钮前 Host 会先 reconcile，提案已被 `/memories`、设置页或新的一轮合并处理掉时卡片落 `settled-elsewhere`/`superseded`，不会重复应用。通知泵不再推送待确认积压（本机没有可用的 `osascript` 投递通道），待确认只走上面三个入口。
-- 两条记忆互相矛盾时，子代理把这一对列进冲突报告（保留哪条、丢弃哪条），而不是悄悄挑一个。
+- 通用记忆自动固化与定期审阅（`solidifyEnabled`）：每日扫一次满足 `solidifyMinUses`（默认 5）与 `solidifyMinAgeDays`（默认 7）的 `global` 候选，上限 `solidifyMaxEntries`（默认 60），由 AI 挑选跨项目通用的工作原则与踩坑护栏标为 `solidified: true`（受保护免于年龄/上限归档）；被拒绝固化或审阅降级（`demote`）的条目进入 30 天冷却期（`solidify:rejected` / `reviewedAt`），避免挤占后续候选名额；已固化条目每 `solidifyReviewIntervalDays`（默认 14 天）由 AI 复核 `keep` / `demote` / `retire`。
+- 两条记忆互相矛盾时，子代理把这一对列进冲突报告（保留哪条、丢弃哪条），交由 AI 裁决器从严核验后决定是否应用。
 - 合并会维护画像（自动去除同段重复或近义条目，`persona/human.lock` 存在时跳过）；同时传入已有技能草稿名称避免重名，重复流程提成技能草稿（每轮最多 2 个）落在 `memories/skills/<name>/SKILL.md`，`/memories promote` 才复制到 `$DSH_HOME/skills/<name>/SKILL.md`；已晋升的文件比草稿新时，重复晋升会被拒绝。合并失败时堆栈前 6 帧按 `warn` 级落盘。
-- 提醒门控（`noticeGate`）与每周反思（`reflectionEnabled`）的 `resolveLlmRoute` 在 `extractProvider` / `extractModel` 为空串时自动回落到当前会话路由，并检查 `assembler.finish.kind` 透出真实错误（输出上限分别为 `2048` 与 `4096` token）；门控另带 6 小时同候选集冷却（`noticeGate:lastAt` / `noticeGate:lastFingerprint`）。
+- 提醒门控（`noticeGate`）与每周反思（`reflectionEnabled`）的 `resolveLlmRoute` 在 `extractProvider` / `extractModel` 为空串时自动回落到当前会话路由，并检查 `assembler.finish.kind` 透出真实错误（输出上限分别为 `2048` 与 `8192` token）；门控另带 6 小时同候选集冷却（`noticeGate:lastAt` / `noticeGate:lastFingerprint`）。
 
 ## 保留与归档
 
@@ -65,13 +64,13 @@ dsh-cross-memory 把会话里值得长期保留的内容（偏好、决定、踩
 - 插件日志默认在 `$DSH_HOME/logs/dsh-cross-memory.log`，单文件到 2 MB 轮转一代，旧文件改名为 `<path>.1`，只保留这一代。`npm run report` 只读地汇总日志与 `state.db`。
 - 记忆库本身是 Git 工作副本：写入只做本地提交（`syncDebounceSeconds` 默认 2 秒合并一批），拉取与推送在后台定时进行（`syncClock` 默认 `12:05,18:05`，留空回退到 `syncIntervalMinutes` 默认 10 分钟，`0` 关闭定时器）。同步路径里的任何失败都不会让一次记忆写入失败，也不会把仓库留在 rebase 中间。
 - 记忆库根目录的 `.gitignore` 固定忽略每台机器自己的状态：`state.db`、`state.db-shm`、`state.db-wal`、`index.json`、各级 `**/index.json`、`**/project.json`、`pending/`、`*.log`、`.DS_Store`。
-- 冲突处理：能安全合并的自动合并；可能丢信息的进入**待裁决**；没有可用模型路由时按 `updated` 时间取新版，旧文本留在 Git 历史里。归档条目的冲突按更新时间取新版，不进待裁决。
+- 冲突处理：能安全合并的自动合并；可能丢信息的交由全自动 AI 裁决器把关；没有可用模型路由时按 `updated` 时间取新版，旧文本留在 Git 历史里。归档条目的冲突按更新时间取新版。
 - 两份 JSON 台账是两台机器共同追加的，分叉时不再中止同步：`loops.json` 按 id 取最终态、`notices.json` 按 id 取生命周期更靠后的副本，并将 `lastDigestAt` 取较晚值；曾被提交进冲突标记的文件也会按两个分支分别解析后合并（0.2.15）。
 
 ## 浏览器接口与设置页
 
-- 插件通过 Typert 向浏览器暴露 `memories` 命名空间，共 10 个方法：`overview`、`list`、`add`、`forget`、`promoteSkill`、`discardSkill`、`persona`、`savePersona`、`disputes`、`resolveDispute`。
-- 设置页「记忆」有四个标签：记忆、画像、配置、待裁决；同一个配置卡也出现在插件页该包下。
+- 插件通过 Typert 向浏览器暴露 `memories` 命名空间，共 8 个方法：`overview`、`list`、`add`、`forget`、`promoteSkill`、`discardSkill`、`persona`、`savePersona`。
+- 设置页「记忆」有三个标签：记忆、画像、配置；同一个配置卡也出现在插件页该包下。
 - 没有网关的部署（headless、tui）只是没有这张页面，模型工具、`/memories` 命令与自动维护照常工作。
 
 ## 注意与限制

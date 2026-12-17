@@ -16,7 +16,7 @@ import test from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
 import { normalizeSettings } from '../config.js'
 import { renderRecall } from '../render.js'
-import { collectExcerpts, readTranscript, selectExcerpts, windowAroundQuote } from '../raw-recall.js'
+import { clearRawRecallCache, collectExcerpts, collectRagExcerpts, readTranscript, selectExcerpts, windowAroundQuote } from '../raw-recall.js'
 import { MemoriesRuntime } from '../index.js'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session } from '@deepseek-ai/dsh-session'
@@ -198,4 +198,45 @@ test('an on-demand recall carries original excerpts when rawRecall is on', async
   assert.match(text, /session-raw-int/u, 'each excerpt names its source session')
   assert.match(text, /var\/log\/deploy\/app\.log/u)
   assert.match(text, /出问题先看这个文件/u, 'the excerpt is the exact source sentence')
+})
+
+test('collectRagExcerpts caches >128 sessions without LRU thrashing and refreshes modified logs', async (t) => {
+  if (!zstdAvailable()) return
+  clearRawRecallCache()
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-rag-cache-'))
+  t.after(() => {
+    clearRawRecallCache()
+    return rm(dir, { recursive: true, force: true })
+  })
+  const totalSessions = 140
+  for (let i = 0; i < totalSessions; i += 1) {
+    const sid = `session-${String(i).padStart(3, '0')}`
+    const logDir = join(dir, sid)
+    await mkdir(logDir, { recursive: true })
+    const logText = [
+      line({ type: 'session', seq: 1, id: sid, cwd: '/tmp/work', delegationDepth: 0 }),
+      line({ type: 'user/message', seq: 2, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `第 ${i} 号会话的问题：如何排查部署服务？` }] } }),
+      line({ type: 'assistant/message', seq: 3, data: { message: { role: 'assistant', content: [{ type: 'text', text: i === 5 ? '专属暗号 zxqv_unique_marker_140 在这里。' : `第 ${i} 号会话的标准回复，请检查常规配置。` }] } } }),
+    ].join('')
+    await writeFile(join(logDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(logText, 'utf8')))
+  }
+  const first = await collectRagExcerpts(dir, 'zxqv_unique_marker_140 排查', { maxSessions: 0, maxExcerpts: 3 })
+  assert.equal(first.length, 1)
+  assert.equal(first[0]?.sessionId, '005')
+
+  const second = await collectRagExcerpts(dir, 'zxqv_unique_marker_140 排查', { maxSessions: 0, maxExcerpts: 3 })
+  assert.equal(second.length, 1)
+  assert.equal(second[0]?.sessionId, '005')
+
+  // Modify one session log and confirm cache invalidation picks up the new marker.
+  const updatedLog = [
+    line({ type: 'session', seq: 1, id: 'session-010', cwd: '/tmp/work', delegationDepth: 0 }),
+    line({ type: 'user/message', seq: 2, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '更新后的查询问题是什么？' }] } }),
+    line({ type: 'assistant/message', seq: 3, data: { message: { role: 'assistant', content: [{ type: 'text', text: '新写入的暗号 zxqv_updated_marker_999 已经生效。' }] } } }),
+  ].join('')
+  await new Promise((r) => setTimeout(r, 20))
+  await writeFile(join(dir, 'session-010', 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(updatedLog, 'utf8')))
+  const third = await collectRagExcerpts(dir, 'zxqv_updated_marker_999 查询', { maxSessions: 0, maxExcerpts: 3 })
+  assert.equal(third.length, 1)
+  assert.equal(third[0]?.sessionId, '010')
 })

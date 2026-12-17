@@ -51,8 +51,8 @@ import { listReflections, previousInsights, reflectionDue, runReflection, writeR
 import type { GateCandidate } from './gate.js'
 import { parseTimeRange } from './time.js'
 import { isSubstantiveTurn } from './query.js'
-import { INDEX_OPEN, MEMORY_CLOSE, MEMORY_OPEN, RECALL_OPEN, rankForSummary, renderEntry, renderHit, renderMemoryIndex, renderMemorySummaryResult, renderOpenLoops, renderRecall, renderScopeListing, selectForSummary } from './render.js'
-import { createBm25Index } from './bm25.js'
+import { INDEX_OPEN, MEMORY_CLOSE, MEMORY_OPEN, RECALL_OPEN, rankForSummary, renderEntry, renderHit, renderMemoryIndex, renderMemorySummaryResult, renderOpenLoops, renderRecallResult, renderScopeListing, selectForSummary } from './render.js'
+import { bm25EntryKey, createBm25Index } from './bm25.js'
 import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, denseScores, denseTopK, isLoopbackUrl, probeDense, rrf, startLocalOllama, warmEmbeddings } from './dense.js'
 import type { SummaryScope } from './render.js'
 import { findProjectRoot, isWithin } from './workspace.js'
@@ -65,9 +65,9 @@ import type { ExtractionRoute, KnownTitleCandidate } from './extract.js'
 import { decodeSessionLogAsync, findSessionLogs, parseSessionLog, planWindows, zstdAvailable } from './backfill.js'
 import type { BackfillLog, BackfillWindow } from './backfill.js'
 import { backgroundDelayMs, cappedBackoffMs, extractionDelayMs, formatDelay, parsePeakHours, peakDelayMs } from './schedule.js'
-import { CONSOLIDATE_PRESET_ID, adjudicateDisputes, adjudicateDisputesDirect, applyPlan, applyVerdicts, classifyPlan, clearPendingPlan, conflictDisputes, denyToolsFor, pinExistingScopes, runConsolidation, runConsolidationDirect, selectForConsolidation } from './consolidate.js'
+import { CONSOLIDATE_PRESET_ID, HARD_DISPUTE_MIN_CONFIDENCE, adjudicateDisputes, adjudicateDisputesDirect, applyPlan, applyVerdicts, classifyPlan, clearPendingPlan, conflictDisputes, denyToolsFor, pinExistingScopes, runConsolidation, runConsolidationDirect, selectForConsolidation } from './consolidate.js'
 import type { ConsolidateRequest, ConsolidationDispute, DisputeVerdict } from './consolidate.js'
-import { SOLIDIFY_CHECK_INTERVAL_MS, runSolidifyPromote, runSolidifyReview, selectSolidifiedForReview, selectSolidifyCandidates } from './solidify.js'
+import { SOLIDIFY_CHECK_INTERVAL_MS, SOLIDIFY_REJECT_COOLDOWN_DAYS, runSolidifyPromote, runSolidifyReview, selectSolidifiedForReview, selectSolidifyCandidates } from './solidify.js'
 import { discardDraft, listDrafts, promote, writeDraft } from './skills.js'
 import type { ConsolidationPlan, ConsolidationTarget, SubagentSeam } from './consolidate.js'
 import { MEMORY_KINDS, MEMORY_SOURCE_KIND } from './types.js'
@@ -967,12 +967,12 @@ export class MemoriesRuntime {
     // is taken without reference to the other. The merged ranking's first
     // twelve entries measured 96% topic-relevant on 20 real sessions, against
     // 67% for the per-scope rendering of the same store.
-    const stateOf = new Map<string, ScopeState>()
-    for (const state of ordered) for (const entry of state.entries) stateOf.set(entry.id, state)
+    const stateOf = new Map<MemoryEntry, ScopeState>()
+    for (const state of ordered) for (const entry of state.entries) stateOf.set(entry, state)
     const merged = rankForSummary(ordered.flatMap((state) => state.entries), Date.now(), query)
     const rankedByState = new Map<ScopeState, MemoryEntry[]>()
     for (const entry of merged) {
-      const state = stateOf.get(entry.id)
+      const state = stateOf.get(entry)
       if (state === undefined) continue
       const list = rankedByState.get(state)
       if (list === undefined) rankedByState.set(state, [entry])
@@ -1449,7 +1449,7 @@ export class MemoriesRuntime {
       || left.entry.title.localeCompare(right.entry.title)
     // One BM25 index over every entry the turn can see, so a global and a
     // project entry are ranked on the same document frequencies.
-    const bm25Scores = this.bm25For(states).score(query)
+    const bm25Scores = this.bm25For(states).scoreEntries(query)
     // Deduplicate across global and project scopes by id (project wins) so an
     // entry present in both scopes never double-scores in RRF or gets injected twice.
     const orderedStates = [...states].sort((left, right) => (left.scope === 'project' ? 0 : 1) - (right.scope === 'project' ? 0 : 1))
@@ -1479,26 +1479,11 @@ export class MemoriesRuntime {
           continue
         }
         seenEligible.add(entry.id)
-        eligible.push({ entry, ...why, bm25: bm25Scores.get(entry.id) ?? 0 })
+        eligible.push({ entry, ...why, bm25: bm25Scores.get(bm25EntryKey(entry)) ?? 0 })
       }
     }
     if (eligible.length === 0) {
-      // Nothing in the store answers this turn. The raw channel still can: the
-      // fact the extraction dropped is in the transcript, not in the store.
-      if (ragExcerpts.length > 0) {
-        const text = renderRecall([], this.settings.recallMaxBytes + this.settings.ragRecallBytes, [], ragExcerpts)
-        if (text !== undefined) {
-          this.recallCounts.set(session, used + 1)
-          this.lastRagTurn.set(session, latestTurn.key)
-          this.log.info('dsh-cross-memory: session %s recalled no memory, used %d raw excerpt(s) from the full history',
-            session.id, ragExcerpts.length)
-          return createUserMessage({
-            content: [{ type: 'text', text }],
-            source: { kind: MEMORY_SOURCE_KIND, form: 'recall' },
-          })
-        }
-      }
-      // Alias fallback, before the archive is consulted.
+      // Alias fallback, before raw history or archive is consulted.
       //
       // The strict gate asks for two pieces of evidence, and a turn that names a
       // memory by its OTHER name often shares only one: 「monorepo 该怎么配」
@@ -1507,8 +1492,7 @@ export class MemoriesRuntime {
       // gate refuses it. That single hit is real (`keys` exists to hold exactly
       // that name) while a single title or body word is not, which is why this
       // pass scores only `keys` and `appliesTo` and only runs after the strict
-      // gate found nothing. Live aliases beat a retired entry, so this runs
-      // before {@link archivedFor}.
+      // gate found nothing. Live aliases beat raw transcripts and retired entries.
       const seenAlias = new Set<string>()
       const byAlias: Credited[] = []
       // A scaled floor, not the shared one: see {@link ALIAS_FLOOR_SHARE} for the
@@ -1525,32 +1509,30 @@ export class MemoriesRuntime {
           })
           if (why.about) {
             seenAlias.add(entry.id)
-            byAlias.push({ entry, ...why, bm25: bm25Scores.get(entry.id) ?? 0 })
+            byAlias.push({ entry, ...why, bm25: bm25Scores.get(bm25EntryKey(entry)) ?? 0 })
           }
         }
       }
       if (byAlias.length > 0) {
         byAlias.sort(byStrength)
-        const aliasPicked: Credited[] = []
-        // Two at most: this block is a widened gate, not a second recall budget.
-        for (const candidate of byAlias) {
-          if (aliasPicked.length >= Math.min(remaining, 2)) break
-          if (renderRecall([...aliasPicked, candidate].map((item) => item.entry), this.settings.recallMaxBytes) === undefined) break
-          aliasPicked.push(candidate)
-        }
-        const rendered = aliasPicked.length === 0
+        const aliasCandidates = byAlias.slice(0, Math.min(remaining, 2)).map((item) => item.entry)
+        const aliasFit = renderRecallResult(aliasCandidates, this.settings.recallMaxBytes)
+        const fittedAliases = aliasFit?.listed ?? []
+        const aliasBudget = this.settings.recallMaxBytes + (ragExcerpts.length > 0 ? this.settings.ragRecallBytes : 0)
+        const rendered = fittedAliases.length === 0
           ? undefined
-          : renderRecall(aliasPicked.map((item) => item.entry), this.settings.recallMaxBytes)
-        if (rendered !== undefined) {
+          : renderRecallResult(fittedAliases, aliasBudget, [], ragExcerpts)
+        if (rendered !== undefined && rendered.listed.length > 0) {
           // The block says how these matched. A reader who does not know the
           // match was on an alias will treat a one-word hit as a strong one.
-          const text = rendered.replace(RECALL_OPEN,
-            `${RECALL_OPEN}\n以下 ${aliasPicked.length} 条按别名（keys/appliesTo）匹配，只与当前提问共享一个词，请按背景参考对待：`)
-          this.recallCounts.set(session, used + aliasPicked.length)
-          await this.markSurfaced(session, aliasPicked.map((item) => item.entry))
-          this.recordInjection(session, aliasPicked.map((item) => item.entry.id))
+          const text = rendered.text.replace(RECALL_OPEN,
+            `${RECALL_OPEN}\n以下 ${rendered.listed.length} 条按别名（keys/appliesTo）匹配，只与当前提问共享一个词，请按背景参考对待：`)
+          this.recallCounts.set(session, used + rendered.listed.length)
+          if (rendered.excerpts.length > 0) this.lastRagTurn.set(session, latestTurn.key)
+          await this.markSurfaced(session, rendered.listed)
+          this.recordInjection(session, rendered.listed.map((entry) => entry.id))
           this.log.info('dsh-cross-memory: session %s recalled %s by alias only (single shared term, keys/appliesTo)',
-            session.id, aliasPicked.map((item) => item.entry.id).join(', '))
+            session.id, rendered.listed.map((entry) => entry.id).join(', '))
           return createUserMessage({
             content: [{ type: 'text', text }],
             source: { kind: MEMORY_SOURCE_KIND, form: 'recall' },
@@ -1572,24 +1554,26 @@ export class MemoriesRuntime {
           limit: Math.min(remaining, 2),
         })
         if (semanticHits.length > 0) {
-          const picked: MemoryEntry[] = []
-          for (const hit of semanticHits) {
-            if (renderRecall([...picked, hit.entry], this.settings.recallMaxBytes) === undefined) break
-            picked.push(hit.entry)
-          }
-          const rendered = picked.length === 0 ? undefined : renderRecall(picked, this.settings.recallMaxBytes)
-          if (rendered !== undefined) {
-            const text = rendered.replace(
+          const semanticCandidates = semanticHits.slice(0, Math.min(remaining, 2)).map((hit) => hit.entry)
+          const denseFit = renderRecallResult(semanticCandidates, this.settings.recallMaxBytes)
+          const fittedSemantic = denseFit?.listed ?? []
+          const denseBudget = this.settings.recallMaxBytes + (ragExcerpts.length > 0 ? this.settings.ragRecallBytes : 0)
+          const rendered = fittedSemantic.length === 0
+            ? undefined
+            : renderRecallResult(fittedSemantic, denseBudget, [], ragExcerpts)
+          if (rendered !== undefined && rendered.listed.length > 0) {
+            const text = rendered.text.replace(
               RECALL_OPEN,
-              `${RECALL_OPEN}\n以下 ${picked.length} 条按语义向量召回（与当前提问无直接词面重合），请结合上下文参考：`,
+              `${RECALL_OPEN}\n以下 ${rendered.listed.length} 条按语义向量召回（与当前提问无直接词面重合），请结合上下文参考：`,
             )
-            this.recallCounts.set(session, used + picked.length)
-            await this.markSurfaced(session, picked)
-            this.recordInjection(session, picked.map((entry) => entry.id))
+            this.recallCounts.set(session, used + rendered.listed.length)
+            if (rendered.excerpts.length > 0) this.lastRagTurn.set(session, latestTurn.key)
+            await this.markSurfaced(session, rendered.listed)
+            this.recordInjection(session, rendered.listed.map((entry) => entry.id))
             this.log.info(
               'dsh-cross-memory: session %s recalled %s by dense semantic fallback (top cosine %s)',
               session.id,
-              picked.map((entry) => entry.id).join(', '),
+              rendered.listed.map((entry) => entry.id).join(', '),
               semanticHits[0]!.similarity.toFixed(3),
             )
             return createUserMessage({
@@ -1599,20 +1583,35 @@ export class MemoriesRuntime {
           }
         }
       }
-      // Nothing live answers this turn. An entry retired by the cap, folded by a
-      // rewrite or aged out can still hold the answer, and "we used to say this"
-      // costs one line where silence is a miss the reader never learns about.
+      // Nothing in the live memory channels answered this turn. The raw channel still can:
+      // the fact the extraction dropped is in the transcript, not in the store.
+      if (ragExcerpts.length > 0) {
+        const rendered = renderRecallResult([], this.settings.recallMaxBytes + this.settings.ragRecallBytes, [], ragExcerpts)
+        if (rendered !== undefined && rendered.excerpts.length > 0) {
+          this.recallCounts.set(session, used + 1)
+          this.lastRagTurn.set(session, latestTurn.key)
+          this.log.info('dsh-cross-memory: session %s recalled no memory, used %d raw excerpt(s) from the full history',
+            session.id, rendered.excerpts.length)
+          return createUserMessage({
+            content: [{ type: 'text', text: rendered.text }],
+            source: { kind: MEMORY_SOURCE_KIND, form: 'recall' },
+          })
+        }
+      }
+      // Nothing live or in transcripts answers this turn. An entry retired by the
+      // cap, folded by a rewrite or aged out can still hold the answer, and
+      // "we used to say this" costs one line where silence is a miss.
       const retired = await this.archivedFor(session, states, query, hub)
       if (retired.length > 0) {
-        const text = renderRecall([], this.settings.recallMaxBytes, retired)
-        if (text !== undefined) {
-          for (const entry of retired) seen.add(entry.id)
-          this.recallCounts.set(session, used + retired.length)
-          this.recordInjection(session, retired.map((entry) => entry.id))
+        const rendered = renderRecallResult([], this.settings.recallMaxBytes, retired)
+        if (rendered !== undefined && rendered.archived.length > 0) {
+          for (const entry of rendered.archived) seen.add(entry.id)
+          this.recallCounts.set(session, used + rendered.archived.length)
+          this.recordInjection(session, rendered.archived.map((entry) => entry.id))
           this.log.info('dsh-cross-memory: session %s recalled %s from the archive (nothing live matched)',
-            session.id, retired.map((entry) => entry.id).join(', '))
+            session.id, rendered.archived.map((entry) => entry.id).join(', '))
           return createUserMessage({
-            content: [{ type: 'text', text }],
+            content: [{ type: 'text', text: rendered.text }],
             source: { kind: MEMORY_SOURCE_KIND, form: 'recall' },
           })
         }
@@ -1695,28 +1694,29 @@ export class MemoriesRuntime {
     eligible.push(...relatedCandidates)
     /** Which of the candidates arrived over a hop, and from which seed, for the log line below. */
     const relatedVia = new Map(related.map((hit) => [hit.entry.id, hit.via ?? '']))
-    const picked: Credited[] = []
-    for (const candidate of eligible) {
-      if (picked.length >= remaining) break
-      // `renderRecall` is the budget's authority: if one more entry would not fit,
-      // it returns `undefined` and the block keeps the entries already chosen.
-      if (renderRecall([...picked, candidate].map((item) => item.entry), this.settings.recallMaxBytes) === undefined) break
-      picked.push(candidate)
-    }
+    const candidateEntries = eligible.slice(0, remaining).map((item) => item.entry)
+    const liveFit = renderRecallResult(candidateEntries, this.settings.recallMaxBytes)
+    const byEntry = new Map(eligible.map((item) => [item.entry, item]))
+    let picked = (liveFit?.listed ?? []).map((entry) => byEntry.get(entry)).filter((item): item is Credited => item !== undefined)
     if (picked.length === 0 && ragExcerpts.length === 0) return undefined
     // The second retrieval channel: original turns from the sessions these
     // memories came from, so a detail the extraction dropped can still be read.
     // Off by default (privacy: prose from other sessions), bounded separately.
-    const excerpts = this.settings.rawRecall && this.settings.rawRecallBytes > 0
+    const excerpts = this.settings.rawRecall && this.settings.rawRecallBytes > 0 && picked.length > 0
       ? await this.rawExcerpts(picked.map((item) => item.entry), query)
       : []
     // The raw half has its own budget: the memory half's `recallMaxBytes` is
     // spent on memories, and sharing it would drop every excerpt whenever a
     // conversation recalls several entries — measured, the excerpts were cut in
     // exactly the turns that needed them.
-    const recallBudget = this.settings.recallMaxBytes + (ragExcerpts.length > 0 ? this.settings.ragRecallBytes : 0)
-    const text = renderRecall(picked.map((item) => item.entry), recallBudget, [], [...excerpts, ...ragExcerpts])
-    if (text === undefined) return undefined
+    const recallBudget = this.settings.recallMaxBytes
+      + (excerpts.length > 0 ? this.settings.rawRecallBytes : 0)
+      + (ragExcerpts.length > 0 ? this.settings.ragRecallBytes : 0)
+    const rendered = renderRecallResult(picked.map((item) => item.entry), recallBudget, [], [...excerpts, ...ragExcerpts])
+    if (rendered === undefined) return undefined
+    picked = rendered.listed.map((entry) => byEntry.get(entry)).filter((item): item is Credited => item !== undefined)
+    if (picked.length === 0 && rendered.excerpts.length === 0) return undefined
+    const text = rendered.text
     // Info, not `decision`: a delta is the rarer half of this path — at most
     // `recallMaxPerConversation` per conversation — and the silence below is the
     // expensive one. This plugin has already paid for a 32-hour background stall
@@ -1743,8 +1743,8 @@ export class MemoriesRuntime {
       top !== undefined ? top.score.toFixed(1) : '0.0',
       extras,
       JSON.stringify((top?.best ?? '').slice(0, 80)))
-    this.recallCounts.set(session, used + Math.max(picked.length, ragExcerpts.length > 0 ? 1 : 0))
-    if (ragExcerpts.length > 0) this.lastRagTurn.set(session, latestTurn.key)
+    this.recallCounts.set(session, used + Math.max(picked.length, rendered.excerpts.length > 0 ? 1 : 0))
+    if (ragExcerpts.length > 0 && rendered.excerpts.length > 0) this.lastRagTurn.set(session, latestTurn.key)
     if (picked.length > 0) {
       await this.markSurfaced(session, picked.map((item) => item.entry))
       this.recordInjection(session, picked.map((item) => item.entry.id))
@@ -1851,16 +1851,10 @@ export class MemoriesRuntime {
     if (fresh.length === 0) return undefined
     fresh.sort((left, right) => right.updatedAt - left.updatedAt
       || left.title.localeCompare(right.title))
-    const picked: MemoryEntry[] = []
-    for (const entry of fresh) {
-      if (picked.length >= DELTA_MAX_ENTRIES) break
-      if (renderRecall([...picked, entry], maxBytes) === undefined) break
-      picked.push(entry)
-    }
-    if (picked.length === 0) return undefined
-    const rendered = renderRecall(picked, maxBytes)
-    if (rendered === undefined) return undefined
-    const text = rendered.replace(RECALL_OPEN,
+    const rendered = renderRecallResult(fresh.slice(0, DELTA_MAX_ENTRIES), maxBytes)
+    if (rendered === undefined || rendered.listed.length === 0) return undefined
+    const picked = rendered.listed
+    const text = rendered.text.replace(RECALL_OPEN,
       `${RECALL_OPEN}\n这 ${picked.length} 条记忆是在本次会话开始之后新增或更新的，只作背景参考：`)
     this.deltaCounts.set(session, used + 1)
     this.recordInjection(session, picked.map((entry) => entry.id))
@@ -3650,10 +3644,28 @@ export class MemoriesRuntime {
     const globalEntries = await this.store.list('global', undefined, { fresh: true })
     const usageRows = this.state.retentionRows()
     const usageMap = new Map<string, RetentionRow>(usageRows.map((row) => [retentionKey(row.scope, row.id), row]))
+    const cooldownMs = SOLIDIFY_REJECT_COOLDOWN_DAYS * 86_400_000
+    const rejectedAt = new Map<string, number>()
+    const rawRejected = this.state.getMeta('solidify:rejected')
+    if (rawRejected !== undefined) {
+      try {
+        const parsed = JSON.parse(rawRejected) as Record<string, unknown>
+        if (typeof parsed === 'object' && parsed !== null) {
+          for (const [id, at] of Object.entries(parsed)) {
+            if (typeof at === 'number' && Number.isFinite(at) && at > 0 && now - at < cooldownMs) {
+              rejectedAt.set(id, at)
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed metadata; the next write refreshes it cleanly.
+      }
+    }
     const candidates = selectSolidifyCandidates(globalEntries, usageRows, {
       minUses: this.settings.solidifyMinUses,
       minAgeDays: this.settings.solidifyMinAgeDays,
       maxEntries: this.settings.solidifyMaxEntries,
+      rejectedAt,
       now,
     })
     const dueReview = selectSolidifiedForReview(globalEntries, {
@@ -3673,6 +3685,7 @@ export class MemoriesRuntime {
     this.state.putMeta('solidify:lastAttemptAt', String(now))
     const routeOverride = consolidationRouteOf(this.settings)
     let promoted = 0
+    let rejected = 0
     let kept = 0
     let demoted = 0
     let retired = 0
@@ -3696,10 +3709,19 @@ export class MemoriesRuntime {
         this.log.warn('dsh-cross-memory: solidify promotion skipped (%s): %s', outcome.skipped, outcome.reason)
       } else {
         const byId = new Map(candidates.map((entry) => [entry.id, entry]))
+        let rejectedChanged = false
         for (const decision of outcome.decisions) {
-          if (!decision.solidify) continue
+          if (!decision.solidify) {
+            if (byId.has(decision.id)) {
+              rejectedAt.set(decision.id, now)
+              rejected += 1
+              rejectedChanged = true
+            }
+            continue
+          }
           const entry = byId.get(decision.id)
           if (entry === undefined) continue
+          if (rejectedAt.delete(decision.id)) rejectedChanged = true
           await this.store.upsert(
             {
               scope: 'global',
@@ -3721,6 +3743,9 @@ export class MemoriesRuntime {
           )
           promoted += 1
           this.log.info('dsh-cross-memory: solidified global/%s (%s)', entry.id, decision.reason || 'universal rule')
+        }
+        if (rejectedChanged || rawRejected !== undefined) {
+          this.state.putMeta('solidify:rejected', JSON.stringify(Object.fromEntries(rejectedAt)))
         }
       }
     }
@@ -3800,7 +3825,7 @@ export class MemoriesRuntime {
 
     if (!failed) this.state.putMeta('solidify:lastAt', String(now))
     if (promoted + kept + demoted + retired > 0) this.markStoreChanged()
-    const summary = `Solidify pass: ${promoted} solidified, ${kept} kept, ${demoted} demoted, ${retired} retired (${candidates.length} candidate(s), ${dueReview.length} due for review).`
+    const summary = `Solidify pass: ${promoted} solidified, ${rejected} deferred, ${kept} kept, ${demoted} demoted, ${retired} retired (${candidates.length} candidate(s), ${dueReview.length} due for review).`
     this.log.info('dsh-cross-memory: %s', summary)
     return summary
   }
@@ -3992,13 +4017,15 @@ export class MemoriesRuntime {
       this.log.decision('dsh-cross-memory: auto-decide has no subagent seam or LLM runtime; %d dispute(s) conservatively kept unchanged', flagged.length)
     }
 
-    applyVerdicts(safe, plan, flagged, verdicts, this.settings.autoDecideMinConfidence)
+    const hardFloor = Math.max(this.settings.autoDecideMinConfidence, HARD_DISPUTE_MIN_CONFIDENCE)
+    applyVerdicts(safe, plan, flagged, verdicts, this.settings.autoDecideMinConfidence, hardFloor)
     const byId = new Map(verdicts.map((verdict) => [verdict.id, verdict]))
     let accepted = 0
     let rejected = 0
     for (const dispute of flagged) {
       const verdict = byId.get(dispute.id)
-      if (verdict !== undefined && verdict.accept && verdict.confidence >= this.settings.autoDecideMinConfidence) {
+      const floor = dispute.hard === true ? hardFloor : this.settings.autoDecideMinConfidence
+      if (verdict !== undefined && verdict.accept && verdict.confidence >= floor) {
         accepted += 1
         this.log.info('dsh-cross-memory: auto-decide accepted %s/%s (confidence %s): %s',
           dispute.scope, dispute.id, verdict.confidence.toFixed(2), verdict.reason)
@@ -4008,7 +4035,7 @@ export class MemoriesRuntime {
           this.log.info('dsh-cross-memory: auto-decide rejected %s/%s (no verdict; kept original)', dispute.scope, dispute.id)
         } else if (verdict.accept) {
           this.log.info('dsh-cross-memory: auto-decide rejected %s/%s (confidence %s < %s; kept original): %s',
-            dispute.scope, dispute.id, verdict.confidence.toFixed(2), this.settings.autoDecideMinConfidence.toFixed(2), verdict.reason)
+            dispute.scope, dispute.id, verdict.confidence.toFixed(2), floor.toFixed(2), verdict.reason)
         } else {
           this.log.info('dsh-cross-memory: auto-decide rejected %s/%s (confidence %s): %s',
             dispute.scope, dispute.id, verdict.confidence.toFixed(2), verdict.reason)

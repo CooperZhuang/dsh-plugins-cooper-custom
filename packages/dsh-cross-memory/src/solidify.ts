@@ -23,6 +23,7 @@ export const SOLIDIFY_DEFAULT_REVIEW_INTERVAL_DAYS = 14
 export const SOLIDIFY_DEFAULT_MAX_ENTRIES = 60
 export const SOLIDIFY_MAX_CANDIDATES_PER_PASS = 20
 export const SOLIDIFY_MAX_REVIEW_PER_PASS = 20
+export const SOLIDIFY_REJECT_COOLDOWN_DAYS = 30
 export const SOLIDIFY_MAX_OUTPUT_TOKENS = 4_096
 export const SOLIDIFY_CHECK_INTERVAL_MS = 24 * 3_600_000
 
@@ -39,6 +40,8 @@ export interface SolidifySelectOptions {
   readonly minAgeDays: number
   readonly maxEntries: number
   readonly maxPerPass?: number
+  readonly rejectCooldownDays?: number
+  readonly rejectedAt?: ReadonlyMap<string, number>
   readonly now: number
 }
 
@@ -142,12 +145,18 @@ export function selectSolidifyCandidates(
 
   const usageMap = new Map(usageRows.map((row) => [retentionKey(row.scope, row.id), row]))
   const minAgeMs = Math.max(0, options.minAgeDays) * 86_400_000
+  const cooldownMs = Math.max(0, options.rejectCooldownDays ?? SOLIDIFY_REJECT_COOLDOWN_DAYS) * 86_400_000
   const maxPerPass = Math.min(options.maxPerPass ?? SOLIDIFY_MAX_CANDIDATES_PER_PASS, remainingCapacity)
 
   return globalEntries
     .filter((entry) => {
       if (entry.solidified === true || entry.pinned === true || entry.permanent === true) return false
       if (entry.durability === 'snapshot') return false
+      if (cooldownMs > 0) {
+        if (entry.reviewedAt !== undefined && entry.reviewedAt > 0 && options.now - entry.reviewedAt < cooldownMs) return false
+        const lastRejected = options.rejectedAt?.get(entry.id) ?? 0
+        if (lastRejected > 0 && options.now - lastRejected < cooldownMs) return false
+      }
       if (effectiveUses(entry, usageMap) < options.minUses) return false
       return options.now - entry.createdAt >= minAgeMs
     })

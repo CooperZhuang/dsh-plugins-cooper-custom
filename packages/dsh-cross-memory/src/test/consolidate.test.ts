@@ -765,3 +765,100 @@ test('adjudicateDisputesDirect works as tool-free fallback and downgrades reason
   assert.equal(verdicts[0]?.accept, true)
   assert.equal(seenOptions[0]?.reasoningEffort, 'low')
 })
+
+test('applyPlan preserves kind, durability, and asOf on upserts and rollback', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-consolidate-fields-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const store = new MemoryStore(dir)
+  const existing = (await store.upsert({
+    scope: 'global',
+    kind: 'procedure',
+    title: 'Existing procedure',
+    body: 'Step 1 then step 2.',
+    tags: ['proc'],
+    appliesTo: 'releasing packages',
+    durability: 'snapshot',
+    asOf: 1_700_000_000_000,
+  }, undefined, 'tool')).entry
+
+  const target = {
+    upsert: (draft: Parameters<MemoryStore['upsert']>[0], projectRoot: string | undefined, source: Parameters<MemoryStore['upsert']>[2], keepId?: string) =>
+      store.upsert(draft, projectRoot, source, Date.now(), keepId),
+    archive: (scope: Parameters<MemoryStore['archive']>[0], projectRoot: string | undefined, id: string) =>
+      store.archive(scope, projectRoot, id, Date.now(), 'consolidation'),
+    restore: (scope: Parameters<MemoryStore['restore']>[0], projectRoot: string | undefined, id: string) =>
+      store.restore(scope, projectRoot, id),
+  }
+
+  await applyPlan(
+    {
+      upserts: [
+        {
+          id: null,
+          scope: 'global',
+          kind: 'failure',
+          title: 'New failure note',
+          body: 'Do not run old script.',
+          tags: ['trap'],
+          durability: 'snapshot',
+          asOf: 1_750_000_000_000,
+        },
+        {
+          id: existing.id,
+          scope: 'global',
+          kind: 'knowledge',
+          title: existing.title,
+          body: 'Updated knowledge body.',
+          tags: ['proc'],
+          durability: 'snapshot',
+          asOf: 1_760_000_000_000,
+        },
+      ],
+      retire: [],
+      skills: [],
+      notes: 'preserved kind and snapshot fields',
+    },
+    target,
+    undefined,
+    { entries: [existing] },
+  )
+
+  const created = await store.read('global', undefined, 'new-failure-note')
+  assert.equal(created?.kind, 'failure')
+  assert.equal(created?.durability, 'snapshot')
+  assert.equal(created?.asOf, 1_750_000_000_000)
+
+  const updated = await store.read('global', undefined, existing.id)
+  assert.equal(updated?.kind, 'knowledge')
+  assert.equal(updated?.asOf, 1_760_000_000_000)
+
+  // Now verify rollback restores all fields (kind, appliesTo, durability, asOf) when a later step fails.
+  const snapshotBeforeFail = [updated!]
+  await assert.rejects(() => applyPlan(
+    {
+      upserts: [{
+        id: existing.id,
+        scope: 'global',
+        kind: 'fact',
+        title: existing.title,
+        body: 'Should roll back.',
+        tags: [],
+      }],
+      retire: ['boom'],
+      skills: [],
+      notes: 'force rollback',
+    },
+    {
+      ...target,
+      archive: async () => { throw new Error('disk full') },
+    },
+    undefined,
+    { entries: snapshotBeforeFail },
+  ))
+  const rolledBack = await store.read('global', undefined, existing.id)
+  assert.equal(rolledBack?.kind, 'knowledge')
+  assert.equal(rolledBack?.appliesTo, 'releasing packages')
+  assert.equal(rolledBack?.durability, 'snapshot')
+  assert.equal(rolledBack?.asOf, 1_760_000_000_000)
+  assert.equal(rolledBack?.body, 'Updated knowledge body.')
+})

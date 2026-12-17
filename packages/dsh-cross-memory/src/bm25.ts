@@ -40,9 +40,15 @@ export const BM25_FIELDS = {
   body: 1,
 } as const
 
+/** Composite key distinguishing same-id entries across `global` and `project` scopes. */
+export function bm25EntryKey(entry: Pick<MemoryEntry, 'scope' | 'id'>): string {
+  return `${entry.scope}\u0000${entry.id}`
+}
+
 /** One document's term frequencies and length. */
 interface Doc {
   readonly id: string
+  readonly key: string
   readonly tf: ReadonlyMap<string, number>
   readonly length: number
 }
@@ -57,6 +63,11 @@ export interface Bm25Index {
    * @returns id → score, only entries with a positive score.
    */
   score(query: string): Map<string, number>
+  /**
+   * Score every entry against one query keyed by `${scope}\0${id}` so
+   * identically named entries in different scopes never collide.
+   */
+  scoreEntries(query: string): Map<string, number>
 }
 
 /** Cache of built indexes, keyed by the exact array they were built from. */
@@ -85,30 +96,43 @@ export function createBm25Index(entries: readonly MemoryEntry[]): Bm25Index {
     const terms = tokenize(documentText(entry))
     const tf = new Map<string, number>()
     for (const term of terms) tf.set(term, (tf.get(term) ?? 0) + 1)
-    return { id: entry.id, tf, length: terms.length }
+    return { id: entry.id, key: bm25EntryKey(entry), tf, length: terms.length }
   })
   const df = new Map<string, number>()
   for (const doc of docs) for (const term of doc.tf.keys()) df.set(term, (df.get(term) ?? 0) + 1)
   const averageLength = docs.reduce((sum, doc) => sum + doc.length, 0) / Math.max(1, docs.length)
   const total = docs.length
+  const scoreEntries = (query: string): Map<string, number> => {
+    const terms = [...new Set(tokenize(query))]
+    const scores = new Map<string, number>()
+    if (terms.length === 0 || total === 0) return scores
+    for (const doc of docs) {
+      let score = 0
+      for (const term of terms) {
+        const frequency = doc.tf.get(term)
+        if (frequency === undefined) continue
+        const documentFrequency = df.get(term) ?? 0
+        const idf = Math.log(1 + (total - documentFrequency + 0.5) / (documentFrequency + 0.5))
+        score += idf * ((frequency * (BM25_K1 + 1)) / (frequency + BM25_K1 * (1 - BM25_B + (BM25_B * doc.length) / averageLength)))
+      }
+      if (score > 0) scores.set(doc.key, score)
+    }
+    return scores
+  }
   const index: Bm25Index = {
     entries,
+    scoreEntries,
     score(query: string): Map<string, number> {
-      const terms = [...new Set(tokenize(query))]
-      const scores = new Map<string, number>()
-      if (terms.length === 0 || total === 0) return scores
-      for (const doc of docs) {
-        let score = 0
-        for (const term of terms) {
-          const frequency = doc.tf.get(term)
-          if (frequency === undefined) continue
-          const documentFrequency = df.get(term) ?? 0
-          const idf = Math.log(1 + (total - documentFrequency + 0.5) / (documentFrequency + 0.5))
-          score += idf * ((frequency * (BM25_K1 + 1)) / (frequency + BM25_K1 * (1 - BM25_B + (BM25_B * doc.length) / averageLength)))
-        }
-        if (score > 0) scores.set(doc.id, score)
+      const byKey = scoreEntries(query)
+      const byId = new Map<string, number>()
+      for (let idx = 0; idx < docs.length; idx += 1) {
+        const doc = docs[idx]!
+        const val = byKey.get(doc.key)
+        if (val === undefined) continue
+        const prev = byId.get(doc.id)
+        if (prev === undefined || val > prev) byId.set(doc.id, val)
       }
-      return scores
+      return byId
     },
   }
   indexCache.set(entries, index)
@@ -127,9 +151,9 @@ export function createBm25Index(entries: readonly MemoryEntry[]): Bm25Index {
  */
 export function bm25Rank(entries: readonly MemoryEntry[], query: string): MemoryEntry[] {
   if (entries.length === 0 || query.trim().length === 0) return []
-  const scores = createBm25Index(entries).score(query)
+  const scores = createBm25Index(entries).scoreEntries(query)
   if (scores.size === 0) return []
   return entries
-    .filter((entry) => (scores.get(entry.id) ?? 0) > 0)
-    .sort((left, right) => (scores.get(right.id) ?? 0) - (scores.get(left.id) ?? 0))
+    .filter((entry) => (scores.get(bm25EntryKey(entry)) ?? 0) > 0)
+    .sort((left, right) => (scores.get(bm25EntryKey(right)) ?? 0) - (scores.get(bm25EntryKey(left)) ?? 0))
 }

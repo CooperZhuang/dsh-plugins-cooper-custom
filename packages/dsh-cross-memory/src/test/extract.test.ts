@@ -1241,3 +1241,24 @@ test('runExtraction downgrades high session reasoningEffort to low while preserv
   assert.equal(outcome.kind, 'none')
   assert.equal(outcome.route?.reasoningEffort, 'high')
 })
+
+test('parseExtraction keeps distilled body without prepending verbatim quote when voice is user', () => {
+  const parsed = parseExtraction(JSON.stringify({
+    memories: [{
+      scope: 'global',
+      kind: 'preference',
+      title: '记忆记意思不记原话',
+      body: '记录用户意图时优先提炼准确含义，不强制拼接整句原话。',
+      tags: ['memory'],
+      keys: ['记忆'],
+      appliesTo: '写入跨会话记忆时',
+      quote: '这里记住我的话，不一定优先记我的原话，看合适',
+      voice: 'user',
+    }],
+    summary: 'User clarified memory distillation preference.',
+  }), 6, 'sess-voice')
+  assert.equal(parsed.drafts.length, 1)
+  assert.equal(parsed.drafts[0]?.voice, 'user')
+  assert.equal(parsed.drafts[0]?.quote, '这里记住我的话，不一定优先记我的原话，看合适')
+  assert.equal(parsed.drafts[0]?.body, '记录用户意图时优先提炼准确含义，不强制拼接整句原话。')
+})

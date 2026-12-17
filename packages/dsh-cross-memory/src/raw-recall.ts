@@ -191,19 +191,44 @@ export function windowAroundQuote(
 }
 
 /** Cache of parsed transcripts, keyed by sessions dir + session id. */
-const transcriptCache = new Map<string, { at: number; messages: readonly BackfillMessage[] | undefined }>()
+const transcriptCache = new Map<string, { at: number; modifiedAt: number; messages: readonly BackfillMessage[] | undefined }>()
 const CACHE_TTL_MS = 10 * 60_000
-const MAX_TRANSCRIPT_CACHE = 128
+const MAX_TRANSCRIPT_CACHE = 2048
 const INDEX_TTL_MS = 60_000
 const indexCache = new Map<string, { at: number; files: Map<string, { file: string; modifiedAt: number }> }>()
 
-function setTranscriptCache(key: string, entry: { at: number; messages: readonly BackfillMessage[] | undefined }): void {
-  if (transcriptCache.has(key)) transcriptCache.delete(key)
-  transcriptCache.set(key, entry)
-  while (transcriptCache.size > MAX_TRANSCRIPT_CACHE) {
-    const oldest = transcriptCache.keys().next().value
+interface IndexedTurn {
+  readonly sessionId: string
+  readonly seq: number
+  readonly text: string
+  readonly tokenSet: ReadonlySet<string>
+}
+
+interface RagCorpusIndex {
+  readonly signature: string
+  readonly turns: readonly IndexedTurn[]
+  readonly df: ReadonlyMap<string, number>
+  readonly inverted: ReadonlyMap<string, readonly number[]>
+}
+
+const turnCache = new Map<string, { modifiedAt: number; turns: readonly IndexedTurn[] }>()
+const ragCorpusCache = new Map<string, RagCorpusIndex>()
+
+/** Clear all in-memory raw-recall caches (intended for tests). */
+export function clearRawRecallCache(): void {
+  transcriptCache.clear()
+  indexCache.clear()
+  turnCache.clear()
+  ragCorpusCache.clear()
+}
+
+function setBoundedCache<V>(cache: Map<string, V>, key: string, entry: V, maxEntries: number): void {
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, entry)
+  while (cache.size > maxEntries) {
+    const oldest = cache.keys().next().value
     if (oldest === undefined) break
-    transcriptCache.delete(oldest)
+    cache.delete(oldest)
   }
 }
 
@@ -243,18 +268,20 @@ export async function readTranscript(
 ): Promise<readonly BackfillMessage[] | undefined> {
   const key = `${sessionsDir}\0${normalizeSession(sessionId)}`
   const cached = transcriptCache.get(key)
-  if (cached !== undefined && now - cached.at < CACHE_TTL_MS) return cached.messages
   try {
     const log = (await logIndex(sessionsDir, now)).get(normalizeSession(sessionId))
     if (log === undefined) {
-      setTranscriptCache(key, { at: now, messages: undefined })
+      setBoundedCache(transcriptCache, key, { at: now, modifiedAt: -1, messages: undefined }, MAX_TRANSCRIPT_CACHE)
       return undefined
     }
+    if (cached !== undefined && cached.modifiedAt === log.modifiedAt && now - cached.at < CACHE_TTL_MS) {
+      return cached.messages
+    }
     const parsed = await readSessionLog(log.file, log.modifiedAt)
-    setTranscriptCache(key, { at: now, messages: parsed?.messages })
+    setBoundedCache(transcriptCache, key, { at: now, modifiedAt: log.modifiedAt, messages: parsed?.messages }, MAX_TRANSCRIPT_CACHE)
     return parsed?.messages
   } catch {
-    setTranscriptCache(key, { at: now, messages: undefined })
+    setBoundedCache(transcriptCache, key, { at: now, modifiedAt: -1, messages: undefined }, MAX_TRANSCRIPT_CACHE)
     return undefined
   }
 }
@@ -299,6 +326,7 @@ export async function collectRagExcerpts(
   // that holds the answer (measured: the target sat at rank 26 with a cap of 24).
   const maxSessions = limits.maxSessions === 0 ? Number.POSITIVE_INFINITY : (limits.maxSessions ?? 24)
   const excludeSessionId = limits.excludeSessionId
+  const excludedNormalized = excludeSessionId === undefined ? undefined : normalizeSession(excludeSessionId)
   const maxExcerpts = limits.maxExcerpts ?? 4
   const maxChars = limits.maxChars ?? 600
   const maxBytes = limits.maxBytes ?? 2400
@@ -308,28 +336,69 @@ export async function collectRagExcerpts(
   // Newest first: the same score prefers the later conversation, which is the one
   // a follow-up is more likely to continue.
   const ordered = logs.sort((left, right) => right.modifiedAt - left.modifiedAt).slice(0, maxSessions)
-  // Chunk by TURN, not by message: the question that matches a passage is the
-  // one the answer sits under, and a per-message excerpt can only ever return
-  // the question back. The turn is the unit a recall is about.
-  const turns: { sessionId: string; chunk: TurnChunk }[] = []
-  for (const log of ordered) {
-    const sessionId = normalizeSession(basename(dirname(log.file)))
+  const signature = `${ordered.length}:${ordered.map((log) => `${normalizeSession(basename(dirname(log.file)))}:${log.modifiedAt}`).join('|')}`
+  let corpus = ragCorpusCache.get(sessionsDir)
+  if (corpus === undefined || corpus.signature !== signature) {
+    // Chunk by TURN, not by message: the question that matches a passage is the
+    // one the answer sits under, and a per-message excerpt can only ever return
+    // the question back. The turn is the unit a recall is about.
+    const turns: IndexedTurn[] = []
+    for (const log of ordered) {
+      const sessionId = normalizeSession(basename(dirname(log.file)))
+      const tKey = `${sessionsDir}\0${sessionId}`
+      const cachedTurns = turnCache.get(tKey)
+      if (cachedTurns !== undefined && cachedTurns.modifiedAt === log.modifiedAt) {
+        for (const item of cachedTurns.turns) turns.push(item)
+        continue
+      }
+      const parsed = await readSessionLog(log.file, log.modifiedAt).catch(() => undefined)
+      const built: IndexedTurn[] = []
+      if (parsed !== undefined) {
+        setBoundedCache(transcriptCache, tKey, { at: Date.now(), modifiedAt: log.modifiedAt, messages: parsed.messages }, MAX_TRANSCRIPT_CACHE)
+        for (const chunk of turnChunks(parsed.messages)) {
+          const text = chunk.text.trim()
+          if (text.length < 24) continue
+          built.push({ sessionId, seq: chunk.seq, text: chunk.text, tokenSet: tokens(text) })
+        }
+      }
+      setBoundedCache(turnCache, tKey, { modifiedAt: log.modifiedAt, turns: built }, MAX_TRANSCRIPT_CACHE)
+      for (const item of built) turns.push(item)
+    }
+    // Document frequency and inverted index across every turn in this history, so
+    // the scorer can tell a word that appears everywhere from a word that names the
+    // thing without re-scanning non-matching turns on every query.
+    const df = new Map<string, number>()
+    const inverted = new Map<string, number[]>()
+    turns.forEach((turn, index) => {
+      for (const token of turn.tokenSet) {
+        df.set(token, (df.get(token) ?? 0) + 1)
+        const list = inverted.get(token)
+        if (list === undefined) inverted.set(token, [index])
+        else list.push(index)
+      }
+    })
+    corpus = { signature, turns, df, inverted }
+    ragCorpusCache.set(sessionsDir, corpus)
+  }
+
+  const candidateIndexes = new Set<number>()
+  for (const token of queryTokens) {
+    const list = corpus.inverted.get(token)
+    if (list === undefined) continue
+    for (const index of list) candidateIndexes.add(index)
+  }
+  const candidateTurns: TurnChunk[] = []
+  for (const index of candidateIndexes) {
+    const turn = corpus.turns[index]
+    if (turn === undefined) continue
     // The session asking must not answer itself from its own log: the log holds
     // the very turns being recalled, which reads as a perfect match and crowds
     // out the earlier conversation the recall is for.
-    if (excludeSessionId !== undefined && sessionId === normalizeSession(excludeSessionId)) continue
-    const messages = await readTranscript(sessionsDir, sessionId)
-    if (messages === undefined) continue
-    for (const chunk of turnChunks(messages)) turns.push({ sessionId, chunk: { ...chunk, sessionId } })
-  }
-  // Document frequency across every turn in this history, so the scorer can tell
-  // a word that appears everywhere from a word that names the thing.
-  const df = new Map<string, number>()
-  for (const turn of turns) {
-    for (const token of new Set(tokens(turn.chunk.text))) df.set(token, (df.get(token) ?? 0) + 1)
+    if (excludedNormalized !== undefined && turn.sessionId === excludedNormalized) continue
+    candidateTurns.push({ sessionId: turn.sessionId, seq: turn.seq, text: turn.text })
   }
   const candidates: { excerpt: RawExcerpt; score: number }[] = []
-  for (const item of selectTurnExcerpts(turns.map((turn) => turn.chunk), query, df, { maxExcerpts, maxChars, maxBytes })) {
+  for (const item of selectTurnExcerpts(candidateTurns, query, corpus.df, corpus.turns.length, { maxExcerpts, maxChars, maxBytes })) {
     candidates.push({ excerpt: item.excerpt, score: item.score })
   }
   // Merge across sessions by score: one conversation that happens to hold several
@@ -387,9 +456,15 @@ export function turnChunks(messages: readonly BackfillMessage[]): TurnChunk[] {
  * @param df - how many turns contain each token.
  * @param total - number of turns scored.
  * @param maxChars - window size.
- * @returns the best window's score.
+ * @returns the best window and its score.
  */
-function scoreTurn(text: string, queryTokens: Set<string>, df: Map<string, number>, total: number, maxChars: number): number {
+function scoreTurn(
+  text: string,
+  queryTokens: Set<string>,
+  df: ReadonlyMap<string, number>,
+  total: number,
+  maxChars: number,
+): { score: number; windowText: string } {
   const window = bestWindow(text, queryTokens, maxChars)
   const counts = new Map<string, number>()
   for (const token of tokens(window.text)) counts.set(token, (counts.get(token) ?? 0) + 1)
@@ -400,31 +475,37 @@ function scoreTurn(text: string, queryTokens: Set<string>, df: Map<string, numbe
     const idf = Math.log(1 + total / (df.get(token) ?? 1))
     score += (tf * (idf + 1)) / (tf + 1.5)
   }
-  return score
+  return { score, windowText: window.text }
 }
 
 /** Select the best-matching turns across a whole history, idf-weighted. */
 function selectTurnExcerpts(
   turns: readonly TurnChunk[],
   query: string,
-  df: Map<string, number>,
+  df: ReadonlyMap<string, number>,
+  totalTurns: number,
   limits: RawRecallLimits = {},
 ): { excerpt: RawExcerpt; score: number }[] {
   const maxExcerpts = limits.maxExcerpts ?? 3
   const maxChars = limits.maxChars ?? 400
   const queryTokens = tokens(query)
   if (queryTokens.size === 0) return []
-  const scored = turns
-    .filter((turn) => turn.text.trim().length >= 24)
-    .map((turn) => ({ turn, score: scoreTurn(turn.text.trim(), queryTokens, df, turns.length, maxChars) }))
-    .filter((item) => item.score >= 2)
-    .sort((left, right) => right.score - left.score)
-    .slice(0, maxExcerpts)
-  return scored.map((item) => {
-    const window = bestWindow(item.turn.text.trim(), queryTokens, maxChars)
-    const text = redactSecrets(window.text.trim()).replace(/\s+/gu, ' ').slice(0, maxChars)
-    return { excerpt: { sessionId: item.turn.sessionId ?? '', seq: item.turn.seq, role: 'assistant' as const, text }, score: item.score }
-  }).filter((item) => item.excerpt.text.length >= 24)
+  const scored: { turn: TurnChunk; score: number; windowText: string }[] = []
+  for (const turn of turns) {
+    const trimmed = turn.text.trim()
+    if (trimmed.length < 24) continue
+    const hit = scoreTurn(trimmed, queryTokens, df, totalTurns, maxChars)
+    if (hit.score < 2) continue
+    scored.push({ turn, score: hit.score, windowText: hit.windowText })
+  }
+  scored.sort((left, right) => right.score - left.score)
+  const out: { excerpt: RawExcerpt; score: number }[] = []
+  for (const item of scored.slice(0, maxExcerpts)) {
+    const text = redactSecrets(item.windowText.trim()).replace(/\s+/gu, ' ').slice(0, maxChars)
+    if (text.length < 24) continue
+    out.push({ excerpt: { sessionId: item.turn.sessionId ?? '', seq: item.turn.seq, role: 'assistant' as const, text }, score: item.score })
+  }
+  return out
 }
 
 export async function collectExcerpts(

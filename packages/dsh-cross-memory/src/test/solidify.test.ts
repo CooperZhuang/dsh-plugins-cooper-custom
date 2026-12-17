@@ -265,3 +265,79 @@ test('MemoriesRuntime.runSolidifyIfDue promotes candidates and periodically revi
   const report = await runtime.coreReport()
   assert.match(report, /2\/10 solidified universal memories/u)
 })
+
+test('rejected solidify candidates enter 30-day cooldown and demoted entries do not ping-pong', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-solidify-cooldown-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const now = Date.now()
+  const rejectedCandidate = entry({ id: 'reject-me', title: 'Reject me', kind: 'preference', uses: 30, createdAt: now - 20 * DAY })
+  const demotedCandidate = entry({ id: 'demote-me', title: 'Demote me', kind: 'preference', uses: 25, createdAt: now - 20 * DAY, reviewedAt: now - 2 * DAY })
+  const expiredDemoted = entry({ id: 'expired-demote', title: 'Expired demote', kind: 'preference', uses: 25, createdAt: now - 40 * DAY, reviewedAt: now - 35 * DAY })
+  const freshCandidate = entry({ id: 'approve-me', title: 'Approve me', kind: 'fact', uses: 6, createdAt: now - 10 * DAY })
+
+  // Unit check: cooldown filters out both rejectedAt and recent reviewedAt, while expired cooldown re-enters.
+  const picked = selectSolidifyCandidates([rejectedCandidate, demotedCandidate, expiredDemoted, freshCandidate], [], {
+    minUses: 5,
+    minAgeDays: 7,
+    maxEntries: 60,
+    rejectedAt: new Map([['reject-me', now - 3 * DAY]]),
+    now,
+  })
+  assert.deepEqual(picked.map((e) => e.id), ['expired-demote', 'approve-me'])
+
+  // Runtime check: rejecting first candidate defers it in state.db so second pass inspects next candidate.
+  let pass = 0
+  const seenCandidates: string[][] = []
+  const fakeLlm = {
+    stream: (opts: { messages: { content: { text: string }[] }[] }) => {
+      pass += 1
+      const prompt = opts.messages[0]?.content[0]?.text ?? ''
+      const ids = [...prompt.matchAll(/^- id: (\S+)/gmu)].map((m) => m[1]!)
+      seenCandidates.push(ids)
+      return (async function* () {
+        yield {
+          type: 'text-delta',
+          index: 0,
+          text: JSON.stringify({
+            decisions: pass === 1
+              ? [{ id: 'cand-1', solidify: false, reason: '一次性项目快照' }]
+              : [{ id: 'cand-2', solidify: true, reason: '通用跨项目规范' }],
+          }),
+        }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    },
+  }
+  const runtime = new MemoriesRuntime({
+    get: (key: string) => (key === 'llm' ? fakeLlm : undefined),
+    logger: { info: () => undefined, warn: () => undefined, debug: () => undefined },
+  } as never, {
+    memoriesDir: dir,
+    autoExtract: false,
+    solidifyEnabled: true,
+    solidifyMinUses: 5,
+    solidifyMinAgeDays: 7,
+    solidifyMaxEntries: 10,
+  })
+  t.after(() => runtime.dispose())
+  const session = {
+    id: 's-cool',
+    header: { version: 0, id: 's-cool', createdAt: 0, isSeeded: false },
+    requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
+    deriveMessages: () => [],
+  } as unknown as Session
+
+  const c1 = (await runtime.store.upsert({ scope: 'global', kind: 'preference', title: 'Cand 1', body: 'Candidate one.', tags: [] }, undefined, 'auto', now - 15 * DAY, 'cand-1')).entry
+  await runtime.store.writeCounters(c1, undefined, { uses: 20, lastUsedAt: now - DAY })
+  const c2 = (await runtime.store.upsert({ scope: 'global', kind: 'fact', title: 'Cand 2', body: 'Candidate two.', tags: [] }, undefined, 'auto', now - 15 * DAY, 'cand-2')).entry
+  await runtime.store.writeCounters(c2, undefined, { uses: 6, lastUsedAt: now - DAY })
+
+  const out1 = await runtime.runSolidifyIfDue(session, { force: true })
+  assert.match(out1 ?? '', /0 solidified, 1 deferred/u)
+
+  // Manually run selectSolidifyCandidates simulation via second forced pass with maxPerPass=1 or verify cand-1 is excluded on pass 2.
+  const out2 = await runtime.runSolidifyIfDue(session, { force: true })
+  assert.match(out2 ?? '', /1 solidified/u)
+  assert.deepEqual(seenCandidates[0], ['cand-1', 'cand-2'])
+  assert.deepEqual(seenCandidates[1], ['cand-2'])
+})

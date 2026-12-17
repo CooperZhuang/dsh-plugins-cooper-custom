@@ -515,3 +515,35 @@ test('an open loop is injected even when the memory store is empty', async (t) =
   // And it stays out of the store: a loop is an obligation, not a memory fact.
   assert.equal((await runtime.store.list('global', undefined, { fresh: true })).length, 0)
 })
+
+test('summary keeps same-id project and global memories in their own scopes without duplicating into global', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-scope-collision-'))
+  const repo = join(dir, 'repo')
+  const runtime = new MemoriesRuntime(stubContext, { memoriesDir: join(dir, 'memories'), autoExtract: false })
+  t.after(async () => {
+    runtime.dispose()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const session = stubSession(repo)
+  await runtime.write(session, {
+    scope: 'project',
+    title: 'Shared deployment checklist',
+    body: 'PROJECT_ONLY_MARKER: run repo specific check.',
+    tags: ['deploy'],
+  }, 'tool')
+  await runtime.write(session, {
+    scope: 'global',
+    title: 'Shared deployment checklist',
+    body: 'GLOBAL_ONLY_MARKER: push to origin main.',
+    tags: ['deploy'],
+  }, 'tool')
+
+  const summary = await runtime.summary(session)
+  assert.ok(summary !== undefined)
+  const projSection = sectionOf(summary, 'Project memories')
+  const globalSection = sectionOf(summary, 'Global memories')
+  assert.match(projSection, /PROJECT_ONLY_MARKER/u)
+  assert.doesNotMatch(projSection, /GLOBAL_ONLY_MARKER/u)
+  assert.match(globalSection, /GLOBAL_ONLY_MARKER/u)
+  assert.doesNotMatch(globalSection, /PROJECT_ONLY_MARKER/u)
+})

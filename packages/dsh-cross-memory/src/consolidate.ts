@@ -1182,11 +1182,14 @@ export async function applyPlan(
       const previous = item.id === null ? undefined : before.get(`${item.scope}\u0000${item.id}`)
       const draft: MemoryDraft = {
         scope: item.scope,
+        kind: item.kind,
         title: item.title,
         body: item.body,
         tags: item.tags,
         keys: item.keys ?? [],
         ...item.appliesTo === undefined ? {} : { appliesTo: item.appliesTo },
+        ...item.durability === undefined ? {} : { durability: item.durability },
+        ...item.asOf === undefined ? {} : { asOf: item.asOf },
         ...item.derivedFrom === undefined ? {} : { derivedFrom: item.derivedFrom },
       }
       const result = await target.upsert(
@@ -1209,7 +1212,28 @@ export async function applyPlan(
       const original = before.get(`${item.scope}\u0000${item.id}`)
       if (original === undefined) continue
       await target.upsert(
-        { scope: original.scope, title: original.title, body: original.body, tags: original.tags, keys: [...original.keys] },
+        {
+          scope: original.scope,
+          kind: original.kind,
+          title: original.title,
+          body: original.body,
+          tags: original.tags,
+          keys: [...original.keys],
+          ...original.entities === undefined ? {} : { entities: [...original.entities] },
+          ...original.appliesTo === undefined ? {} : { appliesTo: original.appliesTo },
+          ...original.durability === undefined ? {} : { durability: original.durability },
+          ...original.asOf === undefined ? {} : { asOf: original.asOf },
+          ...original.pinned === undefined ? {} : { pinned: original.pinned },
+          ...original.permanent === undefined ? {} : { permanent: original.permanent },
+          ...original.solidified === undefined ? {} : { solidified: original.solidified },
+          ...original.solidifiedAt === undefined ? {} : { solidifiedAt: original.solidifiedAt },
+          ...original.reviewedAt === undefined ? {} : { reviewedAt: original.reviewedAt },
+          ...original.voice === undefined ? {} : { voice: original.voice },
+          ...original.sourceSession === undefined ? {} : { sourceSession: original.sourceSession },
+          ...original.quote === undefined ? {} : { quote: original.quote },
+          ...original.evidenceSeq === undefined ? {} : { evidenceSeq: original.evidenceSeq },
+          ...original.derivedFrom === undefined ? {} : { derivedFrom: [...original.derivedFrom] },
+        },
         original.scope === 'project' ? projectRoot : undefined,
         original.source,
         original.id,
@@ -1259,6 +1283,9 @@ export const ADJUDICATE_JSON_SCHEMA = {
   },
 } as const
 
+/** Stricter confidence floor required to auto-accept protected (`hard: true`) disputes. */
+export const HARD_DISPUTE_MIN_CONFIDENCE = 0.9
+
 /** What the adjudicator is asked to judge (final autonomous decision-maker). */
 export const ADJUDICATE_SYSTEM = [
   'You are the final reviewer of a memory store. A merge pass proposed the changes below, and your verdict is final — there is no manual review queue after you.',
@@ -1267,7 +1294,7 @@ export const ADJUDICATE_SYSTEM = [
   'Rules:',
   '- ACCEPT a rewrite only when the new body keeps every substantive fact of the old one, and the new body is not a vaguer restatement.',
   '- ACCEPT a retirement only when the reason shows another memory carries this content, OR when it is clearly superseded/contradicted by the named newer rule, OR when it is stale historical status.',
-  '- Items marked `protected: yes` (pinned, permanent, user-written, or solidified universal rules) require an EXTRA-HIGH bar: ACCEPT only when every original constraint survives or the rule is unambiguously superseded.',
+  '- Items marked `protected: yes` (pinned, permanent, user-written, or solidified universal rules) require an EXTRA-HIGH bar (must NOT be retired unless the exact newer superseding rule is shown and your confidence is >= 0.9).',
   '- REJECT when you cannot verify the replacement or when the change narrows/drops a condition, path, number, or caveat. Rejecting conservatively keeps the original memory unchanged.',
   '- Never accept a change solely because the entry was rarely read. Read counts are not evidence of value.',
   '',
@@ -1411,12 +1438,14 @@ export function applyVerdicts(
   disputes: readonly ConsolidationDispute[],
   verdicts: readonly DisputeVerdict[],
   minConfidence: number,
+  hardMinConfidence = Math.max(minConfidence, HARD_DISPUTE_MIN_CONFIDENCE),
 ): readonly ConsolidationDispute[] {
   const byId = new Map(verdicts.map((verdict) => [verdict.id, verdict]))
   const answered = new Set<string>()
   for (const dispute of disputes) {
     const verdict = byId.get(dispute.id)
-    if (verdict === undefined || verdict.confidence < minConfidence) continue
+    const floor = dispute.hard === true ? hardMinConfidence : minConfidence
+    if (verdict === undefined || verdict.confidence < floor) continue
     answered.add(dispute.id)
     if (!verdict.accept) continue
     if (dispute.action === 'retire') {

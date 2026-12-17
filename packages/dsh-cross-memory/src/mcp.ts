@@ -11,6 +11,7 @@
  *
  * @module dsh-cross-memory/mcp
  */
+import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -24,6 +25,16 @@ import type { ScopeEntries } from './search.js'
 import { MemoryStore, projectSlug } from './storage.js'
 import { toMemoryDurability, toMemoryKind } from './types.js'
 import type { MemoryEntry, MemoryHit, MemoryKind, MemoryScope } from './types.js'
+
+const require = createRequire(import.meta.url)
+const PKG_VERSION: string = (() => {
+  try {
+    const pkg = require('../package.json') as { version?: unknown }
+    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '0.2.22'
+  } catch {
+    return '0.2.22'
+  }
+})()
 
 /** Protocol version advertised when the client does not specify one. */
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05'
@@ -277,7 +288,7 @@ async function executeTool(
       }
       const rawHits = query.length === 0
         ? browseMemories(groups, filter)
-        : searchMemories(groups, query, filter)
+        : searchMemories(groups, query, { ...filter, expand: true })
       const hits = query.length === 0
         ? rawHits.slice(0, limit)
         : rawHits.length > 0
@@ -363,7 +374,7 @@ export async function handleMcpRequest(
       return ok({
         protocolVersion: requested,
         capabilities: { tools: {} },
-        serverInfo: { name: 'dsh-cross-memory', version: '0.2.14' },
+        serverInfo: { name: 'dsh-cross-memory', version: PKG_VERSION },
       })
     }
     case 'notifications/initialized':
