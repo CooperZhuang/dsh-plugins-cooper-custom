@@ -1,54 +1,49 @@
 #!/usr/bin/env node
 /**
- * Lightweight stdio MCP server for `dsh-cross-memory`.
+ * Standalone stdio MCP server for `dsh-cross-memory` v1.0 backed by {@link MemoryEngine}.
  *
- * Exposes the local `$DSH_HOME/memories` store (and `persona/human.md`) to any
- * MCP-capable client — Antigravity, Claude Code, Cursor, Codex, VS Code — with
- * zero extra runtime dependencies. Reads and writes the exact same Markdown
- * files that DSH maintains, using BM25 lexical search plus optional local
- * embedding RRF re-ranking (`qwen3-embedding:0.6b` via Ollama, silent lexical
- * fallback when unreachable).
+ * Reads/writes `<memoriesDir>/memory.db` + append-only `ops/`, automatically
+ * replaying unseen multi-machine ops and auto-migrating legacy Markdown stores
+ * on first access while keeping legacy files untouched on disk.
+ *
+ * Exposes all legacy Antigravity MCP tools (`memory_persona`, `memory_search`,
+ * `memory_read`, `memory_write`, `memory_projects`) plus v1.0 capabilities
+ * (`memory_timeline`, `memory_episodes`, `memory_commitments`).
  *
  * @module dsh-cross-memory/mcp
  */
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, denseScores, denseTopK, rrf } from './dense.js'
-import { redactSecrets } from './extract.js'
-import { readPersona } from './persona.js'
-import { renderEntry, renderHit } from './render.js'
-import { browseMemories, searchMemories, suggestAliases } from './search.js'
-import type { ScopeEntries } from './search.js'
-import { MemoryStore, projectSlug } from './storage.js'
+import type { CommitmentStatus, MemoryKind } from './core/db.js'
+import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL } from './core/embeddings.js'
+import { MemoryEngine } from './core/engine.js'
+import { renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
+import { GLOBAL_SCOPE } from './core/scope.js'
 import { toMemoryDurability, toMemoryKind } from './types.js'
-import type { MemoryEntry, MemoryHit, MemoryKind, MemoryScope } from './types.js'
 
 const require = createRequire(import.meta.url)
 const PKG_VERSION: string = (() => {
   try {
     const pkg = require('../package.json') as { version?: unknown }
-    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '0.2.22'
+    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : '1.0.0'
   } catch {
-    return '0.2.22'
+    return '1.0.0'
   }
 })()
 
-/** Protocol version advertised when the client does not specify one. */
 const DEFAULT_PROTOCOL_VERSION = '2024-11-05'
 
-/** Runtime options for the MCP server. */
 export interface McpServerOptions {
   readonly memoriesDir: string
-  readonly cacheDir?: string
+  readonly dshHome?: string
   readonly denseEnabled: boolean
   readonly denseUrl: string
   readonly denseModel: string
 }
 
-/** One incoming JSON-RPC 2.0 request or notification. */
 export interface JsonRpcRequest {
   readonly jsonrpc?: string
   readonly id?: string | number | null
@@ -56,7 +51,6 @@ export interface JsonRpcRequest {
   readonly params?: Record<string, unknown>
 }
 
-/** One outgoing JSON-RPC 2.0 response. */
 export interface JsonRpcResponse {
   readonly jsonrpc: '2.0'
   readonly id: string | number | null
@@ -64,44 +58,40 @@ export interface JsonRpcResponse {
   readonly error?: { readonly code: number; readonly message: string }
 }
 
-/** Tool definitions exposed to MCP clients (compact on purpose). */
 export const MCP_TOOLS = [
   {
     name: 'memory_persona',
-    description: 'Read the user profile (persona/human.md): who the user is, their working conventions, standards, environment, and communication preferences. Call this early in a new session when user preferences matter.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
+    description: 'Read user profile & active L1 rules: working conventions, standards, environment, and communication preferences.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'memory_search',
-    description: 'Search durable cross-session memories (global and/or one project workspace) using BM25 + optional local embedding hybrid ranking. Omit query to browse recent entries.',
+    description: 'Search L2 facts across global and/or project scopes via FTS5 BM25 + entity graph + local dense RRF. Omit query to browse recent entries.',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'Search query (Chinese or English). Empty lists most recent entries.' },
-        scope: { type: 'string', enum: ['global', 'project', 'all'], description: 'Target scope; defaults to all (project + global when projectRoot/projectSlug is given, otherwise global).' },
-        projectRoot: { type: 'string', description: 'Absolute path of the current workspace root (used to resolve project scope).' },
-        projectSlug: { type: 'string', description: 'Explicit project directory slug under memories/projects/ (alternative to projectRoot).' },
-        kind: { type: 'string', enum: ['fact', 'preference', 'knowledge', 'failure', 'procedure'], description: 'Filter by memory kind.' },
-        tags: { type: 'array', items: { type: 'string' }, description: 'Optional lowercase tag filters.' },
-        limit: { type: 'integer', minimum: 1, maximum: 25, description: 'Maximum hits to return (default 8, max 25).' },
+        query: { type: 'string', description: 'Search query (Chinese or English).' },
+        scope: { type: 'string', enum: ['global', 'project', 'all'] },
+        projectRoot: { type: 'string', description: 'Absolute path of the workspace root.' },
+        projectSlug: { type: 'string', description: 'Explicit project slug or canonical scopeId.' },
+        kind: { type: 'string', enum: ['fact', 'preference', 'knowledge', 'failure', 'procedure'] },
+        tags: { type: 'array', items: { type: 'string' } },
+        includeHistory: { type: 'boolean', description: 'Include superseded historical facts.' },
+        limit: { type: 'integer', minimum: 1, maximum: 25 },
       },
       additionalProperties: false,
     },
   },
   {
     name: 'memory_read',
-    description: 'Read the full body and metadata of one memory entry by id.',
+    description: 'Read full body and bi-temporal metadata of one fact by id (supports both v1 ULID and legacy ids).',
     inputSchema: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: 'Entry id returned by memory_search.' },
-        scope: { type: 'string', enum: ['global', 'project'], description: 'Scope to read from (defaults to project then global).' },
-        projectRoot: { type: 'string', description: 'Workspace root for project scope.' },
-        projectSlug: { type: 'string', description: 'Explicit project slug for project scope.' },
+        id: { type: 'string' },
+        scope: { type: 'string', enum: ['global', 'project'] },
+        projectRoot: { type: 'string' },
+        projectSlug: { type: 'string' },
       },
       required: ['id'],
       additionalProperties: false,
@@ -109,22 +99,24 @@ export const MCP_TOOLS = [
   },
   {
     name: 'memory_write',
-    description: 'Write or update a durable memory entry. Title is the identity (same title updates in place). Credentials and passwords are automatically redacted before persistence.',
+    description: 'Write or supersede a durable memory fact. Credentials are redacted automatically.',
     inputSchema: {
       type: 'object',
       properties: {
-        scope: { type: 'string', enum: ['global', 'project'], description: 'global for cross-project facts/preferences, project for one workspace.' },
-        title: { type: 'string', description: 'Short imperative heading (max 120 chars).' },
-        body: { type: 'string', description: 'Self-contained fact, 1-4 sentences.' },
+        scope: { type: 'string', enum: ['global', 'project'] },
+        title: { type: 'string' },
+        body: { type: 'string' },
         kind: { type: 'string', enum: ['fact', 'preference', 'knowledge', 'failure', 'procedure'] },
+        entity: { type: 'string' },
+        aliases: { type: 'array', items: { type: 'string' } },
         tags: { type: 'array', items: { type: 'string' } },
-        keys: { type: 'array', items: { type: 'string' }, description: 'Aliases and bilingual search keywords.' },
-        appliesTo: { type: 'string', description: 'Short phrase saying when this memory matters.' },
+        keys: { type: 'array', items: { type: 'string' } },
+        appliesTo: { type: 'string' },
         durability: { type: 'string', enum: ['durable', 'snapshot'] },
         pinned: { type: 'boolean' },
         permanent: { type: 'boolean' },
-        projectRoot: { type: 'string', description: 'Workspace root (required when scope=project unless projectSlug is given).' },
-        projectSlug: { type: 'string', description: 'Explicit project slug (alternative to projectRoot).' },
+        projectRoot: { type: 'string' },
+        projectSlug: { type: 'string' },
       },
       required: ['scope', 'title', 'body'],
       additionalProperties: false,
@@ -132,135 +124,120 @@ export const MCP_TOOLS = [
   },
   {
     name: 'memory_projects',
-    description: 'List known project memory scopes with their slugs, recorded workspace roots, and entry counts.',
+    description: 'List canonical project scopes with their origins, legacy slugs, roots, and active fact counts.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'memory_timeline',
+    description: 'Trace bi-temporal change history of an entity, topic, or fact id.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        target: { type: 'string', description: 'Entity name, fact id, or topic query.' },
+        projectRoot: { type: 'string' },
+        projectSlug: { type: 'string' },
+      },
+      required: ['target'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'memory_episodes',
+    description: 'Search L3 lossless historical conversation turns.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        projectRoot: { type: 'string' },
+        projectSlug: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 12 },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'memory_commitments',
+    description: 'List open/waiting commitments or update a commitment status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Optional commitment id to update.' },
+        status: { type: 'string', enum: ['open', 'waiting', 'done', 'dropped'] },
+        text: { type: 'string', description: 'Create a new commitment when set.' },
+      },
       additionalProperties: false,
     },
   },
 ] as const
 
-/** Resolve default options from environment variables. */
 export function defaultMcpOptions(env: NodeJS.ProcessEnv = process.env): McpServerOptions {
   const dshHome = env['DSH_HOME']?.trim() || join(homedir(), '.dsh')
   const memoriesDir = resolve(env['DSH_MEMORIES_DIR']?.trim() || join(dshHome, 'memories'))
-  const cacheDir = resolve(env['DSH_MEMORY_CACHE_DIR']?.trim() || join(dshHome, 'cache', 'dsh-cross-memory'))
   const denseEnv = env['DSH_MEMORY_DENSE']?.trim().toLowerCase()
   const denseEnabled = denseEnv === undefined ? true : !(denseEnv === '0' || denseEnv === 'false' || denseEnv === 'off')
   const denseUrl = env['DSH_MEMORY_DENSE_URL']?.trim() || DEFAULT_DENSE_URL
   const denseModel = env['DSH_MEMORY_DENSE_MODEL']?.trim() || DEFAULT_DENSE_MODEL
-  return { memoriesDir, cacheDir, denseEnabled, denseUrl, denseModel }
+  return { memoriesDir, dshHome, denseEnabled, denseUrl, denseModel }
 }
 
-/** Resolve a workspace root argument from either `projectRoot` or `projectSlug`. */
-async function resolveProjectRoot(
-  store: MemoryStore,
-  projectRootArg: unknown,
-  projectSlugArg: unknown,
-): Promise<string | undefined> {
-  if (typeof projectRootArg === 'string' && projectRootArg.trim().length > 0) {
-    return resolve(projectRootArg.trim())
-  }
-  if (typeof projectSlugArg === 'string' && projectSlugArg.trim().length > 0) {
-    const slug = projectSlugArg.trim()
-    const descriptor = await store.readProjectDescriptor(slug)
-    return descriptor?.root
-  }
-  return undefined
-}
-
-/** Build text tool result envelope. */
 function textResult(text: string, isError = false): { content: { type: 'text'; text: string }[]; isError?: boolean } {
   return isError ? { content: [{ type: 'text', text }], isError: true } : { content: [{ type: 'text', text }] }
 }
 
-/** Re-rank lexical hits with the optional local dense embedding channel. */
-async function maybeDenseRerank(
-  hits: readonly MemoryHit[],
-  query: string,
-  options: McpServerOptions,
-  limit: number,
-): Promise<readonly MemoryHit[]> {
-  if (!options.denseEnabled || hits.length <= 1 || query.trim().length === 0) return hits.slice(0, limit)
-  const pool = hits.slice(0, Math.min(hits.length, 32))
-  const cacheDir = options.cacheDir ?? join(dirname(options.memoriesDir), 'cache', 'dsh-cross-memory')
-  const scores = await denseScores(
-    pool.map((hit) => hit.entry),
-    query,
-    { url: options.denseUrl, model: options.denseModel, cacheDir },
-  )
-  if (scores.size === 0) return hits.slice(0, limit)
-  const lexical = pool.map((hit) => hit.entry.id)
-  const semantic = [...scores.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id)
-  const fused = rrf([lexical, semantic])
-  return [...pool]
-    .sort((a, b) => (fused.get(b.entry.id) ?? 0) - (fused.get(a.entry.id) ?? 0))
-    .slice(0, limit)
-}
-
-/** Semantic fallback for MCP `memory_search` when lexical search yields nothing. */
-async function maybeDenseFallback(
-  groups: readonly ScopeEntries[],
-  query: string,
-  options: McpServerOptions,
-  limit: number,
-  kind: MemoryKind | undefined,
-  tags: readonly string[],
-): Promise<readonly MemoryHit[]> {
-  if (!options.denseEnabled || query.trim().length === 0) return []
-  const wantedTags = tags.map((tag) => tag.trim().toLowerCase()).filter((tag) => tag.length > 0)
-  const byId = new Map<string, MemoryEntry>()
-  for (const group of groups) {
-    for (const entry of group.entries) {
-      if (byId.has(entry.id)) continue
-      if (kind !== undefined && entry.kind !== kind) continue
-      if (wantedTags.length > 0) {
-        const entryTags = new Set(entry.tags.map((tag) => tag.toLowerCase()))
-        if (!wantedTags.every((tag) => entryTags.has(tag))) continue
-      }
-      byId.set(entry.id, entry)
-    }
+async function resolveProjectScopeId(engine: MemoryEngine, projectRootArg: unknown, projectSlugArg: unknown): Promise<{ scopeId: string; identity?: Awaited<ReturnType<MemoryEngine['resolveScope']>> } | undefined> {
+  if (typeof projectRootArg === 'string' && projectRootArg.trim().length > 0) {
+    const identity = await engine.resolveScope(resolve(projectRootArg.trim()))
+    return identity.kind === 'project' ? { scopeId: identity.scopeId, identity } : undefined
   }
-  if (byId.size === 0) return []
-  const cacheDir = options.cacheDir ?? join(dirname(options.memoriesDir), 'cache', 'dsh-cross-memory')
-  const semanticHits = await denseTopK(
-    [...byId.values()],
-    query,
-    { url: options.denseUrl, model: options.denseModel, cacheDir, limit },
-  )
-  return semanticHits.map((hit) => ({
-    entry: hit.entry,
-    score: Math.round(hit.similarity * 100),
-    relevance: Math.round(hit.similarity * 100),
-  }))
+  if (typeof projectSlugArg === 'string' && projectSlugArg.trim().length > 0) {
+    const row = engine.db.findScopeBySlugOrOrigin(projectSlugArg.trim())
+    return row !== undefined ? { scopeId: row.scopeId } : undefined
+  }
+  return undefined
 }
 
-/** Execute one MCP tool call. */
+function buildEngine(options: McpServerOptions): MemoryEngine {
+  return new MemoryEngine({
+    memoriesDir: options.memoriesDir,
+    ...options.dshHome !== undefined ? { dshHome: options.dshHome } : {},
+    dense: { enabled: options.denseEnabled, url: options.denseUrl, model: options.denseModel },
+  })
+}
+
 async function executeTool(
   name: string,
   args: Record<string, unknown>,
-  store: MemoryStore,
-  options: McpServerOptions,
+  engine: MemoryEngine,
 ): Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean }> {
+  await engine.initialize()
+
   switch (name) {
     case 'memory_persona': {
-      const persona = await readPersona(options.memoriesDir)
-      if (persona === undefined) return textResult('No persona profile stored yet.')
-      return textResult(persona)
+      const persona = engine.getPersona()
+      const rules = engine.listRules(['global'], true)
+      const parts: string[] = []
+      if (persona.text.length > 0) parts.push(persona.text)
+      if (rules.length > 0) {
+        parts.push('', '## Active L1 Rules', ...rules.slice(0, 40).map((r) => `- [${r.enforcement}] ${r.title}: ${r.body}`))
+      }
+      if (parts.length === 0) return textResult('No persona profile or rules stored yet.')
+      return textResult(parts.join('\n'))
     }
+
     case 'memory_projects': {
-      const slugs = await store.listProjects()
-      if (slugs.length === 0) return textResult('No project memory scopes found.')
-      const lines: string[] = [`${slugs.length} project scopes:`]
-      for (const slug of slugs) {
-        const desc = await store.readProjectDescriptor(slug)
-        const root = desc?.root ?? join(store.memoriesDir, 'projects', slug)
-        const entries = await store.list('project', root).catch(() => [] as readonly MemoryEntry[])
-        lines.push(`- ${slug} (${entries.length} entries)${desc?.root ? ` — ${desc.root}` : ''}`)
+      const projects = engine.db.listProjectScopes()
+      if (projects.length === 0) return textResult('No project memory scopes found.')
+      const lines: string[] = [`${projects.length} project scopes:`]
+      for (const proj of projects) {
+        const count = engine.db.listFacts({ scopeIds: [proj.scopeId], limit: 5000 }).length
+        const slugLabel = proj.legacySlug && proj.legacySlug !== proj.displayName ? ` (${proj.legacySlug})` : ''
+        const originLabel = proj.canonicalOrigin ? ` [${proj.canonicalOrigin}]` : proj.rootPath ? ` — ${proj.rootPath}` : ''
+        lines.push(`- ${proj.scopeId}: ${proj.displayName}${slugLabel} (${count} active facts)${originLabel}`)
       }
       return textResult(lines.join('\n'))
     }
+
     case 'memory_search': {
       const query = typeof args['query'] === 'string' ? args['query'].trim() : ''
       const scopeArg = typeof args['scope'] === 'string' ? args['scope'] : 'all'
@@ -268,98 +245,122 @@ async function executeTool(
       const limit = Math.min(Math.max(Math.trunc(rawLimit), 1), 25)
       const kind = typeof args['kind'] === 'string' ? toMemoryKind(args['kind']) : undefined
       const tags = Array.isArray(args['tags']) ? args['tags'].filter((t): t is string => typeof t === 'string') : []
-      const projectRoot = await resolveProjectRoot(store, args['projectRoot'], args['projectSlug'])
+      const includeHistory = args['includeHistory'] === true
+      const resolvedProj = await resolveProjectScopeId(engine, args['projectRoot'], args['projectSlug'])
 
-      const groups: ScopeEntries[] = []
-      if ((scopeArg === 'all' || scopeArg === 'project') && projectRoot !== undefined) {
-        const entries = await store.list('project', projectRoot).catch(() => [] as readonly MemoryEntry[])
-        if (entries.length > 0) groups.push({ scope: 'project', label: store.target('project', projectRoot).label, entries })
-      }
-      if (scopeArg === 'all' || scopeArg === 'global') {
-        const entries = await store.list('global', undefined).catch(() => [] as readonly MemoryEntry[])
-        if (entries.length > 0) groups.push({ scope: 'global', label: 'global', entries })
-      }
-      if (groups.length === 0) return textResult('No memories available in the requested scope.')
+      const scopeIds: string[] = []
+      if ((scopeArg === 'all' || scopeArg === 'project') && resolvedProj !== undefined) scopeIds.push(resolvedProj.scopeId)
+      if (scopeArg === 'all' || scopeArg === 'global') scopeIds.push('global')
+      if (scopeIds.length === 0) return textResult('No memories available in the requested scope.')
 
-      const filter = {
+      const hits = await engine.searchFacts(query, {
+        scopeIds,
+        limit,
+        ...kind !== undefined ? { kinds: [kind] as readonly MemoryKind[] } : {},
         ...tags.length > 0 ? { tags } : {},
-        ...kind === undefined ? {} : { kinds: [kind] as readonly MemoryKind[] },
-        limit: query.length > 0 ? Math.max(limit * 3, 24) : limit,
-      }
-      const rawHits = query.length === 0
-        ? browseMemories(groups, filter)
-        : searchMemories(groups, query, { ...filter, expand: true })
-      const hits = query.length === 0
-        ? rawHits.slice(0, limit)
-        : rawHits.length > 0
-          ? await maybeDenseRerank(rawHits, query, options, limit)
-          : await maybeDenseFallback(groups, query, options, limit, kind, tags)
-
+        ...includeHistory ? { includeHistory: true } : {},
+      })
       if (hits.length === 0) {
-        const hints = query.length === 0 ? [] : suggestAliases(groups, query, 12)
-        const hintLine = hints.length === 0
-          ? ''
-          : `\nAliases/tags in store: ${hints.map((h) => h.term).join(', ')}`
+        const vocab = query.length === 0 ? [] : engine.suggestVocabulary(scopeIds, 12)
+        const hintLine = vocab.length === 0 ? '' : `\nAliases/tags in store: ${vocab.join(', ')}`
         return textResult(`No memories matched ${JSON.stringify(query)}.${hintLine}`)
       }
-      return textResult([`${hits.length} memories:`, ...hits.map((hit, i) => renderHit(hit, i))].join('\n'))
+      return textResult([`${hits.length} memories:`, ...hits.map((h, i) => renderRetrievalHit(h, i))].join('\n'))
     }
+
     case 'memory_read': {
       const id = typeof args['id'] === 'string' ? args['id'].trim() : ''
       if (id.length === 0) return textResult('memory_read requires a non-empty id.', true)
-      const scopeArg = args['scope'] === 'global' || args['scope'] === 'project' ? args['scope'] : undefined
-      const projectRoot = await resolveProjectRoot(store, args['projectRoot'], args['projectSlug'])
-      const order: MemoryScope[] = scopeArg !== undefined ? [scopeArg] : projectRoot !== undefined ? ['project', 'global'] : ['global']
-      for (const scope of order) {
-        if (scope === 'project' && projectRoot === undefined) continue
-        const entry = await store.read(scope, scope === 'project' ? projectRoot : undefined, id)
-        if (entry !== undefined) return textResult(renderEntry(entry))
-      }
-      return textResult(`Memory not found: ${id}`, true)
+      const resolvedProj = await resolveProjectScopeId(engine, args['projectRoot'], args['projectSlug'])
+      const fact = (resolvedProj !== undefined ? engine.readFact(id, resolvedProj.scopeId) : undefined) ?? engine.readFact(id)
+      if (fact === undefined) return textResult(`Memory not found: ${id}`, true)
+      return textResult(renderFactDetail(fact))
     }
+
     case 'memory_write': {
       const scope = args['scope'] === 'global' || args['scope'] === 'project' ? args['scope'] : undefined
       const rawTitle = typeof args['title'] === 'string' ? args['title'].trim() : ''
       const rawBody = typeof args['body'] === 'string' ? args['body'].trim() : ''
       if (scope === undefined) return textResult('memory_write requires scope ("global" or "project").', true)
       if (rawTitle.length === 0 || rawBody.length === 0) return textResult('memory_write requires non-empty title and body.', true)
-      const projectRoot = scope === 'project' ? await resolveProjectRoot(store, args['projectRoot'], args['projectSlug']) : undefined
-      if (scope === 'project' && projectRoot === undefined) {
+
+      const resolvedProj = scope === 'project'
+        ? await resolveProjectScopeId(engine, args['projectRoot'], args['projectSlug'])
+        : undefined
+      if (scope === 'project' && resolvedProj === undefined) {
         return textResult('memory_write with scope="project" requires projectRoot or projectSlug.', true)
       }
-      const tags = Array.isArray(args['tags']) ? args['tags'].filter((t): t is string => typeof t === 'string') : []
-      const keys = Array.isArray(args['keys']) ? args['keys'].filter((k): k is string => typeof k === 'string') : undefined
-      const appliesTo = typeof args['appliesTo'] === 'string' && args['appliesTo'].trim().length > 0
-        ? redactSecrets(args['appliesTo'].trim())
-        : undefined
-      const durability = typeof args['durability'] === 'string' ? toMemoryDurability(args['durability']) : undefined
-      const result = await store.upsert({
+
+      const res = await engine.writeFact({
         scope,
-        title: redactSecrets(rawTitle).slice(0, 120),
-        body: redactSecrets(rawBody),
-        tags,
+        ...resolvedProj !== undefined ? { scopeId: resolvedProj.scopeId } : {},
+        title: rawTitle,
+        body: rawBody,
+        tags: Array.isArray(args['tags']) ? args['tags'].filter((t): t is string => typeof t === 'string') : [],
+        ...Array.isArray(args['keys']) ? { keys: args['keys'].filter((k): k is string => typeof k === 'string') } : {},
+        ...typeof args['entity'] === 'string' ? { entity: args['entity'] } : {},
+        ...Array.isArray(args['aliases']) ? { aliases: args['aliases'].filter((a): a is string => typeof a === 'string') } : {},
         ...typeof args['kind'] === 'string' ? { kind: toMemoryKind(args['kind']) } : {},
-        ...keys === undefined ? {} : { keys },
-        ...appliesTo === undefined ? {} : { appliesTo },
-        ...durability === undefined ? {} : { durability, ...durability === 'snapshot' ? { asOf: Date.now() } : {} },
+        ...typeof args['appliesTo'] === 'string' ? { appliesTo: args['appliesTo'] } : {},
+        ...typeof args['durability'] === 'string' ? { durability: toMemoryDurability(args['durability']) } : {},
         ...typeof args['pinned'] === 'boolean' ? { pinned: args['pinned'] } : {},
         ...typeof args['permanent'] === 'boolean' ? { permanent: args['permanent'] } : {},
-      }, projectRoot, 'tool')
-      if (scope === 'project' && projectRoot !== undefined) {
-        await store.writeProjectDescriptor(projectRoot).catch(() => undefined)
-      }
-      return textResult(`${result.action === 'created' ? 'Remembered' : 'Updated'} ${scope}${projectRoot ? `:${projectSlug(projectRoot)}` : ''} memory "${result.entry.title}" (id=${result.entry.id}).`)
+        source: 'tool',
+      }, resolvedProj?.identity ?? GLOBAL_SCOPE)
+
+      return textResult(`${res.action === 'created' ? 'Remembered' : res.action === 'superseded' ? 'Superseded & updated' : 'Updated'} ${res.fact.scopeId} memory "${res.fact.title}" (id=${res.fact.id}).`)
     }
+
+    case 'memory_timeline': {
+      const target = typeof args['target'] === 'string' ? args['target'].trim() : ''
+      if (!target) return textResult('memory_timeline requires target.', true)
+      const resolvedProj = await resolveProjectScopeId(engine, args['projectRoot'], args['projectSlug'])
+      const scopeIds = resolvedProj !== undefined ? [resolvedProj.scopeId, 'global'] : undefined
+      const chain = engine.timeline(target, scopeIds)
+      if (chain.length === 0) return textResult(`No timeline records found for ${JSON.stringify(target)}.`)
+      return textResult(chain.map((f) => {
+        const from = new Date(f.validFrom).toISOString().slice(0, 10)
+        const to = f.validTo !== undefined ? new Date(f.validTo).toISOString().slice(0, 10) : 'present'
+        return `- [${from} -> ${to}] ${f.title} (id=${f.id}): ${f.body}`
+      }).join('\n'))
+    }
+
+    case 'memory_episodes': {
+      const query = typeof args['query'] === 'string' ? args['query'].trim() : ''
+      if (!query) return textResult('memory_episodes requires query.', true)
+      const limit = typeof args['limit'] === 'number' ? Math.min(Math.max(Math.trunc(args['limit']), 1), 12) : 4
+      const resolvedProj = await resolveProjectScopeId(engine, args['projectRoot'], args['projectSlug'])
+      const scopeIds = resolvedProj !== undefined ? [resolvedProj.scopeId, 'global'] : undefined
+      const episodes = engine.searchEpisodes(query, { ...scopeIds !== undefined ? { scopeIds } : {}, limit })
+      if (episodes.length === 0) return textResult(`No episodic turns matched ${JSON.stringify(query)}.`)
+      return textResult(episodes.map((ep, i) => `(${i + 1}) session=${ep.sessionId} @seq ${ep.anchorSeq}\n${ep.text}`).join('\n\n'))
+    }
+
+    case 'memory_commitments': {
+      const id = typeof args['id'] === 'string' ? args['id'].trim() : ''
+      const status = typeof args['status'] === 'string' ? args['status'] as CommitmentStatus : undefined
+      const text = typeof args['text'] === 'string' ? args['text'].trim() : ''
+      if (id.length > 0 && status !== undefined) {
+        const updated = await engine.transitionCommitment(id, status)
+        return updated === undefined ? textResult(`Commitment not found: ${id}`, true) : textResult(`Updated ${updated.id} -> ${updated.status}.`)
+      }
+      if (text.length > 0) {
+        const row = await engine.upsertCommitment({ scopeId: 'global', text, ...status !== undefined ? { status } : {} })
+        return textResult(`Recorded commitment "${row.text}" (id=${row.id}).`)
+      }
+      const list = engine.listCommitments({ statuses: ['open', 'waiting'] })
+      return textResult(list.length === 0 ? 'No open commitments.' : list.map((c) => `- [${c.status}] ${c.text} (id=${c.id})`).join('\n'))
+    }
+
     default:
       return textResult(`Unknown tool: ${name}`, true)
   }
 }
 
-/** Handle one JSON-RPC 2.0 request. Returns `undefined` for notifications. */
 export async function handleMcpRequest(
   request: JsonRpcRequest,
   options: McpServerOptions,
-  store = new MemoryStore(options.memoriesDir),
+  engine?: MemoryEngine,
 ): Promise<JsonRpcResponse | undefined> {
   const id = request.id
   const isNotification = id === undefined
@@ -385,16 +386,18 @@ export async function handleMcpRequest(
     case 'tools/list':
       return ok({ tools: MCP_TOOLS })
     case 'tools/call': {
+      const owned = engine ?? buildEngine(options)
       const toolName = typeof request.params?.['name'] === 'string' ? request.params['name'] : ''
-      const toolArgs = (typeof request.params?.['arguments'] === 'object' && request.params['arguments'] !== null)
+      const toolArgs = typeof request.params?.['arguments'] === 'object' && request.params['arguments'] !== null
         ? request.params['arguments'] as Record<string, unknown>
         : {}
       try {
-        const result = await executeTool(toolName, toolArgs, store, options)
+        const result = await executeTool(toolName, toolArgs, owned)
         return ok(result)
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        return ok(textResult(`Error: ${message}`, true))
+        return ok(textResult(`Error: ${error instanceof Error ? error.message : String(error)}`, true))
+      } finally {
+        if (engine === undefined) owned.close()
       }
     }
     default:
@@ -402,9 +405,8 @@ export async function handleMcpRequest(
   }
 }
 
-/** Run the newline-delimited JSON-RPC 2.0 stdio loop. */
 export function startStdioServer(options: McpServerOptions = defaultMcpOptions()): void {
-  const store = new MemoryStore(options.memoriesDir)
+  const engine = buildEngine(options)
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
   rl.on('line', (line) => {
     const trimmed = line.trim()
@@ -416,10 +418,11 @@ export function startStdioServer(options: McpServerOptions = defaultMcpOptions()
       process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })}\n`)
       return
     }
-    void handleMcpRequest(parsed, options, store).then((response) => {
+    void handleMcpRequest(parsed, options, engine).then((response) => {
       if (response !== undefined) process.stdout.write(`${JSON.stringify(response)}\n`)
     })
   })
+  rl.on('close', () => engine.close())
 }
 
 const isDirectRun = process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))

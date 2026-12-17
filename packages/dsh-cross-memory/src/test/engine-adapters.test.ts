@@ -1,0 +1,127 @@
+/**
+ * Integration tests for MemoryEngine, `tool.ts`, `mcp.ts`, `remote.ts`,
+ * settings card field alignment, and Cordis `apply()` append-only injection.
+ */
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { MEMORIES_SETTINGS_DEFAULTS } from '../config.js'
+import { MemoryEngine } from '../core/engine.js'
+import * as plugin from '../index.js'
+import { handleMcpRequest, MCP_TOOLS } from '../mcp.js'
+import { createRemoteService, REMOTE_CONTRIBUTION } from '../remote.js'
+import { GLOBAL_SCOPE } from '../core/scope.js'
+
+test('settings card fields match MEMORIES_SETTINGS_DEFAULTS keys cleanly', async () => {
+  const cardSource = await readFile(join(process.cwd(), 'client', 'parts', 'card.ts'), 'utf8')
+  const fields = [...cardSource.matchAll(/field:\s*'([^']+)'/gu)].map((m) => m[1]!)
+  assert.ok(fields.length >= 15)
+  for (const field of fields) {
+    assert.ok(Object.prototype.hasOwnProperty.call(MEMORIES_SETTINGS_DEFAULTS, field), `card field ${field} missing in MEMORIES_SETTINGS_DEFAULTS`)
+  }
+})
+
+test('MCP server exposes all 8 tools and serves memory_write/search/read/timeline/episodes/commitments', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-mcp-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const opts = { memoriesDir: dir, dshHome: dir, denseEnabled: false, denseUrl: 'http://127.0.0.1:1', denseModel: 'm' }
+
+  const listRes = await handleMcpRequest({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, opts)
+  const listed: readonly string[] = (listRes?.result as { tools: typeof MCP_TOOLS }).tools.map((x) => x.name)
+  for (const expected of ['memory_persona', 'memory_search', 'memory_read', 'memory_write', 'memory_projects', 'memory_timeline', 'memory_episodes', 'memory_commitments']) {
+    assert.ok(listed.includes(expected), `missing MCP tool ${expected}`)
+  }
+
+  await handleMcpRequest({
+    jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'memory_write', arguments: { scope: 'global', title: 'Deploy Port', body: 'Initial port 4100', entity: 'DeploySvc' } },
+  }, opts)
+  await handleMcpRequest({
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'memory_write', arguments: { scope: 'global', title: 'Deploy Port', body: 'Updated port 4101', entity: 'DeploySvc' } },
+  }, opts)
+
+  const searchRes = await handleMcpRequest({
+    jsonrpc: '2.0', id: 4, method: 'tools/call',
+    params: { name: 'memory_search', arguments: { query: 'DeploySvc 端口' } },
+  }, opts)
+  const searchText = (searchRes?.result as { content: { text: string }[] }).content[0]?.text ?? ''
+  assert.match(searchText, /4101/u)
+
+  const tlRes = await handleMcpRequest({
+    jsonrpc: '2.0', id: 5, method: 'tools/call',
+    params: { name: 'memory_timeline', arguments: { target: 'Deploy Port' } },
+  }, opts)
+  const tlText = (tlRes?.result as { content: { text: string }[] }).content[0]?.text ?? ''
+  assert.match(tlText, /4100/u)
+  assert.match(tlText, /4101/u)
+})
+
+test('Remote service enforces strict Typert codecs and serves rules & commitments', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-remote-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const engine = new MemoryEngine({ memoriesDir: dir, dshHome: dir })
+  t.after(() => engine.close())
+  const remote = createRemoteService({ engine, dshHome: dir })
+
+  assert.ok(REMOTE_CONTRIBUTION.invocations.length >= 13)
+  await remote.savePersona('- 汇报简短', true)
+  assert.deepEqual(await remote.persona(), { text: '- 汇报简短', locked: true })
+
+  const rule = await remote.saveRule('Always test', 'Run pnpm test before tag', 'hard')
+  assert.equal((await remote.rules()).rules.length, 1)
+  await remote.removeRule(rule.id)
+  assert.equal((await remote.rules()).rules.length, 0)
+
+  const c = await engine.upsertCommitment({ scopeId: 'global', text: 'Verify Windows PC' })
+  await remote.setCommitmentStatus(c.id, 'done')
+  assert.equal((await remote.commitments()).commitments[0]?.status, 'done')
+})
+
+test('Cordis apply() injects prompt-cache-stable <rules> append-only and supports all tool actions', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-cordis-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  // Pre-seed engine
+  const seed = new MemoryEngine({ memoriesDir: dir, dshHome: dir })
+  seed.db.upsertScope(GLOBAL_SCOPE)
+  await seed.upsertRule({ title: '包管理器', body: '只用 pnpm', enforcement: 'hard' })
+  seed.close()
+
+  const root = new Context()
+  const tools = new Map<string, { execute: (args: Record<string, unknown>, ctx: unknown) => Promise<{ ok: boolean; message: string }> }>()
+  root.provide('tools', { register: (def: { name: string; execute: never }) => { tools.set(def.name, def); return () => tools.delete(def.name) } })
+  root.provide('commands', { register: () => () => undefined })
+
+  const p = root.plugin(plugin, { ...MEMORIES_SETTINGS_DEFAULTS, memoriesDir: dir, dshHome: dir, logFile: '', autoExtract: false, syncRemote: '' })
+  await new Promise((r) => setTimeout(r, 80))
+
+  const memTool = tools.get('memory')
+  assert.ok(memTool !== undefined)
+
+  const fakeSession = {
+    id: 'sess-cordis-1',
+    header: { id: 'sess-cordis-1', version: 0, createdAt: Date.now(), isSeeded: false },
+    surface: { nodes: [] },
+    eventAt: () => undefined,
+  }
+  const fakeAgent = { session: fakeSession }
+
+  const w = await memTool.execute({ action: 'write', scope: 'global', title: 'Test Rule Fact', body: 'Hello v1' }, { agent: fakeAgent })
+  assert.equal(w.ok, true)
+  const r = await memTool.execute({ action: 'rule', title: 'No emoji', body: 'Avoid emojis in technical prose' }, { agent: fakeAgent })
+  assert.equal(r.ok, true)
+  const c = await memTool.execute({ action: 'commitment', body: 'Check release pipeline' }, { agent: fakeAgent })
+  assert.equal(c.ok, true)
+
+  // Verify pre-step appends without mutating existing message references
+  const existingMsg = { id: 'user-msg-1', role: 'user' as const, content: [{ type: 'text' as const, text: 'hi' }], source: { kind: 'user' as const } }
+  const stepDecision = await root.serial('agent/pre-step' as never, { agent: fakeAgent } as never, async () => ({ kind: 'continue', messages: [existingMsg] })) as { messages: unknown[] }
+  assert.equal(stepDecision.messages[0], existingMsg)
+  assert.equal(stepDecision.messages.length, 2)
+
+  await p.dispose?.()
+})

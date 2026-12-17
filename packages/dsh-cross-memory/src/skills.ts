@@ -19,10 +19,20 @@
  */
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { SkillDraft } from './consolidate.js'
-// One YAML scalar encoder for the whole package: the skill frontmatter and the
-// session evidence notes must both survive descriptions a model wrote.
-import { yamlScalar } from './storage.js'
+
+export interface SkillDraft {
+  readonly name: string
+  readonly description: string
+  readonly steps: readonly string[]
+}
+
+function yamlScalar(value: string): string {
+  return `"${value
+    .replace(/\\/gu, '\\\\')
+    .replace(/"/gu, '\\"')
+    .replace(/\r\n|\r|\n/gu, '\\n')
+    .replace(/\t/gu, '\\t')}"`
+}
 
 /** The skill-name grammar the harness loader accepts. */
 const SKILL_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/

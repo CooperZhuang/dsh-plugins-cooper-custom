@@ -114,10 +114,9 @@ test('a capped reply backs off geometrically, and changing the knob ends the wai
 test('the hour knobs keep fractions instead of truncating them to zero', () => {
   // `minIdleHours: 0.5` used to be truncated to 0, silently disabling the gate
   // the user was trying to tighten.
-  const settings = normalizeSettings({ minIdleHours: 0.5, consolidateCooldownHours: 1.5, sweepIntervalHours: 0.5 })
+  const settings = normalizeSettings({ minIdleHours: 0.5, extractIntervalMinutes: 1.5 })
   assert.equal(settings.minIdleHours, 0.5)
-  assert.equal(settings.consolidateCooldownHours, 1.5)
-  assert.equal(settings.sweepIntervalHours, 0.5)
+  assert.equal(settings.extractIntervalMinutes, 1.5)
   assert.equal(normalizeSettings({ minIdleHours: -1 }).minIdleHours, 0, 'still clamps at zero')
   assert.equal(normalizeSettings({ peakHours: '  Mon-Fri   09:00-12:00  ' }).peakHours, 'Mon-Fri 09:00-12:00')
 })

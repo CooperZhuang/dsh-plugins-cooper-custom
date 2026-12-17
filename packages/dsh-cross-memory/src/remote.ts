@@ -1,105 +1,55 @@
 /**
- * Host→browser Remote surface for the Settings page.
+ * Host->browser Typert Remote surface for the Memories settings page.
  *
- * The Memories page's tunables card only edits this plugin's own config; a human
- * also wants to see what is remembered. That needs the browser to call the host,
- * and the harness already owns that transport: the Typert registry (`ctx.typert`)
- * holds invocation descriptors, the API gateway serves them over the connection
- * the shell already authenticated, and the browser half reaches them as
- * `ctx.remote.<namespace>.<method>`.
- *
- * The manifest here is hand-written rather than generated. The generator emits
- * the same shape from TypeScript decorators, but this package ships plain JS
- * with no build-time Typert step, and the registry's own validation
- * (`dsh-typert-registry`) accepts any contribution whose codecs carry a
- * `typeSymbol` and a `create()` factory returning a schema with `parse()` — a
- * live Zod schema is one such codec, a hand-written validator is another.
- * (0.1.6-alpha.2 replaced the older `schema.parse` field with that factory: the
- * registry now checks `typeof codec.create === 'function'` and the gateway
- * materializes the schema with `codec.create().parse(value)`.) Dropping the
- * generator therefore costs no wire capability and no dependency.
- *
- * `REMOTE_INVOCATION_DATA` is the single source of truth for the wire shape:
- * the host expands it with validating parsers, and `scripts/build-client.mjs`
- * serializes it into the browser bundle, which expands it with permissive ones.
- * One list, so the two halves cannot drift.
+ * Preserves the legacy wire contract (`overview`, `list`, `add`, `forget`,
+ * `promoteSkill`, `discardSkill`, `persona`, `savePersona`) while backing
+ * everything with {@link MemoryEngine} and exposing v1.0 L1 rules & L4 commitments.
  *
  * @module dsh-cross-memory/remote
  */
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { browseMemories, searchMemories, type ScopeEntries } from './search.js'
-import { clearPersona, isPersonaLocked, readPersona, setPersonaLocked, writePersona } from './persona.js'
+import type { CommitmentStatus, FactRow, MemoryKind, RuleEnforcement } from './core/db.js'
+import type { MemoryEngine } from './core/engine.js'
+import { GLOBAL_SCOPE } from './core/scope.js'
 import { discardDraft, listDrafts, promote } from './skills.js'
-import type { MemoryStore, ProjectDescriptor } from './storage.js'
-import type { MemoryEntry, MemoryKind, MemoryScope } from './types.js'
 import { MEMORY_KINDS, toMemoryKind } from './types.js'
 
-/** npm package owning the Remote methods. */
 export const REMOTE_PACKAGE = 'dsh-cross-memory'
-/** Cordis service key the gateway resolves the receiver through. */
 export const REMOTE_SERVICE = 'memories'
-/** Wire namespace; the browser sees it as `ctx.remote.memories`. */
 export const REMOTE_NAMESPACE = 'memories'
 
-/** Every value that crosses the wire is one of these named shapes. */
 export type WireShape =
-  /** A free-text parameter. */
   | 'text'
-  /** A numeric parameter. */
   | 'number'
-  /** A boolean flag parameter. */
   | 'flag'
-  /** The persona profile plus whether it is locked against automatic rewrites. */
   | 'persona'
-  /** Store home, per-project counts, staged skill drafts. */
   | 'overview'
-  /** A ranked entry page plus the total before paging. */
   | 'entries'
-  /** One stored entry. */
   | 'entry'
-  /** Whether a delete removed a file. */
   | 'removed'
-  /** One promoted skill and where it landed. */
   | 'skill'
-  /** Whether a staged draft was discarded. */
   | 'discard'
+  | 'rules'
+  | 'rule'
+  | 'commitments'
+  | 'commitment'
 
-/** One ordered business parameter, as pure data. */
 export interface WireParameter {
-  /** Source-level parameter name. */
   readonly name: string
-  /** Required key in the wire `args` object. */
   readonly wire: string
-  /** Value shape the codec validates. */
   readonly shape: WireShape
-  /** Whether the caller may omit the wire field. */
   readonly optional?: true
 }
 
-/** One invocation, as pure data. */
 export interface WireInvocation {
-  /** Public method name. */
   readonly method: string
-  /** Ordered parameters. */
   readonly parameters: readonly WireParameter[]
-  /** Result shape. */
   readonly result: WireShape
 }
 
-/**
- * The wire contract.
- *
- * `project` names a project scope by slug (`overview` reports the slugs on
- * disk); the empty string means "no project", which makes the project-scoped
- * calls return nothing rather than fail.
- */
 export const REMOTE_INVOCATION_DATA: readonly WireInvocation[] = [
-  {
-    method: 'overview',
-    parameters: [],
-    result: 'overview',
-  },
+  { method: 'overview', parameters: [], result: 'overview' },
   {
     method: 'list',
     parameters: [
@@ -132,21 +82,9 @@ export const REMOTE_INVOCATION_DATA: readonly WireInvocation[] = [
     ],
     result: 'removed',
   },
-  {
-    method: 'promoteSkill',
-    parameters: [{ name: 'name', wire: 'name', shape: 'text' }],
-    result: 'skill',
-  },
-  {
-    method: 'discardSkill',
-    parameters: [{ name: 'name', wire: 'name', shape: 'text' }],
-    result: 'discard',
-  },
-  {
-    method: 'persona',
-    parameters: [],
-    result: 'persona',
-  },
+  { method: 'promoteSkill', parameters: [{ name: 'name', wire: 'name', shape: 'text' }], result: 'skill' },
+  { method: 'discardSkill', parameters: [{ name: 'name', wire: 'name', shape: 'text' }], result: 'discard' },
+  { method: 'persona', parameters: [], result: 'persona' },
   {
     method: 'savePersona',
     parameters: [
@@ -155,40 +93,39 @@ export const REMOTE_INVOCATION_DATA: readonly WireInvocation[] = [
     ],
     result: 'persona',
   },
+  { method: 'rules', parameters: [], result: 'rules' },
+  {
+    method: 'saveRule',
+    parameters: [
+      { name: 'title', wire: 'title', shape: 'text' },
+      { name: 'body', wire: 'body', shape: 'text' },
+      { name: 'enforcement', wire: 'enforcement', shape: 'text', optional: true },
+    ],
+    result: 'rule',
+  },
+  { method: 'removeRule', parameters: [{ name: 'id', wire: 'id', shape: 'text' }], result: 'removed' },
+  { method: 'commitments', parameters: [], result: 'commitments' },
+  {
+    method: 'setCommitmentStatus',
+    parameters: [
+      { name: 'id', wire: 'id', shape: 'text' },
+      { name: 'status', wire: 'status', shape: 'text' },
+    ],
+    result: 'commitment',
+  },
 ]
 
-/** A schema a codec materializes: the one method the gateway calls. */
-export interface CodecSchema {
-  /** Validate one value at the wire boundary. */
-  parse(value: unknown): unknown
-}
-
-/** A codec the registry accepts: a type symbol plus a lazy schema factory. */
-export interface StrictCodec {
-  readonly mode: 'strict'
-  readonly typeSymbol: string
-  /** Materialize the shape's schema; the registry requires this factory. */
-  create(): CodecSchema
-}
-
-/** One registry invocation descriptor. */
+export interface CodecSchema { parse(value: unknown): unknown }
+export interface StrictCodec { readonly mode: 'strict'; readonly typeSymbol: string; create(): CodecSchema }
 export interface RemoteDescriptor {
   readonly id: string
   readonly service: string
   readonly namespace: string
   readonly method: string
   readonly invocation: { readonly kind: 'direct' }
-  readonly parameters: readonly {
-    readonly name: string
-    readonly wire: string
-    readonly source: 'json'
-    readonly codec: StrictCodec
-    readonly acceptsUndefined?: true
-  }[]
+  readonly parameters: readonly { readonly name: string; readonly wire: string; readonly source: 'json'; readonly codec: StrictCodec; readonly acceptsUndefined?: true }[]
   readonly result: StrictCodec
 }
-
-/** One Typert contribution, as `ctx.typert.register()` accepts it. */
 export interface RemoteContribution {
   readonly package: string
   readonly face: 'host'
@@ -196,158 +133,135 @@ export interface RemoteContribution {
   readonly invocations: readonly RemoteDescriptor[]
   readonly model: { readonly services: readonly unknown[]; readonly events: readonly unknown[]; readonly objects: readonly unknown[] }
 }
+export interface TypertRegistryLike { register(contribution: RemoteContribution): () => Promise<void> | void }
 
-/** The slice of the Typert registry this plugin uses. */
-export interface TypertRegistryLike {
-  /** Register one contribution; returns the disposer that withdraws it. */
-  register(contribution: RemoteContribution): () => Promise<void> | void
-}
-
-/** Throw unless the value is a plain object. */
 function asRecord(value: unknown, subject: string): Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new TypeError(`dsh-cross-memory: ${subject} must be an object`)
-  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new TypeError(`dsh-cross-memory: ${subject} must be an object`)
   return value as Record<string, unknown>
 }
-
-/** Throw unless the value is a string. */
 function asText(value: unknown, subject: string): string {
   if (typeof value !== 'string') throw new TypeError(`dsh-cross-memory: ${subject} must be a string`)
   return value
 }
-
-/** Throw unless the value is a finite number. */
 function asCount(value: unknown, subject: string): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new TypeError(`dsh-cross-memory: ${subject} must be a number`)
-  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError(`dsh-cross-memory: ${subject} must be a number`)
   return value
 }
-
-/** Throw unless the value is a boolean. */
 function asFlag(value: unknown, subject: string): boolean {
   if (typeof value !== 'boolean') throw new TypeError(`dsh-cross-memory: ${subject} must be a boolean`)
   return value
 }
-
-/** Throw unless the value is an array. */
 function asList(value: unknown, subject: string): readonly unknown[] {
   if (!Array.isArray(value)) throw new TypeError(`dsh-cross-memory: ${subject} must be an array`)
   return value
 }
 
-/** Validate one stored entry as it crosses the wire. */
 function parseEntryView(value: unknown): Record<string, unknown> {
   const view = asRecord(value, 'entry')
   return {
-    id: asText(view.id, 'entry.id'),
-    scope: asText(view.scope, 'entry.scope'),
-    kind: asText(view.kind, 'entry.kind'),
-    title: asText(view.title, 'entry.title'),
-    body: asText(view.body, 'entry.body'),
-    tags: asList(view.tags, 'entry.tags').map((tag) => asText(tag, 'entry.tag')),
-    appliesTo: asText(view.appliesTo, 'entry.appliesTo'),
-    sourceSession: asText(view.sourceSession, 'entry.sourceSession'),
-    createdAt: asCount(view.createdAt, 'entry.createdAt'),
-    updatedAt: asCount(view.updatedAt, 'entry.updatedAt'),
-    uses: asCount(view.uses, 'entry.uses'),
-    lastUsedAt: asCount(view.lastUsedAt, 'entry.lastUsedAt'),
-    source: asText(view.source, 'entry.source'),
-    ...view.solidified === undefined ? {} : { solidified: asFlag(view.solidified, 'entry.solidified') },
-    ...view.reviewedAt === undefined ? {} : { reviewedAt: asCount(view.reviewedAt, 'entry.reviewedAt') },
+    id: asText(view['id'], 'entry.id'),
+    scope: asText(view['scope'], 'entry.scope'),
+    kind: asText(view['kind'], 'entry.kind'),
+    title: asText(view['title'], 'entry.title'),
+    body: asText(view['body'], 'entry.body'),
+    tags: asList(view['tags'], 'entry.tags').map((t) => asText(t, 'entry.tag')),
+    appliesTo: asText(view['appliesTo'], 'entry.appliesTo'),
+    sourceSession: asText(view['sourceSession'], 'entry.sourceSession'),
+    createdAt: asCount(view['createdAt'], 'entry.createdAt'),
+    updatedAt: asCount(view['updatedAt'], 'entry.updatedAt'),
+    uses: asCount(view['uses'], 'entry.uses'),
+    lastUsedAt: asCount(view['lastUsedAt'], 'entry.lastUsedAt'),
+    source: asText(view['source'], 'entry.source'),
+    ...view['solidified'] === undefined ? {} : { solidified: asFlag(view['solidified'], 'entry.solidified') },
+    ...view['reviewedAt'] === undefined ? {} : { reviewedAt: asCount(view['reviewedAt'], 'entry.reviewedAt') },
   }
 }
 
-/** Validate one project row as it crosses the wire. */
-function parseProjectView(value: unknown): Record<string, unknown> {
-  const view = asRecord(value, 'project')
-  return {
-    slug: asText(view.slug, 'project.slug'),
-    name: asText(view.name, 'project.name'),
-    root: asText(view.root, 'project.root'),
-    count: asCount(view.count, 'project.count'),
-    updatedAt: asCount(view.updatedAt, 'project.updatedAt'),
-  }
-}
-
-/** Validate one staged draft as it crosses the wire. */
-function parseDraftView(value: unknown): Record<string, unknown> {
-  const view = asRecord(value, 'draft')
-  return {
-    name: asText(view.name, 'draft.name'),
-    description: asText(view.description, 'draft.description'),
-    promoted: asFlag(view.promoted, 'draft.promoted'),
-  }
-}
-
-/**
- * Build the host-side codec for one shape.
- *
- * Parsing is real validation, not a passthrough: the gateway hands these
- * functions untrusted values on the way in and this module's own output on the
- * way out, and a malformed call should fail at the boundary rather than corrupt
- * the store.
- *
- * @param shape - the shape to validate.
- * @returns a strict codec whose `create()` returns that shape's parser.
- */
 function hostCodec(shape: WireShape): StrictCodec {
   const parse = (value: unknown): unknown => {
     switch (shape) {
-      case 'text':
-        return asText(value, 'argument')
-      case 'number':
-        return asCount(value, 'argument')
+      case 'text': return asText(value, 'argument')
+      case 'number': return asCount(value, 'argument')
+      case 'flag': return asFlag(value, 'argument')
       case 'overview': {
         const view = asRecord(value, 'overview')
         return {
-          storePath: asText(view.storePath, 'overview.storePath'),
-          globalCount: asCount(view.globalCount, 'overview.globalCount'),
-          projects: asList(view.projects, 'overview.projects').map(parseProjectView),
-          drafts: asList(view.drafts, 'overview.drafts').map(parseDraftView),
-          kinds: asList(view.kinds, 'overview.kinds').map((kind) => asText(kind, 'overview.kind')),
+          storePath: asText(view['storePath'], 'overview.storePath'),
+          globalCount: asCount(view['globalCount'], 'overview.globalCount'),
+          projects: asList(view['projects'], 'overview.projects').map((p) => {
+            const pv = asRecord(p, 'project')
+            return {
+              slug: asText(pv['slug'], 'project.slug'),
+              name: asText(pv['name'], 'project.name'),
+              root: asText(pv['root'], 'project.root'),
+              count: asCount(pv['count'], 'project.count'),
+              updatedAt: asCount(pv['updatedAt'], 'project.updatedAt'),
+            }
+          }),
+          drafts: asList(view['drafts'], 'overview.drafts').map((d) => {
+            const dv = asRecord(d, 'draft')
+            return {
+              name: asText(dv['name'], 'draft.name'),
+              description: asText(dv['description'], 'draft.description'),
+              promoted: asFlag(dv['promoted'], 'draft.promoted'),
+            }
+          }),
+          kinds: asList(view['kinds'], 'overview.kinds').map((k) => asText(k, 'overview.kind')),
         }
       }
       case 'entries': {
         const view = asRecord(value, 'entries')
         return {
-          entries: asList(view.entries, 'entries.entries').map(parseEntryView),
-          total: asCount(view.total, 'entries.total'),
+          entries: asList(view['entries'], 'entries.entries').map(parseEntryView),
+          total: asCount(view['total'], 'entries.total'),
         }
       }
-      case 'entry':
-        return parseEntryView(value)
-      case 'removed':
-        return { removed: asFlag(asRecord(value, 'removed').removed, 'removed.removed') }
+      case 'entry': return parseEntryView(value)
+      case 'removed': return { removed: asFlag(asRecord(value, 'removed')['removed'], 'removed.removed') }
       case 'skill': {
-        const view = asRecord(value, 'skill')
-        return { name: asText(view.name, 'skill.name'), path: asText(view.path, 'skill.path') }
+        const v = asRecord(value, 'skill')
+        return { name: asText(v['name'], 'skill.name'), path: asText(v['path'], 'skill.path') }
       }
-      case 'flag':
-        return asFlag(value, 'argument')
       case 'discard': {
-        const view = asRecord(value, 'discard')
-        return { name: asText(view.name, 'discard.name'), removed: asFlag(view.removed, 'discard.removed') }
+        const v = asRecord(value, 'discard')
+        return { name: asText(v['name'], 'discard.name'), removed: asFlag(v['removed'], 'discard.removed') }
       }
       case 'persona': {
-        const view = asRecord(value, 'persona')
-        return { text: asText(view.text, 'persona.text'), locked: asFlag(view.locked, 'persona.locked') }
+        const v = asRecord(value, 'persona')
+        return { text: asText(v['text'], 'persona.text'), locked: asFlag(v['locked'], 'persona.locked') }
       }
-      /* v8 ignore next 2 -- the union is exhaustive; kept for the type checker. */
-      default:
-        throw new TypeError(`dsh-cross-memory: unknown shape ${String(shape)}`)
+      case 'rule': {
+        const v = asRecord(value, 'rule')
+        return {
+          id: asText(v['id'], 'rule.id'),
+          scopeId: asText(v['scopeId'], 'rule.scopeId'),
+          title: asText(v['title'], 'rule.title'),
+          body: asText(v['body'], 'rule.body'),
+          enforcement: asText(v['enforcement'], 'rule.enforcement'),
+        }
+      }
+      case 'rules': {
+        const v = asRecord(value, 'rules')
+        return { rules: asList(v['rules'], 'rules.rules').map((item) => hostCodec('rule').create().parse(item)) }
+      }
+      case 'commitment': {
+        const v = asRecord(value, 'commitment')
+        return {
+          id: asText(v['id'], 'commitment.id'),
+          text: asText(v['text'], 'commitment.text'),
+          status: asText(v['status'], 'commitment.status'),
+          updatedAt: asCount(v['updatedAt'], 'commitment.updatedAt'),
+        }
+      }
+      case 'commitments': {
+        const v = asRecord(value, 'commitments')
+        return { commitments: asList(v['commitments'], 'commitments.commitments').map((item) => hostCodec('commitment').create().parse(item)) }
+      }
     }
   }
   return { mode: 'strict', typeSymbol: `${REMOTE_PACKAGE}#${shape}`, create: () => ({ parse }) }
 }
 
-/**
- * Expand the wire table into registry descriptors.
- * @param data - the wire contract.
- * @param codecOf - shape-to-codec factory (the host validates; the browser does not).
- * @returns the invocation descriptors.
- */
 export function expandInvocations(
   data: readonly WireInvocation[],
   codecOf: (shape: WireShape) => StrictCodec = hostCodec,
@@ -369,7 +283,6 @@ export function expandInvocations(
   }))
 }
 
-/** The host contribution, ready for `ctx.typert.register()`. */
 export const REMOTE_CONTRIBUTION: RemoteContribution = {
   package: REMOTE_PACKAGE,
   face: 'host',
@@ -378,7 +291,6 @@ export const REMOTE_CONTRIBUTION: RemoteContribution = {
   model: { services: [], events: [], objects: [] },
 }
 
-/** One entry as the settings page renders it. */
 export interface EntryView {
   readonly id: string
   readonly scope: string
@@ -387,7 +299,6 @@ export interface EntryView {
   readonly body: string
   readonly tags: readonly string[]
   readonly appliesTo: string
-  /** Session this memory came from, or `''` when it has no recorded source. */
   readonly sourceSession: string
   readonly createdAt: number
   readonly updatedAt: number
@@ -395,31 +306,27 @@ export interface EntryView {
   readonly lastUsedAt: number
   readonly source: string
   readonly solidified?: boolean
-  readonly reviewedAt?: number
 }
 
-/** Project the stored entry onto its wire view. */
-function entryView(entry: MemoryEntry): EntryView {
+function entryView(fact: FactRow): EntryView {
   return {
-    id: entry.id,
-    scope: entry.scope,
-    kind: entry.kind,
-    title: entry.title,
-    body: entry.body,
-    tags: [...entry.tags],
-    appliesTo: entry.appliesTo ?? '',
-    sourceSession: entry.sourceSession ?? '',
-    createdAt: entry.createdAt,
-    updatedAt: entry.updatedAt,
-    uses: entry.uses,
-    lastUsedAt: entry.lastUsedAt,
-    source: entry.source,
-    ...entry.solidified === true ? { solidified: true } : {},
-    ...entry.reviewedAt !== undefined && entry.reviewedAt > 0 ? { reviewedAt: entry.reviewedAt } : {},
+    id: fact.id,
+    scope: fact.scopeId === 'global' ? 'global' : 'project',
+    kind: fact.kind,
+    title: fact.title,
+    body: fact.body,
+    tags: [...fact.tags],
+    appliesTo: fact.appliesTo,
+    sourceSession: fact.sourceSession,
+    createdAt: fact.createdAt,
+    updatedAt: fact.updatedAt,
+    uses: fact.uses,
+    lastUsedAt: fact.lastUsedAt,
+    source: fact.source,
+    ...fact.permanent ? { solidified: true } : {},
   }
 }
 
-/** The store facts the settings page opens with. */
 export interface OverviewView {
   readonly storePath: string
   readonly globalCount: number
@@ -428,23 +335,17 @@ export interface OverviewView {
   readonly kinds: readonly string[]
 }
 
-/** What the Remote service needs from the plugin runtime. */
-export interface RemoteHost {
-  /** The markdown store, scopes resolved by project root. */
-  readonly store: MemoryStore
-  /** Harness home whose `skills/` promotion writes to. */
-  readonly dshHome: string
+export interface PersonaView {
+  readonly text: string
+  readonly locked: boolean
 }
 
-/**
- * The Remote service surface.
- *
- * Signatures are POSITIONAL, one parameter per descriptor parameter in the same
- * order: the gateway resolves each descriptor parameter and applies the service
- * method to that argument list, so an object-shaped signature would silently
- * receive the first string as its argument. `REMOTE_INVOCATION_DATA` is the
- * order this interface must mirror.
- */
+export interface RemoteHost {
+  readonly engine: MemoryEngine
+  readonly dshHome: string
+  readonly onWrite?: () => void
+}
+
 export interface MemoriesRemote {
   overview(): Promise<OverviewView>
   list(project?: string, scope?: string, query?: string, kind?: string, limit?: number): Promise<{ readonly entries: readonly EntryView[]; readonly total: number }>
@@ -454,114 +355,79 @@ export interface MemoriesRemote {
   discardSkill(name?: string): Promise<{ readonly name: string; readonly removed: boolean }>
   persona(): Promise<PersonaView>
   savePersona(text?: string, locked?: boolean): Promise<PersonaView>
+  rules(): Promise<{ readonly rules: readonly { readonly id: string; readonly scopeId: string; readonly title: string; readonly body: string; readonly enforcement: string }[] }>
+  saveRule(title?: string, body?: string, enforcement?: string): Promise<{ readonly id: string; readonly scopeId: string; readonly title: string; readonly body: string; readonly enforcement: string }>
+  removeRule(id?: string): Promise<{ readonly removed: boolean }>
+  commitments(): Promise<{ readonly commitments: readonly { readonly id: string; readonly text: string; readonly status: string; readonly updatedAt: number }[] }>
+  setCommitmentStatus(id?: string, status?: string): Promise<{ readonly id: string; readonly text: string; readonly status: string; readonly updatedAt: number }>
 }
 
-/** The persona profile as the settings page edits it. */
-export interface PersonaView {
-  /** Stored markdown, empty when no profile exists yet. */
-  readonly text: string
-  /** Whether automatic consolidation must leave the profile alone. */
-  readonly locked: boolean
-}
-
-/** Narrow a wire scope string to a scope, or `undefined` for "both". */
-function scopeOf(value: string | undefined): MemoryScope | undefined {
-  return value === 'global' || value === 'project' ? value : undefined
-}
-
-/** Narrow a wire kind string to a kind, or `undefined` for "every kind". */
-function kindOf(value: string | undefined): MemoryKind | undefined {
-  return MEMORY_KINDS.includes(value as MemoryKind) ? value as MemoryKind : undefined
-}
-
-/** Cap one page so a browser cannot ask for an unbounded read. */
 const MAX_PAGE = 200
 
-/**
- * Build the `memories` Remote service.
- *
- * Every method resolves its project root from the slug the browser passed, so a
- * settings page can never reach a scope the store does not already know: an
- * unknown slug is an empty result, never a path the caller supplied.
- *
- * @param host - store access and the harness home.
- * @returns the service object plus its `typertRemote` binding.
- */
+function kindOf(value: string | undefined): MemoryKind | undefined {
+  return MEMORY_KINDS.includes(value as MemoryKind) ? (value as MemoryKind) : undefined
+}
+
 export function createRemoteService(host: RemoteHost): MemoriesRemote & { readonly typertRemote: unknown } {
-  const { store, dshHome } = host
+  const { engine, dshHome } = host
 
-  /** Resolve a project slug to its descriptor, or `undefined`. */
-  const projectOf = async (slug: string | undefined): Promise<ProjectDescriptor | undefined> => {
-    const wanted = (slug ?? '').trim()
+  const resolveProjectScopeId = (slugOrId: string | undefined): string | undefined => {
+    const wanted = (slugOrId ?? '').trim()
     if (wanted.length === 0) return undefined
-    return await store.readProjectDescriptor(wanted)
+    return engine.db.findScopeBySlugOrOrigin(wanted)?.scopeId
   }
 
-  /** Load the requested scopes for one project slug. */
-  const groupsOf = async (slug: string | undefined, scope: string | undefined): Promise<ScopeEntries[]> => {
-    const wanted = scopeOf(scope)
-    const groups: ScopeEntries[] = []
-    if (wanted === undefined || wanted === 'global') {
-      const target = store.target('global', undefined)
-      groups.push({ scope: 'global', label: target.label, entries: await store.list('global', undefined) })
-    }
-    if (wanted === undefined || wanted === 'project') {
-      const project = await projectOf(slug)
-      if (project !== undefined) {
-        const target = store.target('project', project.root)
-        groups.push({ scope: 'project', label: target.label, entries: await store.list('project', project.root) })
-      }
-    }
-    return groups
-  }
-
-  /** Whether one draft is already promoted into the harness skill root. */
   const isPromoted = (name: string): boolean => existsSync(join(dshHome, 'skills', name, 'SKILL.md'))
 
   const service: MemoriesRemote = {
     async overview(): Promise<OverviewView> {
-      const drafts = await listDrafts(store.memoriesDir)
-      const projects = []
-      for (const slug of await store.listProjects()) {
-        const descriptor = await store.readProjectDescriptor(slug)
-        if (descriptor === undefined) continue
-        projects.push({
-          slug,
-          name: descriptor.name,
-          root: descriptor.root,
-          count: (await store.list('project', descriptor.root)).length,
-          updatedAt: descriptor.updatedAt,
-        })
-      }
+      const drafts = await listDrafts(engine.memoriesDir)
+      const projectRows = engine.db.listProjectScopes()
+      const projects = projectRows.map((p) => ({
+        slug: p.scopeId,
+        name: p.displayName,
+        root: p.rootPath,
+        count: engine.db.listFacts({ scopeIds: [p.scopeId], limit: 5000 }).length,
+        updatedAt: p.updatedAt,
+      }))
       return {
-        storePath: store.memoriesDir,
-        globalCount: (await store.list('global', undefined)).length,
+        storePath: engine.memoriesDir,
+        globalCount: engine.db.listFacts({ scopeIds: ['global'], limit: 10_000 }).length,
         projects,
-        drafts: drafts.map((draft) => ({
-          name: draft.name,
-          description: draft.description,
-          promoted: isPromoted(draft.name),
-        })),
+        drafts: drafts.map((d) => ({ name: d.name, description: d.description, promoted: isPromoted(d.name) })),
         kinds: [...MEMORY_KINDS],
       }
     },
 
     async list(project?: string, scope?: string, query?: string, kind?: string, limit?: number) {
-      const groups = await groupsOf(project, scope)
       const page = Math.min(MAX_PAGE, Math.max(1, Math.trunc(limit ?? 50)))
-      const kinds = kindOf(kind)
-      const options = { limit: MAX_PAGE, ...kinds === undefined ? {} : { kinds: [kinds] } }
-      const text = (query ?? '').trim()
-      const hits = text.length > 0
-        ? searchMemories(groups, text, options)
-        : browseMemories(groups, options)
-      return { entries: hits.slice(0, page).map((hit) => entryView(hit.entry)), total: hits.length }
+      const projScope = resolveProjectScopeId(project)
+      const scopeIds: string[] = []
+      if (scope === 'global') scopeIds.push('global')
+      else if (scope === 'project') {
+        if (projScope !== undefined) scopeIds.push(projScope)
+      } else {
+        scopeIds.push('global')
+        if (projScope !== undefined) scopeIds.push(projScope)
+      }
+      if (scopeIds.length === 0) return { entries: [], total: 0 }
+
+      const k = kindOf(kind)
+      const hits = await engine.searchFacts(query ?? '', {
+        scopeIds,
+        limit: MAX_PAGE,
+        ...k !== undefined ? { kinds: [k] } : {},
+      })
+      return {
+        entries: hits.slice(0, page).map((h) => entryView(h.fact)),
+        total: hits.length,
+      }
     },
 
     async add(project?: string, scope?: string, kind?: string, title?: string, body?: string, tags?: string) {
-      const target = scopeOf(scope) ?? 'global'
-      const descriptor = target === 'project' ? await projectOf(project) : undefined
-      if (target === 'project' && descriptor === undefined) {
+      const target = scope === 'project' ? 'project' : 'global'
+      const projScope = target === 'project' ? resolveProjectScopeId(project) : undefined
+      if (target === 'project' && projScope === undefined) {
         throw new Error('dsh-cross-memory: no project scope matches that slug; a project scope appears once a session has run in that workspace')
       }
       const heading = (title ?? '').trim()
@@ -569,45 +435,91 @@ export function createRemoteService(host: RemoteHost): MemoriesRemote & { readon
       if (heading.length === 0 || text.length === 0) {
         throw new Error('dsh-cross-memory: a memory needs both a title and a body')
       }
-      const keywords = (tags ?? '').split(',').map((tag) => tag.trim()).filter((tag) => tag.length > 0)
-      const result = await store.upsert({ scope: target, title: heading, body: text, tags: keywords, kind: toMemoryKind(kind) }, descriptor?.root, 'user')
-      return { entry: entryView(result.entry) }
+      const keywords = (tags ?? '').split(',').map((t) => t.trim()).filter(Boolean)
+      const res = await engine.writeFact({
+        scope: target,
+        ...projScope !== undefined ? { scopeId: projScope } : {},
+        kind: toMemoryKind(kind),
+        title: heading,
+        body: text,
+        tags: keywords,
+        source: 'user',
+      }, GLOBAL_SCOPE)
+      host.onWrite?.()
+      return { entry: entryView(res.fact) }
     },
 
-    async forget(project?: string, scope?: string, id?: string) {
-      const target = scopeOf(scope) ?? 'global'
-      const descriptor = target === 'project' ? await projectOf(project) : undefined
-      if (target === 'project' && descriptor === undefined) return { removed: false }
-      return { removed: await store.remove(target, descriptor?.root, (id ?? '').trim()) }
+    async forget(_project?: string, _scope?: string, id?: string) {
+      const removed = await engine.forgetFact((id ?? '').trim())
+      if (removed) host.onWrite?.()
+      return { removed }
     },
 
     async promoteSkill(name?: string) {
       const wanted = (name ?? '').trim()
-      const path = await promote(store.memoriesDir, dshHome, wanted)
+      const path = await promote(engine.memoriesDir, dshHome, wanted)
       if (path === undefined) throw new Error(`dsh-cross-memory: no staged skill draft named ${JSON.stringify(wanted)}`)
       return { name: wanted, path }
     },
 
     async discardSkill(name?: string) {
       const wanted = (name ?? '').trim()
-      return { name: wanted, removed: await discardDraft(store.memoriesDir, wanted) }
+      return { name: wanted, removed: await discardDraft(engine.memoriesDir, wanted) }
     },
 
     async persona(): Promise<PersonaView> {
-      return {
-        text: (await readPersona(store.memoriesDir)) ?? '',
-        locked: await isPersonaLocked(store.memoriesDir),
-      }
+      return engine.getPersona()
     },
 
     async savePersona(text?: string, locked?: boolean): Promise<PersonaView> {
-      const body = (text ?? '').trim()
-      if (body.length > 0) await writePersona(store.memoriesDir, body)
-      else await clearPersona(store.memoriesDir)
-      await setPersonaLocked(store.memoriesDir, locked === true)
-      return { text: body, locked: locked === true }
+      const saved = await engine.setPersona(text ?? '', locked === true)
+      host.onWrite?.()
+      return saved
+    },
+
+    async rules() {
+      const items = engine.listRules(undefined, true)
+      return {
+        rules: items.map((r) => ({ id: r.id, scopeId: r.scopeId, title: r.title, body: r.body, enforcement: r.enforcement })),
+      }
+    },
+
+    async saveRule(title?: string, body?: string, enforcement?: string) {
+      const t = (title ?? '').trim()
+      const b = (body ?? '').trim()
+      if (t.length === 0 || b.length === 0) throw new Error('dsh-cross-memory: a rule needs title and body')
+      const rule = await engine.upsertRule({
+        title: t,
+        body: b,
+        enforcement: (enforcement === 'hard' ? 'hard' : 'soft') as RuleEnforcement,
+        source: 'user',
+      })
+      host.onWrite?.()
+      return { id: rule.id, scopeId: rule.scopeId, title: rule.title, body: rule.body, enforcement: rule.enforcement }
+    },
+
+    async removeRule(id?: string) {
+      const removed = await engine.deleteRule((id ?? '').trim())
+      if (removed) host.onWrite?.()
+      return { removed }
+    },
+
+    async commitments() {
+      const items = engine.listCommitments()
+      return {
+        commitments: items.map((c) => ({ id: c.id, text: c.text, status: c.status, updatedAt: c.updatedAt })),
+      }
+    },
+
+    async setCommitmentStatus(id?: string, status?: string) {
+      const next = (status ?? 'done') as CommitmentStatus
+      const updated = await engine.transitionCommitment((id ?? '').trim(), next)
+      if (updated === undefined) throw new Error(`dsh-cross-memory: commitment not found (${id})`)
+      host.onWrite?.()
+      return { id: updated.id, text: updated.text, status: updated.status, updatedAt: updated.updatedAt }
     },
   }
+
   Object.defineProperty(service, 'typertRemote', {
     configurable: false,
     enumerable: false,

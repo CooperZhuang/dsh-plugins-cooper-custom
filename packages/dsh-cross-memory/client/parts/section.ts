@@ -1,133 +1,113 @@
 /**
- * The Memories settings page: one `settings.section` contribution.
- *
- * The section owns its whole surface — header, filters, entry list, draft
- * skills, and the tunables card — because a settings section's copy and data
- * both belong to the feature that registered it. Data arrives through the
- * Remote namespace the host registered (`ctx.remote.memories`), tunables through
- * this entry's own config form, so this page reads one store and one config and
- * never a private route.
+ * Clean 4-tab Memories settings page (`记忆` / `规则与画像` / `待办` / `配置`).
  */
 
-/** Every string the page renders, per locale. */
 const SECTION_COPY = {
   zh: {
     lang: 'zh',
     label: '记忆',
     title: '记忆',
-    intro: '跨会话记忆：全局库对所有项目生效，项目库只对同一个工作区生效。这里可以查看、搜索、新增和删除记忆。',
-    store: '存储位置',
+    store: 'SQLite 路径',
     global: '全局',
     project: '项目',
     unit: '条',
-    search: '搜索记忆…',
+    search: '搜索事实…',
     allScopes: '全部范围',
     allKinds: '全部类型',
-    kindLabels: { preference: '偏好', failure: '失败教训', procedure: '流程', knowledge: '经验', fact: '事实' },
-    empty: '没有匹配的记忆。',
+    kindLabels: { preference: '偏好', failure: '失败', procedure: '流程', knowledge: '经验', fact: '事实' },
+    empty: '暂无记录。',
     loading: '加载中…',
     forget: '删除',
-    confirm: '删除这条记忆？',
-    add: '新增记忆',
+    confirm: '确认删除这条记忆？',
+    add: '新增事实',
+    addRule: '新增规则',
     cancel: '取消',
     save: '保存',
-    titlePlaceholder: '标题：一行说清这条记忆',
-    bodyPlaceholder: '正文：1-4 句话',
-    tagsPlaceholder: '标签，逗号分隔（可选）',
-    drafts: '待提升的 skill 草稿',
-    promote: '提升到技能目录',
+    titlePlaceholder: '标题',
+    bodyPlaceholder: '内容（1-4 句话）',
+    tagsPlaceholder: '标签（逗号分隔，可选）',
+    drafts: '技能草稿',
+    promote: '安装为技能',
     discard: '丢弃',
-    promoted: '已提升',
+    promoted: '已安装',
     tunables: '配置项',
-    tabMemories: '记忆',
-    tabPersona: '画像',
+    tabMemories: '事实',
+    tabRules: '规则与画像',
+    tabCommitments: '待办',
     tabConfig: '配置',
-    solidifiedBadge: '固化',
-    unavailable: '本部署没有把 memories 远程接口暴露给浏览器，只能编辑可调项。',
-    uses: '使用',
-    session: '来自会话',
+    solidifiedBadge: '永久',
+    unavailable: '未连接到远程接口，仅可编辑配置项。',
+    uses: '命中',
     updated: '更新于',
     saved: '已保存。',
     removed: '已删除。',
-    personaIntro: '这就是每个会话开头注入的「这个人是谁」画像（<persona> 块）。手动保存后，后台合并默认仍可能按需改写；勾选锁定后，只有你的保存会改变它。',
-    personaLock: '锁定画像：后台合并不要自动改写',
-    personaLockHint: '锁定只阻止后台合并写入，不影响每个会话的注入。',
-    personaPlaceholder: '这个人是谁：工作方式、偏好、不能违反的边界……',
+    personaLock: '锁定画像（后台不自动改写）',
+    personaPlaceholder: '个人画像：工作习惯、偏好与硬边界…',
     personaSave: '保存画像',
     personaSaved: '画像已保存。',
-    personaBudgetNote: '注入字节预算在「配置」里的 personaMaxBytes 调整（默认 12000）；超出预算的部分按行截断。',
-    needTitle: '标题和正文都要填。',
+    needTitle: '标题和内容都要填。',
+    done: '完成',
+    drop: '放弃',
   },
   en: {
     lang: 'en',
     label: 'Memories',
     title: 'Memories',
-    intro: 'Cross-session memory: the global store applies to every project, the project store to one workspace. Inspect, search, add, and delete memories here.',
-    store: 'Store',
+    store: 'SQLite',
     global: 'Global',
     project: 'Project',
-    unit: 'memories',
-    search: 'Search memories…',
+    unit: 'items',
+    search: 'Search facts…',
     allScopes: 'All scopes',
     allKinds: 'All kinds',
     kindLabels: { preference: 'Preference', failure: 'Failure', procedure: 'Procedure', knowledge: 'Knowledge', fact: 'Fact' },
-    empty: 'No memory matches.',
+    empty: 'No matching entries.',
     loading: 'Loading…',
     forget: 'Delete',
-    confirm: 'Delete this memory?',
-    add: 'New memory',
+    confirm: 'Delete this entry?',
+    add: 'New fact',
+    addRule: 'New rule',
     cancel: 'Cancel',
     save: 'Save',
-    titlePlaceholder: 'Title: one line',
-    bodyPlaceholder: 'Body: 1-4 sentences',
-    tagsPlaceholder: 'Tags, comma separated (optional)',
-    drafts: 'Staged skill drafts',
-    promote: 'Promote to the skill root',
+    titlePlaceholder: 'Title',
+    bodyPlaceholder: 'Body (1-4 sentences)',
+    tagsPlaceholder: 'Tags, comma separated',
+    drafts: 'Skill drafts',
+    promote: 'Promote skill',
     discard: 'Discard',
     promoted: 'Promoted',
     tunables: 'Tunables',
-    tabMemories: 'Memories',
-    tabPersona: 'Persona',
-    tabConfig: 'Configuration',
-    solidifiedBadge: 'Core',
-    unavailable: 'This deployment does not expose the memories Remote API to the browser; only the tunables can be edited.',
-    uses: 'used',
-    session: 'from',
+    tabMemories: 'Facts',
+    tabRules: 'Rules & Persona',
+    tabCommitments: 'Commitments',
+    tabConfig: 'Config',
+    solidifiedBadge: 'Permanent',
+    unavailable: 'Remote API unavailable; only configuration can be edited.',
+    uses: 'uses',
     updated: 'updated',
     saved: 'Saved.',
     removed: 'Deleted.',
-    personaIntro: 'This is the "who this user is" profile injected at the start of every conversation (the <persona> block). Saving it by hand still leaves background consolidation free to rewrite it; lock it to make your saves the only writes.',
-    personaLock: 'Lock the profile: background consolidation must not rewrite it',
-    personaLockHint: 'The lock only stops automatic writes; injection is unchanged.',
-    personaPlaceholder: 'Who this person is: how they work, what they prefer, the boundaries they set…',
-    personaSave: 'Save profile',
-    personaSaved: 'Profile saved.',
-    personaBudgetNote: 'The injection byte budget is personaMaxBytes under Configuration (default 12000); text beyond it is cut at a line boundary.',
-    needTitle: 'A title and a body are both required.',
+    personaLock: 'Lock profile against background edits',
+    personaPlaceholder: 'Working conventions, preferences, hard boundaries…',
+    personaSave: 'Save persona',
+    personaSaved: 'Persona saved.',
+    needTitle: 'Title and body are required.',
+    done: 'Done',
+    drop: 'Drop',
   },
 }
 
-/** Message text of an unknown thrown value. */
 function errorText(error) {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** Render one timestamp as a short local string. */
 function whenText(ms) {
   return ms > 0 ? new Date(ms).toLocaleString() : '—'
 }
 
-/**
- * Build the section component.
- *
- * @param React - the shell's React instance.
- * @param Card - the tunables card component, reused verbatim.
- * @returns the settings section component.
- */
 function createMemoriesSection(React, Card) {
   const h = React.createElement
 
-  /** One entry row. */
   function EntryRow(props) {
     const copy = props.copy
     const entry = props.entry
@@ -144,47 +124,12 @@ function createMemoriesSection(React, Card) {
         h('span', { key: 'updated' }, `${copy.updated} ${whenText(entry.updatedAt)}`),
         h('span', { key: 'uses' }, `${copy.uses} ${entry.uses}`),
         entry.tags.length > 0 ? h('span', { key: 'tags' }, entry.tags.join(' · ')) : null,
-        entry.sourceSession !== undefined && entry.sourceSession.length > 0
-          ? h('span', { key: 'session' }, `${copy.session} ${entry.sourceSession}`)
-          : null,
       ]),
       h('div', { key: 'actions', className: 'dshm-actions' }, [
         h('button', {
-          key: 'forget',
-          type: 'button',
-          className: 'dshm-btn',
-          disabled: props.busy,
+          key: 'forget', type: 'button', className: 'dshm-btn', disabled: props.busy,
           onClick: () => props.onForget(entry),
         }, copy.forget),
-      ]),
-    ])
-  }
-
-  /** One staged draft row. */
-  function DraftRow(props) {
-    const copy = props.copy
-    const draft = props.draft
-    return h('li', { key: draft.name, className: 'dshm-entry' }, [
-      h('div', { key: 'head', className: 'dshm-entry-head' }, [
-        h('h4', { key: 'name', className: 'dshm-entry-title' }, draft.name),
-        draft.promoted ? h('span', { key: 'state', className: 'dshm-badge dshm-badge-global' }, copy.promoted) : null,
-      ]),
-      h('p', { key: 'desc', className: 'dshm-body' }, draft.description || '—'),
-      h('div', { key: 'actions', className: 'dshm-actions' }, [
-        h('button', {
-          key: 'promote',
-          type: 'button',
-          className: 'dshm-btn dshm-btn-primary',
-          disabled: props.busy,
-          onClick: () => props.onPromote(draft),
-        }, copy.promote),
-        h('button', {
-          key: 'discard',
-          type: 'button',
-          className: 'dshm-btn',
-          disabled: props.busy,
-          onClick: () => props.onDiscard(draft),
-        }, copy.discard),
       ]),
     ])
   }
@@ -209,387 +154,212 @@ function createMemoriesSection(React, Card) {
     const [draft, setDraft] = React.useState({ scope: 'global', kind: 'fact', title: '', body: '', tags: '' })
     const [personaDraft, setPersonaDraft] = React.useState('')
     const [personaLocked, setPersonaLocked] = React.useState(false)
-    const [personaLoaded, setPersonaLoaded] = React.useState(false)
-    const [personaBusy, setPersonaBusy] = React.useState(false)
+    const [rulesList, setRulesList] = React.useState([])
+    const [ruleDraft, setRuleDraft] = React.useState({ title: '', body: '', enforcement: 'soft' })
+    const [commitmentsList, setCommitmentsList] = React.useState([])
+
+    React.useEffect(() => {
+      const t = setTimeout(() => setSettledQuery(query), 200)
+      return () => clearTimeout(t)
+    }, [query])
 
     const loadOverview = React.useCallback(async () => {
-      if (api === undefined) return
-      try {
-        setOverview(await api.overview())
-      } catch (failure) {
-        setError(errorText(failure))
-      }
+      if (!api) return
+      try { setOverview(await api.overview()) } catch (e) { setError(errorText(e)) }
     }, [api])
 
     const loadEntries = React.useCallback(async () => {
-      if (api === undefined) return
+      if (!api) return
       setLoading(true)
       try {
-        const result = await api.list({
-          project,
-          scope: scope === 'all' ? '' : scope,
-          query: settledQuery,
-          kind,
-          limit: 100,
-        })
-        setEntries(result?.entries ?? [])
-        setTotal(result?.total ?? 0)
+        const res = await api.list({ project, scope: scope === 'all' ? '' : scope, query: settledQuery, kind, limit: 100 })
+        setEntries(res?.entries ?? [])
+        setTotal(res?.total ?? 0)
         setError(null)
-      } catch (failure) {
-        setError(errorText(failure))
-      } finally {
-        setLoading(false)
-      }
+      } catch (e) { setError(errorText(e)) } finally { setLoading(false) }
     }, [api, project, scope, kind, settledQuery])
 
-    // Debounce typing so a search does not issue one call per keystroke.
-    React.useEffect(() => {
-      const timer = setTimeout(() => setSettledQuery(query), 250)
-      return () => clearTimeout(timer)
-    }, [query])
-
-    const loadPersona = React.useCallback(async () => {
-      if (api === undefined || typeof api.persona !== 'function') return
+    const loadRulesAndPersona = React.useCallback(async () => {
+      if (!api) return
       try {
-        const result = await api.persona()
-        setPersonaDraft(result?.text ?? '')
-        setPersonaLocked(result?.locked === true)
-        setPersonaLoaded(true)
-        setError(null)
-      } catch (failure) {
-        setError(errorText(failure))
-      }
+        const [p, r] = await Promise.all([api.persona(), typeof api.rules === 'function' ? api.rules() : Promise.resolve({ rules: [] })])
+        setPersonaDraft(p?.text ?? '')
+        setPersonaLocked(p?.locked === true)
+        setRulesList(r?.rules ?? [])
+      } catch (e) { setError(errorText(e)) }
     }, [api])
 
-    // The profile is only read when its tab is opened: it is a document the
-    // user edits, not page furniture.
-    React.useEffect(() => {
-      if (tab === 'persona' && !personaLoaded) void loadPersona()
-    }, [tab, personaLoaded, loadPersona])
+    const loadCommitments = React.useCallback(async () => {
+      if (!api || typeof api.commitments !== 'function') return
+      try {
+        const res = await api.commitments()
+        setCommitmentsList(res?.commitments ?? [])
+      } catch (e) { setError(errorText(e)) }
+    }, [api])
 
     React.useEffect(() => { void loadOverview() }, [loadOverview])
     React.useEffect(() => { void loadEntries() }, [loadEntries])
-
-    // Preselect the newest project so the project filter has a subject.
     React.useEffect(() => {
-      if (project !== '' || overview === null) return
-      const first = overview.projects?.[0]
-      if (first !== undefined) setProject(first.slug)
-    }, [overview, project])
+      if (tab === 'rules') void loadRulesAndPersona()
+      if (tab === 'commitments') void loadCommitments()
+    }, [tab, loadRulesAndPersona, loadCommitments])
 
-    const refresh = async () => {
-      await Promise.all([loadOverview(), loadEntries()])
-    }
-
-    const onSavePersona = async () => {
-      if (api === undefined || typeof api.savePersona !== 'function') {
-        setError(copy.unavailable)
-        return
-      }
-      setPersonaBusy(true)
-      setNotice(null)
-      try {
-        // One object keyed by the wire fields, like every other Remote call.
-        const result = await api.savePersona({ text: personaDraft, locked: personaLocked })
-        setPersonaDraft(result?.text ?? '')
-        setPersonaLocked(result?.locked === true)
-        setPersonaLoaded(true)
-        setNotice(copy.personaSaved)
-        setError(null)
-      } catch (failure) {
-        setError(errorText(failure))
-      } finally {
-        setPersonaBusy(false)
-      }
-    }
+    const projects = overview?.projects ?? []
+    const staged = overview?.drafts ?? []
+    const kindOptions = (overview?.kinds ?? ['preference', 'failure', 'procedure', 'knowledge', 'fact']).map((v) =>
+      h('option', { key: v, value: v }, copy.kindLabels[v] ?? v))
 
     const onForget = async (entry) => {
-      if (api === undefined) return
+      if (!api) return
       if (typeof window !== 'undefined' && !window.confirm(copy.confirm)) return
       setBusy(true)
-      setNotice(null)
       try {
         await api.forget({ project, scope: entry.scope, id: entry.id })
         setNotice(copy.removed)
-        await refresh()
-      } catch (failure) {
-        setError(errorText(failure))
-      } finally {
-        setBusy(false)
-      }
+        await Promise.all([loadOverview(), loadEntries()])
+      } catch (e) { setError(errorText(e)) } finally { setBusy(false) }
     }
 
-    const onPromote = async (staged) => {
-      if (api === undefined) return
+    const onSubmitFact = async (e) => {
+      e.preventDefault()
+      if (!api) return
+      if (!draft.title.trim() || !draft.body.trim()) { setError(copy.needTitle); return }
       setBusy(true)
-      try {
-        const result = await api.promoteSkill({ name: staged.name })
-        setNotice(`${copy.promoted}: ${result.path}`)
-        await refresh()
-      } catch (failure) {
-        setError(errorText(failure))
-      } finally {
-        setBusy(false)
-      }
-    }
-
-    const onDiscard = async (staged) => {
-      if (api === undefined) return
-      setBusy(true)
-      try {
-        await api.discardSkill({ name: staged.name })
-        await refresh()
-      } catch (failure) {
-        setError(errorText(failure))
-      } finally {
-        setBusy(false)
-      }
-    }
-
-    const onSubmit = async (event) => {
-      event.preventDefault()
-      if (api === undefined) return
-      if (draft.title.trim().length === 0 || draft.body.trim().length === 0) {
-        setError(copy.needTitle)
-        return
-      }
-      setBusy(true)
-      setError(null)
       try {
         await api.add({ ...draft, project })
         setDraft({ scope: draft.scope, kind: draft.kind, title: '', body: '', tags: '' })
         setFormOpen(false)
         setNotice(copy.saved)
-        await refresh()
-      } catch (failure) {
-        setError(errorText(failure))
-      } finally {
-        setBusy(false)
-      }
+        await Promise.all([loadOverview(), loadEntries()])
+      } catch (e2) { setError(errorText(e2)) } finally { setBusy(false) }
     }
 
-    const setDraftField = (field, value) => setDraft((previous) => ({ ...previous, [field]: value }))
-
-    const kindOptions = (overview?.kinds ?? ['preference', 'failure', 'procedure', 'knowledge', 'fact']).map((value) =>
-      h('option', { key: value, value }, copy.kindLabels[value] ?? value))
-
-    // The host is the authority on shape, but a missing array must degrade to an
-    // empty list rather than blank the whole page.
-    const projects = overview?.projects ?? []
-    const staged = overview?.drafts ?? []
-
-    const head = h('div', { key: 'head', className: 'dshm-head' }, [
-      h('h2', { key: 'title', className: 'dshm-title' }, copy.title),
+    const tabList = h('div', { key: 'tabs', className: 'dshm-tabs', role: 'tablist' }, [
+      h('button', { key: 'memories', type: 'button', role: 'tab', className: `dshm-tab${tab === 'memories' ? ' dshm-tab-active' : ''}`, onClick: () => setTab('memories') }, copy.tabMemories),
+      h('button', { key: 'rules', type: 'button', role: 'tab', className: `dshm-tab${tab === 'rules' ? ' dshm-tab-active' : ''}`, onClick: () => setTab('rules') }, copy.tabRules),
+      h('button', { key: 'commitments', type: 'button', role: 'tab', className: `dshm-tab${tab === 'commitments' ? ' dshm-tab-active' : ''}`, onClick: () => setTab('commitments') }, copy.tabCommitments),
+      h('button', { key: 'config', type: 'button', role: 'tab', className: `dshm-tab${tab === 'config' ? ' dshm-tab-active' : ''}`, onClick: () => setTab('config') }, copy.tabConfig),
     ])
 
-    const stats = overview === null ? null : h('p', { key: 'stats', className: 'dshm-note' }, [
-      `${copy.global} ${overview.globalCount ?? 0} ${copy.unit}`,
-      ' · ',
-      projects.map((row) => `${row.name} ${row.count}`).join(' · ') || `${copy.project} 0 ${copy.unit}`,
-    ])
-
-    const toolbar = h('div', { key: 'toolbar', className: 'dshm-toolbar' }, [
-      h('input', {
-        key: 'search',
-        className: 'dshm-input dshm-grow',
-        type: 'search',
-        value: query,
-        placeholder: copy.search,
-        disabled: api === undefined,
-        onChange: (event) => setQuery(event.target.value),
-      }),
-      h('select', {
-        key: 'scope',
-        className: 'dshm-select',
-        value: scope,
-        disabled: api === undefined,
-        onChange: (event) => setScope(event.target.value),
-      }, [
-        h('option', { key: 'all', value: 'all' }, copy.allScopes),
-        h('option', { key: 'global', value: 'global' }, copy.global),
-        h('option', { key: 'project', value: 'project' }, copy.project),
-      ]),
-      h('select', {
-        key: 'kind',
-        className: 'dshm-select',
-        value: kind,
-        disabled: api === undefined,
-        onChange: (event) => setKind(event.target.value),
-      }, [h('option', { key: 'any', value: '' }, copy.allKinds), ...kindOptions]),
-      h('select', {
-        key: 'project',
-        className: 'dshm-select',
-        value: project,
-        disabled: api === undefined || projects.length === 0,
-        onChange: (event) => setProject(event.target.value),
-      }, projects.map((row) => h('option', { key: row.slug, value: row.slug }, `${row.name} (${row.count})`))),
-      h('button', {
-        key: 'add',
-        type: 'button',
-        className: 'dshm-btn dshm-btn-primary',
-        disabled: api === undefined,
-        onClick: () => setFormOpen((open) => !open),
-      }, copy.add),
-    ])
-
-    const form = formOpen ? h('form', { key: 'form', className: 'dshm-form', onSubmit }, [
-      h('div', { key: 'row', className: 'dshm-form-row' }, [
-        h('select', {
-          key: 'scope',
-          className: 'dshm-select',
-          value: draft.scope,
-          onChange: (event) => setDraftField('scope', event.target.value),
-        }, [
+    const memoriesPanel = h('div', { key: 'panel-memories', className: 'dshm-panel' }, [
+      api === undefined ? h('p', { key: 'unavail', className: 'dshm-status dshm-error' }, copy.unavailable) : null,
+      overview !== null ? h('p', { key: 'stats', className: 'dshm-note' }, `${copy.global} ${overview.globalCount ?? 0} ${copy.unit} · ${projects.length} ${copy.project}`) : null,
+      h('div', { key: 'toolbar', className: 'dshm-toolbar' }, [
+        h('input', { key: 'search', className: 'dshm-input dshm-grow', type: 'search', value: query, placeholder: copy.search, disabled: !api, onChange: (e) => setQuery(e.target.value) }),
+        h('select', { key: 'scope', className: 'dshm-select', value: scope, disabled: !api, onChange: (e) => setScope(e.target.value) }, [
+          h('option', { key: 'all', value: 'all' }, copy.allScopes),
           h('option', { key: 'global', value: 'global' }, copy.global),
           h('option', { key: 'project', value: 'project' }, copy.project),
         ]),
-        h('select', {
-          key: 'kind',
-          className: 'dshm-select',
-          value: draft.kind,
-          onChange: (event) => setDraftField('kind', event.target.value),
-        }, kindOptions),
+        h('select', { key: 'kind', className: 'dshm-select', value: kind, disabled: !api, onChange: (e) => setKind(e.target.value) }, [h('option', { key: 'any', value: '' }, copy.allKinds), ...kindOptions]),
+        h('select', { key: 'proj', className: 'dshm-select', value: project, disabled: !api || projects.length === 0, onChange: (e) => setProject(e.target.value) },
+          projects.map((r) => h('option', { key: r.slug, value: r.slug }, `${r.name} (${r.count})`))),
+        h('button', { key: 'add', type: 'button', className: 'dshm-btn dshm-btn-primary', disabled: !api, onClick: () => setFormOpen((o) => !o) }, copy.add),
       ]),
-      h('input', {
-        key: 'title',
-        className: 'dshm-input',
-        style: { width: '100%' },
-        value: draft.title,
-        placeholder: copy.titlePlaceholder,
-        onChange: (event) => setDraftField('title', event.target.value),
-      }),
-      h('textarea', {
-        key: 'body',
-        className: 'dshm-area',
-        value: draft.body,
-        placeholder: copy.bodyPlaceholder,
-        onChange: (event) => setDraftField('body', event.target.value),
-      }),
-      h('input', {
-        key: 'tags',
-        className: 'dshm-input',
-        style: { width: '100%' },
-        value: draft.tags,
-        placeholder: copy.tagsPlaceholder,
-        onChange: (event) => setDraftField('tags', event.target.value),
-      }),
-      h('div', { key: 'actions', className: 'dshm-actions' }, [
-        h('button', { key: 'save', type: 'submit', className: 'dshm-btn dshm-btn-primary', disabled: busy }, copy.save),
-        h('button', { key: 'cancel', type: 'button', className: 'dshm-btn', onClick: () => setFormOpen(false) }, copy.cancel),
-      ]),
-    ]) : null
-
-    const list = loading && entries.length === 0
-      ? h('p', { key: 'loading', className: 'dshm-empty' }, copy.loading)
-      : entries.length === 0
-        ? h('p', { key: 'empty', className: 'dshm-empty' }, copy.empty)
-        : h('ul', { key: 'list', className: 'dshm-list' }, entries.map((entry) =>
-          h(EntryRow, { key: `${entry.scope}:${entry.id}`, entry, copy, busy, onForget })))
-
-    const drafts = staged.length > 0
-      ? h('section', { key: 'drafts', className: 'dshm-card' }, [
-        h('h3', { key: 'title', className: 'dshm-section-title' }, copy.drafts),
-        h('ul', { key: 'list', className: 'dshm-list' }, staged.map((row) =>
-          h(DraftRow, { key: row.name, draft: row, copy, busy, onPromote, onDiscard }))),
-      ])
-      : null
-
-    const tabList = h('div', { key: 'tabs', className: 'dshm-tabs', role: 'tablist' }, [
-      h('button', {
-        key: 'memories',
-        type: 'button',
-        role: 'tab',
-        'aria-selected': tab === 'memories',
-        className: `dshm-tab${tab === 'memories' ? ' dshm-tab-active' : ''}`,
-        onClick: () => setTab('memories'),
-      }, copy.tabMemories),
-      h('button', {
-        key: 'persona',
-        type: 'button',
-        role: 'tab',
-        'aria-selected': tab === 'persona',
-        className: `dshm-tab${tab === 'persona' ? ' dshm-tab-active' : ''}${personaLocked ? ' dshm-tab-locked' : ''}`,
-        onClick: () => setTab('persona'),
-      }, personaLocked ? `🔒 ${copy.tabPersona}` : copy.tabPersona),
-      h('button', {
-        key: 'config',
-        type: 'button',
-        role: 'tab',
-        'aria-selected': tab === 'config',
-        className: `dshm-tab${tab === 'config' ? ' dshm-tab-active' : ''}`,
-        onClick: () => setTab('config'),
-      }, copy.tabConfig),
+      formOpen ? h('form', { key: 'form', className: 'dshm-form', onSubmit: onSubmitFact }, [
+        h('div', { key: 'row', className: 'dshm-form-row' }, [
+          h('select', { key: 'sc', className: 'dshm-select', value: draft.scope, onChange: (e) => setDraft((d) => ({ ...d, scope: e.target.value })) }, [
+            h('option', { key: 'g', value: 'global' }, copy.global),
+            h('option', { key: 'p', value: 'project' }, copy.project),
+          ]),
+          h('select', { key: 'k', className: 'dshm-select', value: draft.kind, onChange: (e) => setDraft((d) => ({ ...d, kind: e.target.value })) }, kindOptions),
+        ]),
+        h('input', { key: 't', className: 'dshm-input', style: { width: '100%' }, value: draft.title, placeholder: copy.titlePlaceholder, onChange: (e) => setDraft((d) => ({ ...d, title: e.target.value })) }),
+        h('textarea', { key: 'b', className: 'dshm-area', value: draft.body, placeholder: copy.bodyPlaceholder, onChange: (e) => setDraft((d) => ({ ...d, body: e.target.value })) }),
+        h('input', { key: 'tags', className: 'dshm-input', style: { width: '100%' }, value: draft.tags, placeholder: copy.tagsPlaceholder, onChange: (e) => setDraft((d) => ({ ...d, tags: e.target.value })) }),
+        h('div', { key: 'acts', className: 'dshm-actions' }, [
+          h('button', { key: 'save', type: 'submit', className: 'dshm-btn dshm-btn-primary', disabled: busy }, copy.save),
+          h('button', { key: 'cancel', type: 'button', className: 'dshm-btn', onClick: () => setFormOpen(false) }, copy.cancel),
+        ]),
+      ]) : null,
+      h('p', { key: 'cnt', className: 'dshm-note' }, `${entries.length} / ${total} ${copy.unit}`),
+      loading && entries.length === 0
+        ? h('p', { key: 'load', className: 'dshm-empty' }, copy.loading)
+        : entries.length === 0
+          ? h('p', { key: 'empty', className: 'dshm-empty' }, copy.empty)
+          : h('ul', { key: 'list', className: 'dshm-list' }, entries.map((entry) => h(EntryRow, { key: `${entry.scope}:${entry.id}`, entry, copy, busy, onForget }))),
+      staged.length > 0 ? h('section', { key: 'drafts', className: 'dshm-card' }, staged.map((d) =>
+        h('div', { key: d.name, className: 'dshm-entry-head' }, [
+          h('span', { key: 'n', className: 'dshm-entry-title' }, d.name),
+          h('button', { key: 'p', type: 'button', className: 'dshm-btn dshm-btn-primary', onClick: () => api.promoteSkill({ name: d.name }).then(loadOverview) }, copy.promote),
+          h('button', { key: 'x', type: 'button', className: 'dshm-btn', onClick: () => api.discardSkill({ name: d.name }).then(loadOverview) }, copy.discard),
+        ]))) : null,
     ])
 
-    // The two tabs keep the store's CONTENT and the plugin's SETTINGS apart: one
-    // page, one place to look, and neither surface buries the other.
-    const memoriesPanel = h('div', { key: 'panel-memories', role: 'tabpanel', className: 'dshm-panel' }, [
-      api === undefined ? h('p', { key: 'unavailable', className: 'dshm-status dshm-error' }, copy.unavailable) : null,
-      overview !== null && stats !== null ? stats : null,
-      toolbar,
-      form,
-      h('p', { key: 'count', className: 'dshm-note' }, `${entries.length} / ${total} ${copy.unit}`),
-      list,
-      drafts,
-      error !== null ? h('p', { key: 'error', className: 'dshm-status dshm-error' }, error) : null,
-      notice !== null ? h('p', { key: 'notice', className: 'dshm-status dshm-ok' }, notice) : null,
-    ])
-
-    const configPanel = h('div', { key: 'panel-config', role: 'tabpanel', className: 'dshm-panel' }, [
-      h(Card, {
-        key: 'tunables',
-        scope: props.scope,
-        useSnapshot: props.useSnapshot,
-        title: copy.tunables,
-        intro: false,
-        lang: copy.lang,
-      }),
-    ])
-
-    const personaPanel = h('div', { key: 'panel-persona', role: 'tabpanel', className: 'dshm-panel' }, [
-      h('p', { key: 'intro', className: 'dshm-note' }, copy.personaIntro),
-      api === undefined || typeof api.savePersona !== 'function'
-        ? h('p', { key: 'unavailable', className: 'dshm-status dshm-error' }, copy.unavailable)
-        : null,
-      h('textarea', {
-        key: 'text',
-        className: 'dshm-area',
-        rows: 14,
-        value: personaDraft,
-        placeholder: copy.personaPlaceholder,
-        disabled: api === undefined || personaBusy,
-        onChange: (event) => setPersonaDraft(event.target.value),
-      }),
-      h('label', { key: 'lock', className: 'dshm-inline' }, [
-        h('input', {
-          key: 'input',
-          className: 'dshm-check',
-          type: 'checkbox',
-          checked: personaLocked,
-          disabled: api === undefined || personaBusy,
-          onChange: (event) => setPersonaLocked(event.target.checked),
-        }),
-        copy.personaLock,
-      ]),
-      h('p', { key: 'lock-hint', className: 'dshm-note' }, copy.personaLockHint),
-      h('p', { key: 'budget', className: 'dshm-note' }, copy.personaBudgetNote),
-      h('div', { key: 'actions', className: 'dshm-actions' }, [
+    const rulesPanel = h('div', { key: 'panel-rules', className: 'dshm-panel' }, [
+      h('textarea', { key: 'ptext', className: 'dshm-area', rows: 8, value: personaDraft, placeholder: copy.personaPlaceholder, onChange: (e) => setPersonaDraft(e.target.value) }),
+      h('div', { key: 'pacts', className: 'dshm-actions' }, [
+        h('label', { key: 'lock', className: 'dshm-inline' }, [
+          h('input', { key: 'cb', className: 'dshm-check', type: 'checkbox', checked: personaLocked, onChange: (e) => setPersonaLocked(e.target.checked) }),
+          copy.personaLock,
+        ]),
         h('button', {
-          key: 'save',
-          type: 'button',
-          className: 'dshm-btn dshm-btn-primary',
-          disabled: personaBusy || api === undefined,
-          onClick: onSavePersona,
+          key: 'psave', type: 'button', className: 'dshm-btn dshm-btn-primary', disabled: !api,
+          onClick: async () => { await api.savePersona({ text: personaDraft, locked: personaLocked }); setNotice(copy.personaSaved) },
         }, copy.personaSave),
       ]),
-      notice !== null ? h('p', { key: 'notice', className: 'dshm-status dshm-ok' }, notice) : null,
-      error !== null ? h('p', { key: 'error', className: 'dshm-status dshm-error' }, error) : null,
+      h('form', {
+        key: 'rform', className: 'dshm-form',
+        onSubmit: async (e) => {
+          e.preventDefault()
+          if (!api || !ruleDraft.title.trim() || !ruleDraft.body.trim()) return
+          await api.saveRule(ruleDraft)
+          setRuleDraft({ title: '', body: '', enforcement: ruleDraft.enforcement })
+          await loadRulesAndPersona()
+        },
+      }, [
+        h('div', { key: 'rr', className: 'dshm-form-row' }, [
+          h('select', { key: 'enf', className: 'dshm-select', value: ruleDraft.enforcement, onChange: (e) => setRuleDraft((r) => ({ ...r, enforcement: e.target.value })) }, [
+            h('option', { key: 'soft', value: 'soft' }, 'soft'),
+            h('option', { key: 'hard', value: 'hard' }, 'hard'),
+          ]),
+          h('input', { key: 'rt', className: 'dshm-input dshm-grow', value: ruleDraft.title, placeholder: copy.titlePlaceholder, onChange: (e) => setRuleDraft((r) => ({ ...r, title: e.target.value })) }),
+        ]),
+        h('textarea', { key: 'rb', className: 'dshm-area', value: ruleDraft.body, placeholder: copy.bodyPlaceholder, onChange: (e) => setRuleDraft((r) => ({ ...r, body: e.target.value })) }),
+        h('div', { key: 'ra', className: 'dshm-actions' }, [
+          h('button', { key: 'rsave', type: 'submit', className: 'dshm-btn dshm-btn-primary' }, copy.addRule),
+        ]),
+      ]),
+      h('ul', { key: 'rlist', className: 'dshm-list' }, rulesList.map((r) =>
+        h('li', { key: r.id, className: 'dshm-entry' }, [
+          h('div', { key: 'h', className: 'dshm-entry-head' }, [
+            h('h4', { key: 't', className: 'dshm-entry-title' }, r.title),
+            h('span', { key: 'e', className: `dshm-badge${r.enforcement === 'hard' ? ' dshm-badge-global' : ''}` }, r.enforcement),
+          ]),
+          h('p', { key: 'b', className: 'dshm-body' }, r.body),
+          h('div', { key: 'a', className: 'dshm-actions' }, [
+            h('button', { key: 'd', type: 'button', className: 'dshm-btn', onClick: () => api.removeRule({ id: r.id }).then(loadRulesAndPersona) }, copy.forget),
+          ]),
+        ]))),
     ])
 
-    const children = [head]
-    if (overview !== null) children.push(h('p', { key: 'store', className: 'dshm-path' }, `${copy.store}: ${overview.storePath}`))
-    children.push(tabList)
-    children.push(tab === 'config' ? configPanel : tab === 'persona' ? personaPanel : memoriesPanel)
-    return h('div', { className: 'dshm-page' }, children)
+    const commitmentsPanel = h('div', { key: 'panel-commitments', className: 'dshm-panel' }, [
+      commitmentsList.length === 0
+        ? h('p', { key: 'empty', className: 'dshm-empty' }, copy.empty)
+        : h('ul', { key: 'clist', className: 'dshm-list' }, commitmentsList.map((c) =>
+          h('li', { key: c.id, className: 'dshm-entry' }, [
+            h('div', { key: 'h', className: 'dshm-entry-head' }, [
+              h('span', { key: 't', className: 'dshm-entry-title' }, c.text),
+              h('span', { key: 's', className: `dshm-badge${c.status === 'open' ? ' dshm-badge-global' : ''}` }, c.status),
+            ]),
+            h('div', { key: 'a', className: 'dshm-actions' }, [
+              c.status !== 'done' ? h('button', { key: 'done', type: 'button', className: 'dshm-btn dshm-btn-primary', onClick: () => api.setCommitmentStatus({ id: c.id, status: 'done' }).then(loadCommitments) }, copy.done) : null,
+              c.status !== 'dropped' ? h('button', { key: 'drop', type: 'button', className: 'dshm-btn', onClick: () => api.setCommitmentStatus({ id: c.id, status: 'dropped' }).then(loadCommitments) }, copy.drop) : null,
+            ]),
+          ]))),
+    ])
+
+    const configPanel = h('div', { key: 'panel-config', className: 'dshm-panel' }, [
+      h(Card, { key: 'tunables', scope: props.scope, useSnapshot: props.useSnapshot, title: copy.tunables, intro: false, lang: copy.lang }),
+    ])
+
+    return h('div', { className: 'dshm-page' }, [
+      h('div', { key: 'head', className: 'dshm-head' }, [h('h2', { key: 'title', className: 'dshm-title' }, copy.title)]),
+      overview !== null ? h('p', { key: 'store', className: 'dshm-path' }, `${copy.store}: ${overview.storePath}`) : null,
+      tabList,
+      error !== null ? h('p', { key: 'err', className: 'dshm-status dshm-error' }, error) : null,
+      notice !== null ? h('p', { key: 'ok', className: 'dshm-status dshm-ok' }, notice) : null,
+      tab === 'config' ? configPanel : tab === 'rules' ? rulesPanel : tab === 'commitments' ? commitmentsPanel : memoriesPanel,
+    ])
   }
 }
