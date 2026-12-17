@@ -15,11 +15,11 @@ import type { CommitmentRow, CommitmentStatus, FactRow, FeedbackSignal, MemoryKi
 import { checkDueCommitmentsAndNotify, transitionCommitment, upsertCommitment } from './commitments.js'
 import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, warmFactVectors } from './embeddings.js'
 import type { DenseOptions } from './embeddings.js'
-import { buildExtractionPrompt, indexSessionLogFile, indexTurns, parseExtractionResponse, reconcileCandidate } from './ingest.js'
+import { buildExtractionPrompt, indexSessionLogFile, indexTurns, linkExistingEntitiesAndEdges, parseExtractionResponse, reconcileCandidate } from './ingest.js'
 import type { EntityReconciler, ExtractedCandidate, ReconcileOutcome, TurnInput } from './ingest.js'
 import { hasLegacyData, migrateLegacyStore } from './migrate.js'
 import type { MigrationReport } from './migrate.js'
-import { appendOp, exportMarkdownView, replayOplogs } from './oplog.js'
+import { appendOp, exportBootstrapSnapshot, exportMarkdownView, replayOplogs } from './oplog.js'
 import type { ReplayStats } from './oplog.js'
 import { autoRecallForTurn, renderFactDetail, renderSessionContext, retrieveEpisodes, retrieveFacts, suggestVocabulary } from './retrieve.js'
 import type { EpisodeExcerpt, RetrievalHit, RetrieveOptions } from './retrieve.js'
@@ -69,6 +69,7 @@ export class MemoryEngine {
   dense: DenseOptions
   barkConfigPath: string
   barkGroup: string
+  private warming = false
 
   constructor(options: MemoryEngineOptions) {
     this.memoriesDir = resolve(options.memoriesDir)
@@ -108,10 +109,46 @@ export class MemoryEngine {
 
   async resolveScope(cwd?: string): Promise<ScopeIdentity> {
     const identity = await resolveScopeIdentity(cwd, this.dshHome, this.projectRootMarkers)
-    const existing = this.db.getScope(identity.scopeId)
-    if (existing === undefined || existing.rootPath !== identity.rootPath) {
-      this.db.upsertScope(identity)
+    const direct = this.db.getScope(identity.scopeId)
+    if (direct !== undefined) {
+      if (direct.rootPath !== identity.rootPath || (direct.canonicalOrigin === '' && identity.canonicalOrigin !== '')) {
+        this.db.upsertScope({
+          ...direct,
+          canonicalOrigin: direct.canonicalOrigin || identity.canonicalOrigin,
+          rootPath: identity.rootPath,
+        })
+      }
+      return {
+        ...identity,
+        scopeId: direct.scopeId,
+        displayName: direct.displayName || identity.displayName,
+        canonicalOrigin: direct.canonicalOrigin || identity.canonicalOrigin,
+        legacySlug: direct.legacySlug || identity.legacySlug,
+      }
     }
+    const matched = identity.kind === 'project'
+      ? this.db.findScopeByOriginOrSlug(identity.canonicalOrigin, identity.legacySlug)
+      : undefined
+    if (matched !== undefined) {
+      const mergedOrigin = matched.canonicalOrigin || identity.canonicalOrigin
+      this.db.upsertScope({
+        scopeId: matched.scopeId,
+        kind: matched.kind,
+        canonicalOrigin: mergedOrigin,
+        displayName: matched.displayName || identity.displayName,
+        rootPath: identity.rootPath,
+        legacySlug: matched.legacySlug || identity.legacySlug,
+      })
+      return {
+        scopeId: matched.scopeId,
+        kind: matched.kind,
+        canonicalOrigin: mergedOrigin,
+        displayName: matched.displayName || identity.displayName,
+        rootPath: identity.rootPath,
+        legacySlug: matched.legacySlug || identity.legacySlug,
+      }
+    }
+    this.db.upsertScope(identity)
     return identity
   }
 
@@ -121,6 +158,10 @@ export class MemoryEngine {
 
   async exportMarkdown(): Promise<string[]> {
     return await exportMarkdownView(this.db, this.memoriesDir)
+  }
+
+  async exportBootstrap(): Promise<{ readonly file: string; readonly count: number }> {
+    return await exportBootstrapSnapshot(this.db, this.memoriesDir, this.host)
   }
 
   /* --------------------------------------------------------------- Persona --- */
@@ -397,7 +438,17 @@ export class MemoryEngine {
   /* ---------------------------------------------------------------- Maintenance --- */
 
   async warmVectors(batchSize = 24, signal?: AbortSignal) {
-    return await warmFactVectors(this.db, this.dense, batchSize, signal)
+    if (this.warming) return { embedded: 0, skipped: 0 }
+    this.warming = true
+    try {
+      return await warmFactVectors(this.db, this.dense, batchSize, signal)
+    } finally {
+      this.warming = false
+    }
+  }
+
+  linkEntitiesAndEdges(now = Date.now()) {
+    return linkExistingEntitiesAndEdges(this.db, now)
   }
 
   async migrateLegacy(options?: { readonly createBackup?: boolean; readonly indexSessions?: boolean; readonly force?: boolean; readonly denseDbPath?: string }): Promise<MigrationReport> {

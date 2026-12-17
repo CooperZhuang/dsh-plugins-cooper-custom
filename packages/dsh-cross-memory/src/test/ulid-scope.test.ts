@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { MemoryEngine } from '../core/engine.js'
 import { resolveScopeIdentity } from '../core/scope.js'
 import { isUlid, ulid } from '../core/ulid.js'
 
@@ -66,4 +67,51 @@ test('sessions opened inside $DSH_HOME or without cwd map cleanly to global scop
   assert.equal((await resolveScopeIdentity(undefined, dshHome)).scopeId, 'global')
   assert.equal((await resolveScopeIdentity(dshHome, dshHome)).scopeId, 'global')
   assert.equal((await resolveScopeIdentity(sub, dshHome)).scopeId, 'global')
+})
+
+test('MemoryEngine.resolveScope matches unique legacySlug when origin is missing but isolates distinct origins', async (t) => {
+  const base = await mkdtemp(join(tmpdir(), 'dsh-v1-scope-slug-'))
+  const memDir = join(base, 'memories')
+  const dshHome = join(base, 'dsh-home')
+  const pcNoGit = join(base, 'pc', 'my-app')
+  const distinctGit = join(base, 'other', 'my-app')
+  t.after(() => rm(base, { recursive: true, force: true }))
+
+  await mkdir(memDir, { recursive: true })
+  await mkdir(dshHome, { recursive: true })
+  await mkdir(pcNoGit, { recursive: true })
+  await mkdir(join(distinctGit, '.git'), { recursive: true })
+  await writeFile(join(pcNoGit, '.git'), 'gitdir: missing\n', 'utf8').catch(() => undefined)
+  await rm(join(pcNoGit, '.git'), { force: true })
+  await writeFile(join(pcNoGit, 'marker.txt'), 'x', 'utf8')
+  await writeFile(join(distinctGit, '.git', 'config'), '[remote "origin"]\n\turl = git@github.com:orgB/my-app.git\n', 'utf8')
+
+  const engine = new MemoryEngine({ memoriesDir: memDir, dshHome, projectRootMarkers: ['.git', 'marker.txt'] })
+  engine.db.upsertScope({
+    scopeId: 'proj:slug:my-app',
+    kind: 'project',
+    canonicalOrigin: '',
+    displayName: 'my-app',
+    rootPath: '',
+    legacySlug: 'my-app',
+    updatedAt: 1000,
+  })
+
+  // Checkout without git origin resolves cleanly to existing unique `proj:slug:my-app`
+  const resolvedNoGit = await engine.resolveScope(pcNoGit)
+  assert.equal(resolvedNoGit.scopeId, 'proj:slug:my-app')
+
+  // Backfill origin onto proj:slug:my-app, then check a distinct git remote is NOT merged into it
+  engine.db.upsertScope({
+    scopeId: 'proj:slug:my-app',
+    kind: 'project',
+    canonicalOrigin: 'github.com/orgA/my-app',
+    displayName: 'my-app',
+    rootPath: '',
+    legacySlug: 'my-app',
+    updatedAt: 2000,
+  })
+  const resolvedOther = await engine.resolveScope(distinctGit)
+  assert.notEqual(resolvedOther.scopeId, 'proj:slug:my-app')
+  engine.close()
 })

@@ -329,9 +329,10 @@ export async function migrateLegacyStore(
       } catch {
         // legacy project without project.json
       }
+      const slugNorm = slugifyName(slug)
       const scopeId = origin.length > 0
         ? computeProjectScopeId(origin, rootPath || slug)
-        : computeProjectScopeId(undefined, rootPath || `legacy:${slug}`)
+        : `proj:slug:${slugNorm}`
       const live = await readMarkdownDir(join(projDir, 'entries'), 'project', false)
       const arch = await readMarkdownDir(join(projDir, 'archive'), 'project', true)
       projectBundles.push({
@@ -507,7 +508,7 @@ export async function migrateLegacyStore(
   })
 
   // Record a lightweight migration marker op on this host
-  await appendOp(memoriesDir, options.host, 'scope.upsert', {
+  await appendOp(memoriesDir, options.host ?? 'local', 'scope.upsert', {
     scopeId: 'global',
     kind: 'global',
     canonicalOrigin: '',

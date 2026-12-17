@@ -11,6 +11,7 @@
  *
  * @module dsh-cross-memory
  */
+import { createRequire } from 'node:module'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, LlmRuntime, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent, SessionStartSource } from '@deepseek-ai/dsh-agent'
@@ -40,6 +41,15 @@ export const name = 'memories'
 export const inject = ['tools', 'commands'] as const
 export { Config, isCatchAllDirectory }
 
+const PLUGIN_VERSION = (() => {
+  try {
+    const req = createRequire(import.meta.url)
+    return String((req('../package.json') as { version?: unknown }).version ?? '1.0.2')
+  } catch {
+    return '1.0.2'
+  }
+})()
+
 export function isSubagentSession(session: Session): boolean {
   const header = session.header as unknown as { parentSessionId?: unknown; agentType?: unknown }
   return typeof header.parentSessionId === 'string' && header.parentSessionId.length > 0
@@ -48,7 +58,9 @@ export function isSubagentSession(session: Session): boolean {
 interface SessionRuntimeState {
   pushedContext: boolean
   mode: 'on' | 'off'
+  lastRecalledUserSeq: number
   recalledFactIds: Set<string>
+  recalledEpisodeKeys: Set<string>
 }
 
 interface SettingsDomainLike {
@@ -92,13 +104,14 @@ function collectSessionTurns(session: Session, afterSeq = 0): TurnInput[] {
   return turns
 }
 
-/** Extract the latest user turn text from `agent.session`. */
-function latestUserTurnText(session: Session): string {
+/** Extract the latest user turn `(seq, text)` from `agent.session`. */
+function latestUserTurn(session: Session): { readonly seq: number; readonly text: string } | undefined {
   const turns = collectSessionTurns(session, 0)
   for (let i = turns.length - 1; i >= 0; i -= 1) {
-    if (turns[i]?.role === 'user') return turns[i]!.text
+    const turn = turns[i]
+    if (turn?.role === 'user') return { seq: turn.seq, text: turn.text }
   }
-  return ''
+  return undefined
 }
 
 export class MemoriesRuntime {
@@ -113,6 +126,7 @@ export class MemoriesRuntime {
   private readonly sessionStates = new Map<string, SessionRuntimeState>()
   private readonly extractTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private periodicTimer: ReturnType<typeof setTimeout> | undefined
+  private warmTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
 
   constructor(ctx: Context, config: MemoriesConfig, readSettings: () => MemoriesSettings, log: MemoryLog) {
@@ -143,12 +157,29 @@ export class MemoriesRuntime {
 
   notifyWrite(): void {
     this.sync.notifyWrite()
+    this.scheduleWarmVectors(3_000)
+  }
+
+  scheduleWarmVectors(delayMs = 3_000): void {
+    if (this.disposed) return
+    if (this.warmTimer !== undefined) clearTimeout(this.warmTimer)
+    this.warmTimer = setTimeout(() => {
+      this.warmTimer = undefined
+      if (this.disposed) return
+      const s = this.settings
+      if (!s.denseEnabled) return
+      this.engine.dense = { enabled: s.denseEnabled, url: s.denseUrl, model: s.denseModel }
+      void this.engine.warmVectors(24).then(({ embedded, skipped }) => {
+        if (embedded > 0) this.log.info('dsh-cross-memory: warmed %d fact vectors (%d already up to date)', embedded, skipped)
+      }).catch(() => undefined)
+    }, Math.max(0, delayMs))
+    this.warmTimer.unref?.()
   }
 
   private stateOf(sessionId: string): SessionRuntimeState {
     let state = this.sessionStates.get(sessionId)
     if (state === undefined) {
-      state = { pushedContext: false, mode: 'on', recalledFactIds: new Set() }
+      state = { pushedContext: false, mode: 'on', lastRecalledUserSeq: -1, recalledFactIds: new Set(), recalledEpisodeKeys: new Set() }
       this.sessionStates.set(sessionId, state)
     }
     return state
@@ -158,7 +189,9 @@ export class MemoriesRuntime {
     const st = this.sessionStates.get(session.id)
     if (st !== undefined) {
       st.pushedContext = false
+      st.lastRecalledUserSeq = -1
       st.recalledFactIds.clear()
+      st.recalledEpisodeKeys.clear()
     }
   }
 
@@ -199,16 +232,17 @@ export class MemoriesRuntime {
         }))
         this.log.debug('dsh-cross-memory: pushed context into session %s (%d rules)', agent.session.id, rendered.includedRuleIds.length)
       }
-      return messages
     }
 
-    if (s.recallMode !== 'on-demand') return []
-    const turnText = latestUserTurnText(agent.session)
-    if (turnText.length === 0) return []
+    if (s.recallMode !== 'on-demand') return messages
+    const latest = latestUserTurn(agent.session)
+    if (latest === undefined || latest.seq === st.lastRecalledUserSeq) return messages
+    st.lastRecalledUserSeq = latest.seq
 
     this.engine.dense = { enabled: s.denseEnabled, url: s.denseUrl, model: s.denseModel }
-    const recall = await this.engine.autoRecall(turnText, scopeIds, {
+    const recall = await this.engine.autoRecall(latest.text, scopeIds, {
       alreadyRecalledIds: st.recalledFactIds,
+      alreadyRecalledEpisodeKeys: st.recalledEpisodeKeys,
       excludeSessionId: agent.session.id,
       minQueryChars: s.recallMinQueryChars,
       minTerms: s.recallMinTerms,
@@ -226,11 +260,29 @@ export class MemoriesRuntime {
         st.recalledFactIds.add(fid)
         this.engine.recordFeedback('fact', fid, 'used', agent.session.id, 'auto-recall')
       }
+      for (const ep of recall.episodes) {
+        st.recalledEpisodeKeys.add(`${ep.sessionId}:${Math.floor(ep.anchorSeq / 6)}`)
+      }
       messages.push(createUserMessage({
         content: [{ type: 'text', text: recall.text }],
         source: { kind: MEMORY_SOURCE_KIND, form: 'recall' },
       }))
-      this.log.info('dsh-cross-memory: session %s recalled %d facts + %d episodes', agent.session.id, recall.recalledFactIds.length, recall.episodes.length)
+      const qPreview = latest.text.replace(/\s+/gu, ' ').slice(0, 40)
+      const titles = recall.recalledHits.slice(0, 3).map((h) => h.title.slice(0, 30)).join(' | ')
+      this.log.info(
+        'dsh-cross-memory: session %s recalled %d facts + %d episodes%s (q=%s)',
+        agent.session.id,
+        recall.recalledFactIds.length,
+        recall.episodes.length,
+        titles.length > 0 ? ` [${titles}]` : '',
+        JSON.stringify(qPreview),
+      )
+      this.log.debug(
+        'dsh-cross-memory: session %s recall detail: facts=[%s] episodes=[%s]',
+        agent.session.id,
+        recall.recalledHits.map((h) => `${h.title}(${h.score.toFixed(4)})`).join(', '),
+        recall.episodes.map((ep) => `${ep.sessionId.slice(0, 12)}@${ep.anchorSeq}`).join(', '),
+      )
     }
     return messages
   }
@@ -352,7 +404,7 @@ export class MemoriesRuntime {
     const s = this.settings
     return [
       `memory home: ${this.engine.memoriesDir}`,
-      `database: ${this.engine.db.path} (active=${c.activeFacts}, history=${c.historicalFacts}, archived=${c.archivedFacts}, rules=${c.rules}, entities=${c.entities}, turns=${c.turns}, vectors=${c.vectors}, commitments=${c.openCommitments})`,
+      `database: ${this.engine.db.path} (active=${c.activeFacts}, history=${c.historicalFacts}, archived=${c.archivedFacts}, rules=${c.rules}, entities=${c.entities}, edges=${c.edges}, turns=${c.turns}, vectors=${c.vectors}, commitments=${c.openCommitments})`,
       `scope: ${scope.scopeId} (${scope.displayName})`,
       `recall: ${s.recallMode} (minScore=${s.recallMinScore}, minTerms=${s.recallMinTerms}, dense=${s.denseEnabled}, rag=${s.ragRecall})`,
       `auto-extract: ${s.autoExtract ? 'on' : 'off'}`,
@@ -363,6 +415,7 @@ export class MemoriesRuntime {
   dispose(): void {
     this.disposed = true
     if (this.periodicTimer !== undefined) clearTimeout(this.periodicTimer)
+    if (this.warmTimer !== undefined) clearTimeout(this.warmTimer)
     for (const timer of this.extractTimers.values()) clearTimeout(timer)
     this.extractTimers.clear()
     this.sync.stop()
@@ -618,7 +671,24 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
     if (replay.opsApplied > 0) log.info('dsh-cross-memory: replayed %d remote ops into memory.db', replay.opsApplied)
     if (migrated !== undefined && !migrated.skipped) {
       log.info('dsh-cross-memory: migrated legacy store (facts=%d, rules=%d, vectors=%d)', migrated.facts, migrated.rules, migrated.vectorsImported)
+      activeRuntime.notifyWrite()
     }
+    const c = activeRuntime.engine.db.counts()
+    const s = activeRuntime.settings
+    log.info(
+      'dsh-cross-memory: v%s ready (active=%d, rules=%d, entities=%d, edges=%d, vectors=%d, turns=%d, scopes=%d, dense=%s, recall=%s)',
+      PLUGIN_VERSION,
+      c.activeFacts,
+      c.rules,
+      c.entities,
+      c.edges,
+      c.vectors,
+      c.turns,
+      c.scopes,
+      s.denseEnabled ? 'on' : 'off',
+      s.recallMode,
+    )
+    activeRuntime.scheduleWarmVectors(5_000)
   }).catch((error: unknown) => {
     log.warn('dsh-cross-memory: init failed: %s', error instanceof Error ? error.message : String(error))
   })

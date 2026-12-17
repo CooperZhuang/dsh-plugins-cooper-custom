@@ -95,3 +95,40 @@ test('reconcileCandidate performs ADD, NOOP, and bi-temporal SUPERSEDE with sour
   assert.equal(db.listFacts({ includeHistory: false }).length, 1)
   db.close()
 })
+
+test('parseExtractionResponse & reconcileCandidate persist relations as graph edges and oplog entries', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-edges-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const db = new MemoryDb(dir)
+  db.upsertScope(GLOBAL_SCOPE)
+
+  const parsed = parseExtractionResponse(JSON.stringify({
+    items: [
+      {
+        layer: 'fact',
+        scope: 'global',
+        entity: 'MubeaInvoiceInsight',
+        relations: [{ target: 'Mubea_Common', relation: 'depends_on' }],
+        kind: 'fact',
+        title: 'Invoice Insight depends on Mubea_Common',
+        body: 'Runtime utilities come from Mubea_Common.',
+      },
+    ],
+  }))
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0]?.relations?.[0]?.target, 'Mubea_Common')
+
+  const outcome = await reconcileCandidate(db, dir, 'mac', 'global', parsed[0]!, 's2', undefined, undefined, 3000)
+  assert.equal(outcome.action, 'added')
+  const edges = db.listAllEdges()
+  assert.equal(edges.length, 1)
+  assert.equal(edges[0]?.relation, 'depends_on')
+
+  const db2 = new MemoryDb(':memory:')
+  db2.upsertScope(GLOBAL_SCOPE)
+  const { replayOplogs } = await import('../core/oplog.js')
+  await replayOplogs(db2, dir)
+  assert.equal(db2.listAllEdges().length, 1)
+  db.close()
+  db2.close()
+})

@@ -128,3 +128,52 @@ test('two machines writing concurrently sync cleanly over a bare git remote with
   macEngine.close()
   pcEngine.close()
 })
+
+test('exportBootstrapSnapshot + replayOplogs reconstructs full store identically with empty rootPath', async (t) => {
+  const srcDir = await mkdtemp(join(tmpdir(), 'dsh-v1-boot-src-'))
+  const dstDir = await mkdtemp(join(tmpdir(), 'dsh-v1-boot-dst-'))
+  t.after(async () => {
+    await rm(srcDir, { recursive: true, force: true })
+    await rm(dstDir, { recursive: true, force: true })
+  })
+
+  const src = new MemoryEngine({ memoriesDir: srcDir, host: 'mac-mini' })
+  await src.setPersona('- concise Chinese replies', true, 100)
+  src.db.upsertScope({
+    scopeId: 'proj:slug:alpha',
+    kind: 'project',
+    canonicalOrigin: '',
+    displayName: 'alpha',
+    rootPath: '/Users/cooper/Code/alpha',
+    legacySlug: 'alpha',
+    updatedAt: 100,
+  })
+  await src.upsertRule({ title: 'Hard rule', body: 'Use pnpm', enforcement: 'hard' }, 101)
+  const f1 = await src.writeFact({ scope: 'project', scopeId: 'proj:slug:alpha', entity: 'AlphaCore', title: 'Alpha port', body: 'Runs on 8100' }, { scopeId: 'proj:slug:alpha', kind: 'project', canonicalOrigin: '', displayName: 'alpha', rootPath: '/Users/cooper/Code/alpha', legacySlug: 'alpha' }, 102)
+  const e2 = src.db.ensureEntity({ scopeId: 'global', name: 'BetaService', aliases: ['beta'] })
+  src.db.upsertEdge({ fromEntityId: f1.fact.entityId!, relation: 'depends_on', toEntityId: e2.id, factId: f1.fact.id, validFrom: 103, createdAt: 103 })
+  await src.upsertCommitment({ scopeId: 'global', text: 'Ship 1.0.2', dueAt: 999999 }, 104)
+
+  const snap = await src.exportBootstrap()
+  assert.ok(snap.count >= 7)
+
+  await mkdir(join(dstDir, 'ops'), { recursive: true })
+  const rawBoot = await readFile(snap.file, 'utf8')
+  const { writeFile } = await import('node:fs/promises')
+  await writeFile(join(dstDir, 'ops', '0000-bootstrap.jsonl'), rawBoot, 'utf8')
+
+  const dst = new MemoryEngine({ memoriesDir: dstDir, host: 'cooper-pc' })
+  await dst.initialize()
+
+  assert.equal(dst.getPersona().text, '- concise Chinese replies')
+  assert.equal(dst.getPersona().locked, true)
+  assert.equal(dst.db.getScope('proj:slug:alpha')?.rootPath, '')
+  assert.equal(dst.db.listRules(undefined, false).length, 1)
+  assert.equal(dst.db.listAllEntities().length, 2)
+  assert.equal(dst.db.listFacts().length, 1)
+  assert.equal(dst.db.listAllEdges().length, 1)
+  assert.equal(dst.db.listCommitments().length, 1)
+
+  src.close()
+  dst.close()
+})

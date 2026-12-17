@@ -43,8 +43,8 @@ export interface ReplayStats {
 }
 
 /** Sanitize host name into a safe filename stem. */
-function safeHostName(host: string): string {
-  const cleaned = host.trim().toLowerCase().replace(/[^a-z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '')
+function safeHostName(host: string | undefined): string {
+  const cleaned = (host ?? '').trim().toLowerCase().replace(/[^a-z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '')
   return cleaned.length > 0 ? cleaned.slice(0, 48) : 'local'
 }
 
@@ -335,4 +335,88 @@ export async function exportMarkdownView(db: MemoryDb, memoriesDir: string): Pro
   }
 
   return written
+}
+
+/**
+ * Export a canonical `ops/0000-bootstrap.jsonl` snapshot containing every
+ * scope, persona, rule, entity, fact (including superseded/archived), edge,
+ * and commitment in `db` so a fresh machine reconstructs the full store
+ * deterministically from `ops/` alone without needing legacy Markdown files.
+ */
+export async function exportBootstrapSnapshot(
+  db: MemoryDb,
+  memoriesDir: string,
+  host: string,
+): Promise<{ readonly file: string; readonly count: number }> {
+  const safeHost = safeHostName(host)
+  const opsDir = join(memoriesDir, 'ops')
+  const file = join(opsDir, '0000-bootstrap.jsonl')
+  const lines: string[] = []
+  const applied: { readonly opId: string; readonly ts: number; readonly host: string }[] = []
+  const bootstrapTs = 1
+
+  const emit = (type: MemoryOpType, payload: Record<string, unknown>): void => {
+    const op: MemoryOp = {
+      opId: ulid(bootstrapTs),
+      ts: bootstrapTs,
+      host: safeHost,
+      type,
+      payload,
+    }
+    lines.push(JSON.stringify(op))
+    applied.push({ opId: op.opId, ts: op.ts, host: op.host })
+  }
+
+  for (const s of db.listScopes()) {
+    emit('scope.upsert', {
+      scopeId: s.scopeId,
+      kind: s.kind,
+      canonicalOrigin: s.canonicalOrigin,
+      displayName: s.displayName,
+      rootPath: '',
+      legacySlug: s.legacySlug,
+      updatedAt: s.updatedAt,
+    })
+  }
+
+  const personaText = db.getMeta('persona_text') ?? ''
+  if (personaText.length > 0) {
+    emit('persona.set', {
+      text: personaText,
+      locked: db.getMeta('persona_locked') === 'true',
+    })
+  }
+
+  for (const r of db.listRules(undefined, false)) {
+    emit('rule.upsert', { ...r })
+  }
+
+  for (const { entity, aliases } of db.listAllEntities()) {
+    emit('entity.upsert', {
+      id: entity.id,
+      scopeId: entity.scopeId,
+      name: entity.name,
+      kind: entity.kind,
+      summary: entity.summary,
+      aliases,
+    })
+  }
+
+  for (const f of db.listFacts({ includeHistory: true, includeArchived: true })) {
+    emit('fact.upsert', { ...f })
+  }
+
+  for (const e of db.listAllEdges()) {
+    emit('edge.upsert', { ...e })
+  }
+
+  for (const c of db.listCommitments()) {
+    emit('commitment.upsert', { ...c })
+  }
+
+  await writeAtomic(file, lines.length > 0 ? `${lines.join('\n')}\n` : '')
+  db.transaction(() => {
+    for (const op of applied) db.markOpApplied(op.opId, op.ts, op.host)
+  })
+  return { file, count: lines.length }
 }

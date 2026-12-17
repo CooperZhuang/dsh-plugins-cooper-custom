@@ -145,5 +145,26 @@ test('Cordis apply() injects prompt-cache-stable <rules> append-only and support
   assert.equal(stepDecision.messages[0], existingMsg)
   assert.equal(stepDecision.messages.length, 2)
 
+  // Step 1 on a new session emits both <rules> and <recall>, and tool-loop steps with same user seq do not repeat recall
+  const eventMap = new Map<number, unknown>([
+    [1, { type: 'user/message', seq: 1, time: Date.now(), data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Test Rule Fact Hello v1' }] } }],
+  ])
+  const liveAgent = {
+    session: {
+      id: 'sess-cordis-2',
+      header: { id: 'sess-cordis-2', version: 0, createdAt: Date.now(), isSeeded: false },
+      surface: { nodes: [1] },
+      eventAt: (seq: number) => eventMap.get(seq),
+    },
+  }
+  const s1 = await root.serial('agent/pre-step' as never, { agent: liveAgent } as never, async () => ({ kind: 'continue', messages: [existingMsg] })) as { messages: { content: { text: string }[] }[] }
+  assert.equal(s1.messages.length, 3, 'step 1 should emit both <rules> and <recall>')
+  assert.match(s1.messages[1]?.content[0]?.text ?? '', /<rules>/u)
+  assert.match(s1.messages[2]?.content[0]?.text ?? '', /Test Rule Fact/u)
+
+  // Subsequent tool-call step on same user seq=1 skips duplicate recall
+  const s2 = await root.serial('agent/pre-step' as never, { agent: liveAgent } as never, async () => ({ kind: 'continue', messages: [existingMsg] })) as { messages: unknown[] }
+  assert.equal(s2.messages.length, 1)
+
   await p.dispose?.()
 })

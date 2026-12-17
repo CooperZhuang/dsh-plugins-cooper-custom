@@ -14,12 +14,21 @@ import type { FactRow, MemoryDb } from './db.js'
 export const DEFAULT_DENSE_URL = 'http://127.0.0.1:11434'
 export const DEFAULT_DENSE_MODEL = 'qwen3-embedding:0.6b'
 export const DEFAULT_DENSE_FALLBACK_MIN_SCORE = 0.58
+export const DENSE_COOLDOWN_MS = 90_000
+
+const denseCooldownUntil = new Map<string, number>()
+
+/** Clear Ollama circuit-breaker cooldown (used by tests or after restarting Ollama). */
+export function resetDenseCooldown(): void {
+  denseCooldownUntil.clear()
+}
 
 export interface DenseOptions {
   readonly enabled: boolean
   readonly url: string
   readonly model: string
   readonly timeoutMs?: number
+  readonly retries?: number
 }
 
 export interface VectorSearchHit {
@@ -160,31 +169,44 @@ export async function startLocalOllama(
   return { started: false, reason: 'timed out waiting for ollama' }
 }
 
-/** Call Ollama `/api/embed` and return unit-normalized Float32Arrays. Returns `[]` on error. */
+/** Call Ollama `/api/embed` and return unit-normalized Float32Arrays. Returns `[]` on error (with circuit-breaker cooldown). */
 export async function embedTexts(
   texts: readonly string[],
-  options: Pick<DenseOptions, 'url' | 'model' | 'timeoutMs'>,
+  options: Pick<DenseOptions, 'url' | 'model' | 'timeoutMs' | 'retries'>,
   signal?: AbortSignal,
 ): Promise<Float32Array[]> {
   if (texts.length === 0) return []
-  const endpoint = `${options.url.replace(/\/+$/u, '')}/api/embed`
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const baseUrl = options.url.replace(/\/+$/u, '')
+  const key = `${baseUrl}|${options.model}`
+  if (Date.now() < (denseCooldownUntil.get(key) ?? 0)) return []
+
+  const endpoint = `${baseUrl}/api/embed`
+  const maxAttempts = Math.max(1, (options.retries ?? 1) + 1)
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     if (signal?.aborted) return []
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model: options.model, input: texts }),
-        signal: combineSignal(options.timeoutMs ?? 4_000, signal),
+        signal: combineSignal(options.timeoutMs ?? 2_000, signal),
       })
-      if (!response.ok) return []
+      if (!response.ok) {
+        denseCooldownUntil.set(key, Date.now() + DENSE_COOLDOWN_MS)
+        return []
+      }
       const payload = (await response.json()) as { embeddings?: unknown }
-      if (!Array.isArray(payload.embeddings) || payload.embeddings.length !== texts.length) return []
+      if (!Array.isArray(payload.embeddings) || payload.embeddings.length !== texts.length) {
+        denseCooldownUntil.set(key, Date.now() + DENSE_COOLDOWN_MS)
+        return []
+      }
+      denseCooldownUntil.delete(key)
       return payload.embeddings.map((row) => normalizeVector(Float32Array.from(row as number[])))
     } catch {
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 150))
+      if (attempt + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 150))
     }
   }
+  if (!signal?.aborted) denseCooldownUntil.set(key, Date.now() + DENSE_COOLDOWN_MS)
   return []
 }
 

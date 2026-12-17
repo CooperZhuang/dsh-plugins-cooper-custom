@@ -13,6 +13,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { SQLInputValue } from 'node:sqlite'
+import { normalizeGitUrl } from '../git-origin.js'
 import { tokenizeForFts } from './tokenize.js'
 import { ulid } from './ulid.js'
 
@@ -225,10 +226,11 @@ CREATE INDEX IF NOT EXISTS idx_facts_entity ON facts(entity_id, valid_to);
 CREATE INDEX IF NOT EXISTS idx_facts_legacy ON facts(scope_id, legacy_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
-  fact_id UNINDEXED,
   title_tok,
   keys_tok,
   body_tok,
+  content='',
+  contentless_delete=1,
   tokenize='unicode61'
 );
 
@@ -256,12 +258,12 @@ CREATE TABLE IF NOT EXISTS turns (
   source_file TEXT NOT NULL DEFAULT '',
   UNIQUE(session_id, seq)
 );
-CREATE INDEX IF NOT EXISTS idx_turns_session_seq ON turns(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_turns_scope_ts ON turns(scope_id, ts DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
-  turn_id UNINDEXED,
   text_tok,
+  content='',
+  contentless_delete=1,
   tokenize='unicode61'
 );
 
@@ -416,6 +418,78 @@ export class MemoryDb {
     this.db.exec('PRAGMA busy_timeout = 5000;')
     this.db.exec('PRAGMA temp_store = MEMORY;')
     this.db.exec(SCHEMA_SQL)
+    this.migrateFtsIfNeeded()
+  }
+
+  /** Upgrade pre-1.0.2 FTS5 tables to contentless storage and drop duplicate indexes. */
+  private migrateFtsIfNeeded(): void {
+    const factsFtsSql = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='facts_fts'").get() as { sql?: string } | undefined)?.sql ?? ''
+    const turnsFtsSql = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='turns_fts'").get() as { sql?: string } | undefined)?.sql ?? ''
+    const dupIdx = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_turns_session_seq'").get() !== undefined
+
+    const needsFactsRebuild = !factsFtsSql.includes('contentless_delete')
+    const needsTurnsRebuild = !turnsFtsSql.includes('contentless_delete')
+    if (!needsFactsRebuild && !needsTurnsRebuild && !dupIdx) return
+
+    this.transaction(() => {
+      if (dupIdx) this.db.exec('DROP INDEX IF EXISTS idx_turns_session_seq;')
+      if (needsFactsRebuild) {
+        this.db.exec('DROP TABLE IF EXISTS facts_fts;')
+        this.db.exec(`
+          CREATE VIRTUAL TABLE facts_fts USING fts5(
+            title_tok,
+            keys_tok,
+            body_tok,
+            content='',
+            contentless_delete=1,
+            tokenize='unicode61'
+          );
+        `)
+        const insertFactFts = this.db.prepare('INSERT INTO facts_fts(rowid, title_tok, keys_tok, body_tok) VALUES (?, ?, ?, ?)')
+        const factRows = this.db.prepare('SELECT rowid, title, keys_json, tags_json, applies_to, body FROM facts').all() as {
+          rowid: number
+          title: string
+          keys_json: string
+          tags_json: string
+          applies_to: string
+          body: string
+        }[]
+        for (const r of factRows) {
+          const keys = parseJsonList(r.keys_json)
+          const tags = parseJsonList(r.tags_json)
+          insertFactFts.run(
+            r.rowid,
+            tokenizeForFts(r.title),
+            tokenizeForFts([...keys, ...tags, r.applies_to].join(' ')),
+            tokenizeForFts(r.body),
+          )
+        }
+      }
+      if (needsTurnsRebuild) {
+        this.db.exec('DROP TABLE IF EXISTS turns_fts;')
+        this.db.exec(`
+          CREATE VIRTUAL TABLE turns_fts USING fts5(
+            text_tok,
+            content='',
+            contentless_delete=1,
+            tokenize='unicode61'
+          );
+        `)
+        const insertTurnFts = this.db.prepare('INSERT INTO turns_fts(rowid, text_tok) VALUES (?, ?)')
+        const turnRows = this.db.prepare('SELECT rowid, text FROM turns').all() as { rowid: number; text: string }[]
+        for (const r of turnRows) {
+          insertTurnFts.run(r.rowid, tokenizeForFts(r.text))
+        }
+      }
+    })
+
+    if (this.path !== ':memory:' && (needsFactsRebuild || needsTurnsRebuild)) {
+      try {
+        this.db.exec('VACUUM;')
+      } catch {
+        // ignore if another connection temporarily holds a snapshot lock
+      }
+    }
   }
 
   /** Monotonically increments on every mutation so readers can invalidate lightweight caches cleanly. */
@@ -531,6 +605,42 @@ export class MemoryDb {
       legacySlug: String(row['legacy_slug'] ?? ''),
       updatedAt: Number(row['updated_at'] ?? 0),
     }))
+  }
+
+  listScopes(): ScopeRow[] {
+    const rows = this.db.prepare('SELECT * FROM scopes ORDER BY scope_id ASC').all() as Record<string, unknown>[]
+    return rows.map((row) => ({
+      scopeId: String(row['scope_id']),
+      kind: String(row['kind']) === 'project' ? 'project' : 'global',
+      canonicalOrigin: String(row['canonical_origin'] ?? ''),
+      displayName: String(row['display_name'] ?? ''),
+      rootPath: String(row['root_path'] ?? ''),
+      legacySlug: String(row['legacy_slug'] ?? ''),
+      updatedAt: Number(row['updated_at'] ?? 0),
+    }))
+  }
+
+  /**
+   * Match an existing project scope by normalized git origin, or fall back to
+   * a unique `legacySlug` match when either side lacks a remote origin.
+   */
+  findScopeByOriginOrSlug(canonicalOrigin: string, legacySlug: string): ScopeRow | undefined {
+    const projects = this.listProjectScopes()
+    const normOrigin = canonicalOrigin.length > 0 ? (normalizeGitUrl(canonicalOrigin) ?? canonicalOrigin.trim()) : ''
+    if (normOrigin.length > 0) {
+      const originHit = projects.find((s) => {
+        const existingNorm = s.canonicalOrigin.length > 0 ? (normalizeGitUrl(s.canonicalOrigin) ?? s.canonicalOrigin.trim()) : ''
+        return existingNorm === normOrigin
+      })
+      if (originHit !== undefined) return originHit
+    }
+    const slugLower = legacySlug.trim().toLowerCase()
+    if (slugLower.length === 0) return undefined
+    const slugHits = projects.filter((s) => s.legacySlug.toLowerCase() === slugLower || s.displayName.toLowerCase() === slugLower)
+    if (slugHits.length !== 1) return undefined
+    const hit = slugHits[0]!
+    if (normOrigin.length > 0 && hit.canonicalOrigin.length > 0) return undefined
+    return hit
   }
 
   /* -------------------------------------------------------------- L1 Rules --- */
@@ -697,6 +807,36 @@ export class MemoryDb {
     }))
   }
 
+  listAllEntities(): { readonly entity: EntityRow; readonly aliases: readonly string[] }[] {
+    const rows = this.db.prepare('SELECT * FROM entities ORDER BY created_at ASC, id ASC').all() as Record<string, unknown>[]
+    const aliasRows = this.db.prepare('SELECT entity_id, alias FROM entity_aliases').all() as { entity_id: string; alias: string }[]
+    const aliasMap = new Map<string, string[]>()
+    for (const a of aliasRows) {
+      let arr = aliasMap.get(a.entity_id)
+      if (arr === undefined) {
+        arr = []
+        aliasMap.set(a.entity_id, arr)
+      }
+      arr.push(a.alias)
+    }
+    return rows.map((row) => {
+      const id = String(row['id'])
+      return {
+        entity: {
+          id,
+          scopeId: String(row['scope_id']),
+          name: String(row['name']),
+          nameNorm: String(row['name_norm']),
+          kind: String(row['kind'] ?? 'concept'),
+          summary: String(row['summary'] ?? ''),
+          createdAt: Number(row['created_at'] ?? 0),
+          updatedAt: Number(row['updated_at'] ?? 0),
+        },
+        aliases: aliasMap.get(id) ?? [],
+      }
+    })
+  }
+
   /* -------------------------------------------------------------- L2 Facts --- */
 
   upsertFact(input: {
@@ -794,11 +934,19 @@ export class MemoryDb {
   }
 
   private syncFactFts(id: string, title: string, keys: readonly string[], tags: readonly string[], appliesTo: string, body: string): void {
-    this.db.prepare('DELETE FROM facts_fts WHERE fact_id = ?').run(id)
+    const row = this.db.prepare('SELECT rowid FROM facts WHERE id = ?').get(id) as { rowid?: number } | undefined
+    if (row?.rowid === undefined) return
+    this.db.prepare('DELETE FROM facts_fts WHERE rowid = ?').run(row.rowid)
     const titleTok = tokenizeForFts(title)
     const keysTok = tokenizeForFts([...keys, ...tags, appliesTo].join(' '))
     const bodyTok = tokenizeForFts(body)
-    this.db.prepare('INSERT INTO facts_fts(fact_id, title_tok, keys_tok, body_tok) VALUES (?, ?, ?, ?)').run(id, titleTok, keysTok, bodyTok)
+    this.db.prepare('INSERT INTO facts_fts(rowid, title_tok, keys_tok, body_tok) VALUES (?, ?, ?, ?)').run(row.rowid, titleTok, keysTok, bodyTok)
+  }
+
+  updateFactEntity(factId: string, entityId: string, at = Date.now()): boolean {
+    const res = this.db.prepare('UPDATE facts SET entity_id = ?, updated_at = ? WHERE id = ?').run(entityId, at, factId)
+    if (res.changes > 0) this.revisionCounter += 1
+    return Number(res.changes) > 0
   }
 
   getFact(idOrLegacyId: string, scopeId?: string): FactRow | undefined {
@@ -826,11 +974,21 @@ export class MemoryDb {
 
   deleteFact(factId: string): boolean {
     return this.transaction(() => {
-      const target = this.getFact(factId)
-      if (target === undefined) return false
-      this.db.prepare('DELETE FROM facts_fts WHERE fact_id = ?').run(target.id)
-      this.db.prepare("DELETE FROM vectors WHERE target_type = 'fact' AND target_id = ?").run(target.id)
-      const res = this.db.prepare('DELETE FROM facts WHERE id = ?').run(target.id)
+      const row = this.db.prepare('SELECT id, rowid FROM facts WHERE id = ?').get(factId) as { id?: string; rowid?: number } | undefined
+      const target = row?.id !== undefined ? { id: row.id, rowid: row.rowid! } : undefined
+      let resolvedId = target?.id
+      let resolvedRowid = target?.rowid
+      if (resolvedId === undefined) {
+        const legacy = this.getFact(factId)
+        if (legacy === undefined) return false
+        const r2 = this.db.prepare('SELECT rowid FROM facts WHERE id = ?').get(legacy.id) as { rowid?: number } | undefined
+        if (r2?.rowid === undefined) return false
+        resolvedId = legacy.id
+        resolvedRowid = r2.rowid
+      }
+      this.db.prepare('DELETE FROM facts_fts WHERE rowid = ?').run(resolvedRowid!)
+      this.db.prepare("DELETE FROM vectors WHERE target_type = 'fact' AND target_id = ?").run(resolvedId)
+      const res = this.db.prepare('DELETE FROM facts WHERE id = ?').run(resolvedId)
       return Number(res.changes) > 0
     })
   }
@@ -921,6 +1079,20 @@ export class MemoryDb {
     return rows.map((r) => r.eid)
   }
 
+  listAllEdges(): EdgeRow[] {
+    const rows = this.db.prepare('SELECT * FROM edges ORDER BY created_at ASC, id ASC').all() as Record<string, unknown>[]
+    return rows.map((row) => ({
+      id: String(row['id']),
+      fromEntityId: String(row['from_entity_id']),
+      relation: String(row['relation']),
+      toEntityId: String(row['to_entity_id']),
+      factId: typeof row['fact_id'] === 'string' && row['fact_id'].length > 0 ? row['fact_id'] : undefined,
+      validFrom: Number(row['valid_from'] ?? 0),
+      validTo: typeof row['valid_to'] === 'number' ? row['valid_to'] : undefined,
+      createdAt: Number(row['created_at'] ?? 0),
+    }))
+  }
+
   /* --------------------------------------------------------------- L3 Turns --- */
 
   upsertTurn(input: {
@@ -946,8 +1118,11 @@ export class MemoryDb {
           ts = excluded.ts,
           source_file = CASE WHEN excluded.source_file != '' THEN excluded.source_file ELSE turns.source_file END
       `).run(id, input.sessionId, input.seq, input.scopeId, input.role, input.text, input.ts, input.sourceFile ?? '')
-      this.db.prepare('DELETE FROM turns_fts WHERE turn_id = ?').run(id)
-      this.db.prepare('INSERT INTO turns_fts(turn_id, text_tok) VALUES (?, ?)').run(id, tokenizeForFts(input.text))
+      const row = this.db.prepare('SELECT rowid FROM turns WHERE id = ?').get(id) as { rowid?: number } | undefined
+      if (row?.rowid !== undefined) {
+        this.db.prepare('DELETE FROM turns_fts WHERE rowid = ?').run(row.rowid)
+        this.db.prepare('INSERT INTO turns_fts(rowid, text_tok) VALUES (?, ?)').run(row.rowid, tokenizeForFts(input.text))
+      }
       return {
         id,
         sessionId: input.sessionId,
@@ -1202,6 +1377,7 @@ export class MemoryDb {
     readonly historicalFacts: number
     readonly archivedFacts: number
     readonly entities: number
+    readonly edges: number
     readonly turns: number
     readonly vectors: number
     readonly openCommitments: number
@@ -1215,6 +1391,7 @@ export class MemoryDb {
       historicalFacts: q('SELECT COUNT(*) AS c FROM facts WHERE valid_to IS NOT NULL'),
       archivedFacts: q('SELECT COUNT(*) AS c FROM facts WHERE archived = 1'),
       entities: q('SELECT COUNT(*) AS c FROM entities'),
+      edges: q('SELECT COUNT(*) AS c FROM edges WHERE valid_to IS NULL'),
       turns: q('SELECT COUNT(*) AS c FROM turns'),
       vectors: q('SELECT COUNT(*) AS c FROM vectors'),
       openCommitments: q("SELECT COUNT(*) AS c FROM commitments WHERE status IN ('open', 'waiting')"),

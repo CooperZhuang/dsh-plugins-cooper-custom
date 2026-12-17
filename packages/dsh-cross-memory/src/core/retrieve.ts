@@ -25,7 +25,7 @@ import { embedTexts, vectorSearch } from './embeddings.js'
 import type { DenseOptions } from './embeddings.js'
 import { buildFtsQuery, queryTerms, tokenize } from './tokenize.js'
 
-const RRF_K = 60
+const RRF_K = 40
 const DEFAULT_EVIDENCE_MAX_DF = 0.15
 
 const TEMPORAL_QUERY_PATTERN = /以前|之前|历史|演变|变化|最早|改过|什么时候改|曾经|原来|原先|当时|timeline|history|previously|used to|changed from/iu
@@ -222,9 +222,9 @@ function runFtsSearch(
   }
   params.push(limit)
   const rows = db.db.prepare(`
-    SELECT f.*, bm25(facts_fts, 0.0, 4.0, 3.0, 1.0) AS raw_bm25
+    SELECT f.*, bm25(facts_fts, 4.0, 3.0, 1.0) AS raw_bm25
     FROM facts_fts
-    JOIN facts f ON f.id = facts_fts.fact_id
+    JOIN facts f ON f.rowid = facts_fts.rowid
     WHERE ${clauses.join(' AND ')}
     ORDER BY raw_bm25 ASC
     LIMIT ?
@@ -356,7 +356,8 @@ export async function retrieveFacts(
     const vecs = await embedTexts([trimmed], {
       url: options.dense.url,
       model: options.dense.model,
-      timeoutMs: options.dense.timeoutMs ?? 2500,
+      timeoutMs: options.dense.timeoutMs ?? 2_000,
+      retries: options.dense.retries ?? 0,
     })
     queryVec = vecs[0]
   }
@@ -411,6 +412,11 @@ export async function retrieveFacts(
     .sort((a, b) => (lexicalById.get(b)?.bm25 ?? 0) - (lexicalById.get(a)?.bm25 ?? 0) || (factCache.get(b)?.updatedAt ?? 0) - (factCache.get(a)?.updatedAt ?? 0))
   const entityRank = new Map(entityList.map((id, idx) => [id, idx]))
 
+  const qNorm = normalizeEntityName(trimmed)
+  const topBm25 = lexicalList[0] !== undefined ? (lexicalById.get(lexicalList[0])?.bm25 ?? 0) : 0
+  const secondBm25 = lexicalList[1] !== undefined ? (lexicalById.get(lexicalList[1])?.bm25 ?? 0) : 0
+  const hasSharpLexicalLead = secondBm25 > 0 && topBm25 >= secondBm25 * 1.35
+
   const hits: RetrievalHit[] = []
   for (const id of allCandidateIds) {
     const fact = factCache.get(id)
@@ -419,7 +425,7 @@ export async function retrieveFacts(
     const channels: ('lexical' | 'entity' | 'dense')[] = []
     const lIdx = lexicalRank.get(id)
     if (lIdx !== undefined) {
-      rrfScore += 1.35 / (RRF_K + lIdx + 1)
+      rrfScore += 1.55 / (RRF_K + lIdx + 1)
       channels.push('lexical')
     }
     const dIdx = denseRank.get(id)
@@ -429,8 +435,14 @@ export async function retrieveFacts(
     }
     const eIdx = entityRank.get(id)
     if (eIdx !== undefined) {
-      rrfScore += 0.35 / (RRF_K + eIdx + 1)
+      rrfScore += 0.25 / (RRF_K + eIdx + 1)
       channels.push('entity')
+    }
+    if (lIdx === 0 && dIdx !== undefined && hasSharpLexicalLead) {
+      rrfScore += 0.0025
+    }
+    if (qNorm.length >= 4 && normalizeEntityName(fact.title).includes(qNorm)) {
+      rrfScore += 0.004
     }
 
     const strongMatch = countMatchedStrongTerms(fact, compiled.terms, dfInfo, evidenceMaxDf)
@@ -490,7 +502,7 @@ export function retrieveEpisodes(
   const anchors = db.db.prepare(`
     SELECT t.*, bm25(turns_fts) AS raw_bm25
     FROM turns_fts
-    JOIN turns t ON t.id = turns_fts.turn_id
+    JOIN turns t ON t.rowid = turns_fts.rowid
     WHERE ${clauses.join(' AND ')}
     ORDER BY raw_bm25 ASC
     LIMIT ?
@@ -658,6 +670,7 @@ export async function autoRecallForTurn(
   scopeIds: readonly string[],
   options: {
     readonly alreadyRecalledIds?: ReadonlySet<string>
+    readonly alreadyRecalledEpisodeKeys?: ReadonlySet<string>
     readonly excludeSessionId?: string
     readonly minQueryChars?: number
     readonly minTerms?: number
@@ -673,10 +686,11 @@ export async function autoRecallForTurn(
 ): Promise<{
   readonly text?: string
   readonly recalledFactIds: readonly string[]
+  readonly recalledHits: readonly { readonly id: string; readonly title: string; readonly score: number }[]
   readonly episodes: readonly EpisodeExcerpt[]
 }> {
   if (!isSubstantiveTurn(turnText, options.minQueryChars ?? 6)) {
-    return { recalledFactIds: [], episodes: [] }
+    return { recalledFactIds: [], recalledHits: [], episodes: [] }
   }
 
   const hits = await retrieveFacts(db, turnText, {
@@ -691,6 +705,7 @@ export async function autoRecallForTurn(
   const maxFacts = options.maxFacts ?? 6
   const maxBytes = options.maxBytes ?? 2400
   const seen = options.alreadyRecalledIds ?? new Set<string>()
+  const seenEpKeys = options.alreadyRecalledEpisodeKeys ?? new Set<string>()
 
   const admitted: RetrievalHit[] = []
   for (const hit of hits) {
@@ -706,6 +721,7 @@ export async function autoRecallForTurn(
 
   const factLines: string[] = []
   const recalledFactIds: string[] = []
+  const recalledHits: { readonly id: string; readonly title: string; readonly score: number }[] = []
   let usedBytes = 0
   const frameOverhead = 40
   const factBudget = Math.max(0, maxBytes - frameOverhead)
@@ -720,47 +736,54 @@ export async function autoRecallForTurn(
     if (usedBytes + cost > factBudget) continue
     factLines.push(line)
     recalledFactIds.push(hit.fact.id)
+    recalledHits.push({ id: hit.fact.id, title: hit.fact.title, score: hit.score })
     usedBytes += cost
   }
 
-  const episodes = options.ragRecall === true
+  const wantedExcerpts = options.ragExcerpts ?? 3
+  const rawEpisodes = options.ragRecall === true
     ? retrieveEpisodes(db, turnText, {
         scopeIds,
         ...options.excludeSessionId !== undefined ? { excludeSessionId: options.excludeSessionId } : {},
-        limit: options.ragExcerpts ?? 3,
-        maxChars: Math.min(1800, Math.floor((options.ragBytes ?? 3600) / Math.max(1, options.ragExcerpts ?? 3))),
+        limit: Math.min(12, Math.max(wantedExcerpts * 2, wantedExcerpts + seenEpKeys.size)),
+        maxChars: Math.min(1800, Math.floor((options.ragBytes ?? 3600) / Math.max(1, wantedExcerpts))),
       })
     : []
 
-  if (factLines.length === 0 && episodes.length === 0) {
-    return { recalledFactIds: [], episodes: [] }
+  const epCap = options.ragBytes ?? 3600
+  let epUsed = 0
+  const epLines: string[] = []
+  const includedEpisodes: EpisodeExcerpt[] = []
+  for (const ep of rawEpisodes) {
+    if (includedEpisodes.length >= wantedExcerpts) break
+    const key = `${ep.sessionId}:${Math.floor(ep.anchorSeq / 6)}`
+    if (seenEpKeys.has(key)) continue
+    const block = `[session ${ep.sessionId.slice(0, 12)} @seq ${ep.anchorSeq}]\n${ep.text}`
+    const cost = Buffer.byteLength(block) + 1
+    if (epUsed + cost > epCap) continue
+    epLines.push(block)
+    includedEpisodes.push(ep)
+    epUsed += cost
+  }
+
+  if (factLines.length === 0 && epLines.length === 0) {
+    return { recalledFactIds: [], recalledHits: [], episodes: [] }
   }
 
   const parts: string[] = ['<recall>']
   if (factLines.length > 0) {
     parts.push(...factLines)
   }
-  if (episodes.length > 0) {
-    let epUsed = 0
-    const epCap = options.ragBytes ?? 3600
-    const epLines: string[] = []
-    for (const ep of episodes) {
-      const block = `[session ${ep.sessionId.slice(0, 12)} @seq ${ep.anchorSeq}]\n${ep.text}`
-      const cost = Buffer.byteLength(block) + 1
-      if (epUsed + cost > epCap) continue
-      epLines.push(block)
-      epUsed += cost
-    }
-    if (epLines.length > 0) {
-      parts.push('## Related Past Turns', ...epLines)
-    }
+  if (epLines.length > 0) {
+    parts.push('## Related Past Turns', ...epLines)
   }
   parts.push('</recall>')
 
   return {
     text: parts.join('\n'),
     recalledFactIds,
-    episodes,
+    recalledHits,
+    episodes: includedEpisodes,
   }
 }
 

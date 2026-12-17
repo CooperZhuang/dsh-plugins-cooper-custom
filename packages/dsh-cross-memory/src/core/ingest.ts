@@ -70,11 +70,17 @@ export interface TurnInput {
   readonly ts?: number
 }
 
+export interface ExtractedRelation {
+  readonly target: string
+  readonly relation: string
+}
+
 export interface ExtractedCandidate {
   readonly layer: 'rule' | 'fact' | 'commitment'
   readonly scope: 'global' | 'project'
   readonly entity?: string
   readonly aliases?: readonly string[]
+  readonly relations?: readonly ExtractedRelation[]
   readonly kind: MemoryKind
   readonly title: string
   readonly body: string
@@ -209,7 +215,7 @@ export function buildExtractionPrompt(
     '- "commitment": an explicit user promise or follow-up action item not yet finished.',
     'Rules:',
     '- Output ONLY valid JSON object: {"items":[...]} with at most 12 high-value items.',
-    '- Each item: {"layer":"fact|rule|commitment","scope":"global|project","entity":"short entity name","aliases":["alt name"],"kind":"fact|preference|knowledge|failure|procedure","title":"concise <=80 chars","body":"1-4 self-contained sentences","keys":["search terms bilingual"],"tags":["tag"],"appliesTo":"when it applies","enforcement":"hard|soft","dueAt":"ISO date optional","sourceSeq":number}.',
+    '- Each item: {"layer":"fact|rule|commitment","scope":"global|project","entity":"short entity name","aliases":["alt name"],"relations":[{"target":"other entity","relation":"depends_on|uses|replaces|part_of|related"}],"kind":"fact|preference|knowledge|failure|procedure","title":"concise <=80 chars","body":"1-4 self-contained sentences","keys":["search terms bilingual"],"tags":["tag"],"appliesTo":"when it applies","enforcement":"hard|soft","dueAt":"ISO date optional","sourceSeq":number}.',
     '- Every item MUST stay faithful to the turns; reference `sourceSeq`. Resolve relative dates against today when possible.',
     '- If nothing durable was discussed, return {"items":[]}.',
     '',
@@ -299,6 +305,16 @@ export function parseExtractionResponse(raw: string, baseDate = new Date(), maxI
     const sourceSeq = typeof item['sourceSeq'] === 'number' && Number.isFinite(item['sourceSeq']) ? Math.trunc(item['sourceSeq']) : undefined
     const entity = typeof item['entity'] === 'string' && item['entity'].trim().length > 0 ? item['entity'].trim() : undefined
     const aliases = Array.isArray(item['aliases']) ? item['aliases'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : undefined
+    const rawRels = Array.isArray(item['relations']) ? item['relations'] : []
+    const relations: ExtractedRelation[] = []
+    for (const rel of rawRels) {
+      if (relations.length >= 5) break
+      if (typeof rel !== 'object' || rel === null) continue
+      const r = rel as Record<string, unknown>
+      const target = typeof r['target'] === 'string' ? r['target'].trim() : ''
+      const relation = typeof r['relation'] === 'string' ? r['relation'].trim().toLowerCase().slice(0, 32) : 'related'
+      if (target.length > 0) relations.push({ target, relation: relation.length > 0 ? relation : 'related' })
+    }
     const keys = Array.isArray(item['keys']) ? item['keys'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : undefined
     const tags = Array.isArray(item['tags']) ? item['tags'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : undefined
     const appliesTo = typeof item['appliesTo'] === 'string' && item['appliesTo'].trim().length > 0 ? redactSecrets(item['appliesTo'].trim()) : undefined
@@ -311,6 +327,7 @@ export function parseExtractionResponse(raw: string, baseDate = new Date(), maxI
       body,
       ...entity !== undefined ? { entity } : {},
       ...aliases !== undefined ? { aliases } : {},
+      ...relations.length > 0 ? { relations } : {},
       ...keys !== undefined ? { keys } : {},
       ...tags !== undefined ? { tags } : {},
       ...appliesTo !== undefined ? { appliesTo } : {},
@@ -478,10 +495,172 @@ export async function reconcileCandidate(
     updatedAt: fact.updatedAt,
   }, now, db)
 
+  if (entityId !== undefined && candidate.relations !== undefined && candidate.relations.length > 0) {
+    const primaryNorm = normalizeEntityName(candidate.entity ?? '')
+    for (const rel of candidate.relations) {
+      const targetNorm = normalizeEntityName(rel.target)
+      if (targetNorm.length < 2 || targetNorm === primaryNorm) continue
+      const targetEntity = db.ensureEntity({
+        scopeId: targetScopeId,
+        name: rel.target,
+        now,
+      })
+      await appendOp(memoriesDir, host, 'entity.upsert', {
+        id: targetEntity.id,
+        scopeId: targetEntity.scopeId,
+        name: targetEntity.name,
+        kind: targetEntity.kind,
+        aliases: [],
+      }, now, db)
+      const edge = db.upsertEdge({
+        fromEntityId: entityId,
+        relation: rel.relation || 'related',
+        toEntityId: targetEntity.id,
+        factId: fact.id,
+        validFrom: now,
+        createdAt: now,
+      })
+      await appendOp(memoriesDir, host, 'edge.upsert', { ...edge }, now, db)
+    }
+  }
+
   return {
     layer: 'fact',
     action: decision.action === 'supersede' ? 'superseded' : 'added',
     id: fact.id,
     ...decision.action === 'supersede' ? { supersededId: decision.targetId } : {},
   }
+}
+
+const HAS_CJK_RE = /[\u4e00-\u9fff]/u
+
+function aliasMatchesNormalized(textNorm: string, aliasNorm: string): boolean {
+  if (HAS_CJK_RE.test(aliasNorm)) return textNorm.includes(aliasNorm)
+  let pos = textNorm.indexOf(aliasNorm)
+  while (pos !== -1) {
+    const prev = pos === 0 ? '' : textNorm[pos - 1]!
+    const next = pos + aliasNorm.length >= textNorm.length ? '' : textNorm[pos + aliasNorm.length]!
+    const leftOk = prev === '' || !/[a-z0-9_]/u.test(prev)
+    const rightOk = next === '' || !/[a-z0-9_]/u.test(next)
+    if (leftOk && rightOk) return true
+    pos = textNorm.indexOf(aliasNorm, pos + 1)
+  }
+  return false
+}
+
+/**
+ * Deterministically link unlinked active facts to existing canonical entities
+ * and populate `edges` when a fact title mentions two distinct entities.
+ * Does NOT invent new entities from noisy `keys[0]` values.
+ */
+export function linkExistingEntitiesAndEdges(
+  db: MemoryDb,
+  now = Date.now(),
+): { readonly factsLinked: number; readonly edgesCreated: number } {
+  const aliases = db.listEntityAliases()
+  if (aliases.length === 0) return { factsLinked: 0, edgesCreated: 0 }
+
+  // Keep only high-signal aliases (len >= 3 ASCII or >= 2 CJK, not pure numbers, not duplicated across entities)
+  const aliasToEntries = new Map<string, { readonly entityId: string; readonly scopeId: string; readonly aliasNorm: string }[]>()
+  for (const a of aliases) {
+    const isCjk = HAS_CJK_RE.test(a.aliasNorm)
+    if (isCjk ? a.aliasNorm.length < 2 : a.aliasNorm.length < 3) continue
+    if (/^\d+$/u.test(a.aliasNorm)) continue
+    let bucket = aliasToEntries.get(a.aliasNorm)
+    if (bucket === undefined) {
+      bucket = []
+      aliasToEntries.set(a.aliasNorm, bucket)
+    }
+    bucket.push({ entityId: a.entityId, scopeId: a.scopeId, aliasNorm: a.aliasNorm })
+  }
+
+  const uniqueAliases: { readonly entityId: string; readonly scopeId: string; readonly aliasNorm: string }[] = []
+  for (const bucket of aliasToEntries.values()) {
+    const entityIds = new Set(bucket.map((b) => b.entityId))
+    if (entityIds.size === 1) uniqueAliases.push(bucket[0]!)
+  }
+  uniqueAliases.sort((a, b) => b.aliasNorm.length - a.aliasNorm.length)
+
+  const facts = db.listFacts({ includeHistory: false, includeArchived: false })
+  const aliasHitCount = new Map<string, number>()
+  const factMatches = new Map<string, { readonly entityId: string; readonly scopeMatch: boolean }[]>()
+
+  for (const f of facts) {
+    const titleNorm = normalizeEntityName(f.title)
+    if (titleNorm.length < 2) continue
+    const seenEnt = new Set<string>()
+    const matched: { readonly entityId: string; readonly scopeMatch: boolean }[] = []
+    for (const a of uniqueAliases) {
+      if (a.scopeId !== 'global' && a.scopeId !== f.scopeId) continue
+      if (seenEnt.has(a.entityId)) continue
+      if (!aliasMatchesNormalized(titleNorm, a.aliasNorm)) continue
+      seenEnt.add(a.entityId)
+      matched.push({ entityId: a.entityId, scopeMatch: a.scopeId === f.scopeId })
+      aliasHitCount.set(a.aliasNorm, (aliasHitCount.get(a.aliasNorm) ?? 0) + 1)
+    }
+    if (matched.length > 0) factMatches.set(f.id, matched)
+  }
+
+  // Filter out overly generic aliases matching > 80 facts
+  const noisyAliases = new Set<string>()
+  for (const [aliasNorm, cnt] of aliasHitCount) {
+    if (cnt > 80) noisyAliases.add(aliasNorm)
+  }
+  const cleanAliases = uniqueAliases.filter((a) => !noisyAliases.has(a.aliasNorm))
+
+  const existingEdgeKeys = new Set<string>()
+  for (const e of db.listAllEdges()) {
+    const pair = e.fromEntityId < e.toEntityId ? `${e.fromEntityId}|${e.toEntityId}` : `${e.toEntityId}|${e.fromEntityId}`
+    existingEdgeKeys.add(pair)
+  }
+
+  let factsLinked = 0
+  let edgesCreated = 0
+  db.transaction(() => {
+    for (const f of facts) {
+      const titleNorm = normalizeEntityName(f.title)
+      if (titleNorm.length < 2) continue
+      const seenEnt = new Set<string>()
+      const matches: { readonly entityId: string; readonly scopeMatch: boolean }[] = []
+      for (const a of cleanAliases) {
+        if (a.scopeId !== 'global' && a.scopeId !== f.scopeId) continue
+        if (seenEnt.has(a.entityId)) continue
+        if (!aliasMatchesNormalized(titleNorm, a.aliasNorm)) continue
+        seenEnt.add(a.entityId)
+        matches.push({ entityId: a.entityId, scopeMatch: a.scopeId === f.scopeId })
+      }
+      if (matches.length === 0) continue
+
+      let primaryEntityId = f.entityId
+      if (primaryEntityId === undefined) {
+        const best = matches.find((m) => m.scopeMatch) ?? matches[0]
+        if (best !== undefined && db.updateFactEntity(f.id, best.entityId, now)) {
+          primaryEntityId = best.entityId
+          factsLinked += 1
+        }
+      }
+
+      if (primaryEntityId === undefined) continue
+      let addedForFact = 0
+      for (const m of matches) {
+        if (addedForFact >= 2) break
+        if (m.entityId === primaryEntityId) continue
+        const pair = primaryEntityId < m.entityId ? `${primaryEntityId}|${m.entityId}` : `${m.entityId}|${primaryEntityId}`
+        if (existingEdgeKeys.has(pair)) continue
+        existingEdgeKeys.add(pair)
+        db.upsertEdge({
+          fromEntityId: primaryEntityId,
+          relation: 'related',
+          toEntityId: m.entityId,
+          factId: f.id,
+          validFrom: f.validFrom || now,
+          createdAt: now,
+        })
+        edgesCreated += 1
+        addedForFact += 1
+      }
+    }
+  })
+
+  return { factsLinked, edgesCreated }
 }

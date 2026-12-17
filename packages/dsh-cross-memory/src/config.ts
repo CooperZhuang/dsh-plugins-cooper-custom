@@ -89,7 +89,7 @@ export const Config = z.object({
   // Background Ingestion
   autoExtract: z.boolean().default(true).description('会话空闲后抽取 L1/L2/L4 结构化记忆。').volatile(),
   autoExtractIdleMs: z.number().default(DEFAULT_AUTO_EXTRACT_IDLE_MS).description('会话空闲后触发抽取的等待毫秒数。').volatile(),
-  extractIntervalMinutes: z.number().default(DEFAULT_EXTRACT_INTERVAL_MINUTES).description('定期增量抽取间隔（分钟，0 关闭）。').volatile(),
+  extractIntervalMinutes: z.number().default(DEFAULT_EXTRACT_INTERVAL_MINUTES).description('定期后台维护间隔（分钟，0 关闭：检查到期承诺与补齐缺失向量）。').volatile(),
   extractWindowMessages: z.number().default(DEFAULT_EXTRACT_WINDOW_MESSAGES).description('单次抽取窗口最多包含的消息数。').volatile(),
   extractMaxInputChars: z.number().default(DEFAULT_EXTRACT_MAX_INPUT_CHARS).description('单次抽取最大输入字符数。').volatile(),
   extractMaxOutputTokens: z.number().default(DEFAULT_EXTRACT_MAX_OUTPUT_TOKENS).description('单次抽取最大输出 token 数。').volatile(),

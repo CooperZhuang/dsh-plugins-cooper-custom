@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { MemoryDb } from '../core/db.js'
+import { embedTexts, resetDenseCooldown } from '../core/embeddings.js'
 import { GLOBAL_SCOPE } from '../core/scope.js'
 import { autoRecallForTurn, isSubstantiveTurn, isTemporalQuery, renderSessionContext, retrieveEpisodes, retrieveFacts } from '../core/retrieve.js'
 
@@ -132,4 +133,69 @@ test('autoRecallForTurn packs exact-fit candidates without slicing and returns L
   const ep = retrieveEpisodes(db, 'DocIDP 超时', { scopeIds: ['global'] })
   assert.equal(ep.length, 1)
   db.close()
+})
+
+test('autoRecallForTurn deduplicates episodes and never emits empty <recall> when episodes exceed budget', async () => {
+  const db = new MemoryDb(':memory:')
+  db.upsertScope(GLOBAL_SCOPE)
+  db.upsertTurn({ sessionId: 'sess-ep-1', seq: 1, scopeId: 'global', role: 'user', text: 'Cloudflare Worker 限制是多少', ts: 1000 })
+  db.upsertTurn({ sessionId: 'sess-ep-1', seq: 2, scopeId: 'global', role: 'assistant', text: 'Free plan CPU limit is 10ms per request.', ts: 1001 })
+
+  const seenEp = new Set<string>()
+  const first = await autoRecallForTurn(db, 'Cloudflare Worker CPU limit', ['global'], {
+    alreadyRecalledEpisodeKeys: seenEp,
+    ragRecall: true,
+    ragBytes: 2000,
+    excludeSessionId: 'sess-live',
+  })
+  assert.ok(first.text !== undefined)
+  assert.equal(first.episodes.length, 1)
+  for (const ep of first.episodes) seenEp.add(`${ep.sessionId}:${Math.floor(ep.anchorSeq / 6)}`)
+
+  // Calling again with same seen episode key skips it cleanly
+  const second = await autoRecallForTurn(db, 'Cloudflare Worker CPU limit', ['global'], {
+    alreadyRecalledEpisodeKeys: seenEp,
+    ragRecall: true,
+    ragBytes: 2000,
+    excludeSessionId: 'sess-live',
+  })
+  assert.equal(second.text, undefined)
+  assert.equal(second.episodes.length, 0)
+
+  // Tiny ragBytes that cannot fit the excerpt must return undefined instead of empty `<recall>\n</recall>`
+  const tooSmall = await autoRecallForTurn(db, 'Cloudflare Worker CPU limit', ['global'], {
+    ragRecall: true,
+    ragBytes: 10,
+    excludeSessionId: 'sess-live',
+  })
+  assert.equal(tooSmall.text, undefined)
+  assert.equal(tooSmall.episodes.length, 0)
+  db.close()
+})
+
+test('embedTexts circuit-breaker cooldown skips repeated fetches after failure', async () => {
+  resetDenseCooldown()
+  const origFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    throw new Error('ECONNREFUSED')
+  }) as unknown as typeof fetch
+
+  try {
+    const first = await embedTexts(['hello'], { url: 'http://127.0.0.1:19999', model: 'm', retries: 0 })
+    assert.deepEqual(first, [])
+    assert.equal(calls, 1)
+
+    const second = await embedTexts(['world'], { url: 'http://127.0.0.1:19999', model: 'm', retries: 0 })
+    assert.deepEqual(second, [])
+    assert.equal(calls, 1)
+
+    resetDenseCooldown()
+    await embedTexts(['again'], { url: 'http://127.0.0.1:19999', model: 'm', retries: 0 })
+    assert.equal(calls, 2)
+  } finally {
+    resetDenseCooldown()
+    globalThis.fetch = origFetch
+  }
 })
