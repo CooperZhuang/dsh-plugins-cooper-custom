@@ -60,6 +60,28 @@ test('MCP server exposes all 8 tools and serves memory_write/search/read/timelin
   assert.match(tlText, /4101/u)
 })
 
+test('MCP stdio server drains queued requests cleanly when stdin closes immediately', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-mcp-pipe-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const { spawnSync } = await import('node:child_process')
+  const payload = [
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'memory_write', arguments: { scope: 'global', title: 'Pipe check', body: 'Should persist before close' } } }),
+    JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'memory_search', arguments: { query: 'Pipe check' } } }),
+  ].join('\n') + '\n'
+  const out = spawnSync(process.execPath, [join(process.cwd(), 'lib', 'mcp.js')], {
+    input: payload,
+    env: { ...process.env, DSH_MEMORIES_DIR: dir, DSH_HOME: dir, DSH_MEMORY_DENSE: 'false' },
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(out.status, 0, out.stderr)
+  const responses = out.stdout.trim().split('\n').map((l) => JSON.parse(l) as { id: number; result?: { isError?: boolean; content?: { text: string }[] } })
+  assert.equal(responses.length, 3)
+  assert.equal(responses[1]?.result?.isError, undefined)
+  assert.match(responses[2]?.result?.content?.[0]?.text ?? '', /Pipe check/u)
+})
+
 test('Remote service enforces strict Typert codecs and serves rules & commitments', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-remote-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

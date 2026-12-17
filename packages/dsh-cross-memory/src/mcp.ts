@@ -408,6 +408,7 @@ export async function handleMcpRequest(
 export function startStdioServer(options: McpServerOptions = defaultMcpOptions()): void {
   const engine = buildEngine(options)
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+  let pending = Promise.resolve()
   rl.on('line', (line) => {
     const trimmed = line.trim()
     if (trimmed.length === 0) return
@@ -418,11 +419,14 @@ export function startStdioServer(options: McpServerOptions = defaultMcpOptions()
       process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })}\n`)
       return
     }
-    void handleMcpRequest(parsed, options, engine).then((response) => {
+    pending = pending.then(async () => {
+      const response = await handleMcpRequest(parsed, options, engine)
       if (response !== undefined) process.stdout.write(`${JSON.stringify(response)}\n`)
     })
   })
-  rl.on('close', () => engine.close())
+  rl.on('close', () => {
+    void pending.finally(() => engine.close())
+  })
 }
 
 const isDirectRun = process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
