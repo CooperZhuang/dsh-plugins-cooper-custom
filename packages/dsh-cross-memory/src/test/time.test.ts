@@ -12,37 +12,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { cnNumber, parseTimeRange, within } from '../time.js'
-import { relevanceOf, scoreEntry, TIME_CREATED_BOOST, TIME_MEASURED_BOOST, timeBoost } from '../search.js'
-import { rankForSummary } from '../render.js'
-import type { MemoryEntry, MemoryKind } from '../types.js'
+import { MemoryDb } from '../core/db.js'
+import { retrieveFacts } from '../core/retrieve.js'
 
 /** Tuesday, 29 September 2026, 19:00 local. */
 const NOW = new Date(2026, 8, 29, 19, 0, 0).getTime()
-const DAY = 86_400_000
 
 /** Epoch of a local wall-clock moment. */
 function at(year: number, month: number, day: number, hour = 0): number {
   return new Date(year, month - 1, day, hour).getTime()
-}
-
-/** One corpus entry. */
-function entry(id: string, extra: Partial<MemoryEntry> = {}, kind: MemoryKind = 'fact'): MemoryEntry {
-  return {
-    id,
-    scope: 'global',
-    kind,
-    title: id,
-    body: `body of ${id}`,
-    tags: [],
-    keys: [],
-    createdAt: at(2026, 1, 1),
-    updatedAt: at(2026, 1, 1),
-    uses: 0,
-    lastUsedAt: 0,
-    lastSurfacedAt: 0,
-    source: 'auto',
-    ...extra,
-  }
 }
 
 /** The window a query resolves to, as `[label, start, end]` or `undefined`. */
@@ -132,58 +110,30 @@ test('within() is half-open and rejects missing timestamps', () => {
   assert.equal(within(0, range), false)
 })
 
-test('timeBoost lifts a measurement above a learning date, and never penalises', () => {
-  const range = parseTimeRange('上周', NOW)
-  const measured = entry('measured', { asOf: at(2026, 9, 22) })
-  const learned = entry('learned', { createdAt: at(2026, 9, 22), updatedAt: at(2026, 9, 22) })
-  const older = entry('older', { createdAt: at(2026, 3, 1), updatedAt: at(2026, 3, 1) })
-  assert.equal(timeBoost(measured, range), TIME_MEASURED_BOOST)
-  assert.equal(timeBoost(learned, range), TIME_CREATED_BOOST)
-  assert.equal(timeBoost(older, range), 1, 'outside the window is still returned, just not lifted')
-  assert.equal(timeBoost(measured, undefined), 1, 'a turn with no date changes nothing')
-})
-
-test('the window reorders entries that match the same words', () => {
-  const inWindow = entry('alice-spring', {
+test('retrieveFacts boosts facts falling inside the query time window', async () => {
+  const db = new MemoryDb(':memory:')
+  db.upsertScope({ scopeId: 'global', kind: 'global', canonicalOrigin: '', displayName: 'global', rootPath: '', legacySlug: '' })
+  const springTs = at(2025, 4, 10)
+  const winterTs = at(2025, 11, 10)
+  const spring = db.upsertFact({
+    scopeId: 'global',
     title: 'Alice 在做异步改造',
     body: 'Alice 那阵子在改异步数据库调用。',
-    createdAt: at(2025, 4, 10),
-    updatedAt: at(2025, 4, 10),
+    validFrom: springTs,
+    createdAt: springTs,
+    updatedAt: springTs,
   })
-  const outOfWindow = entry('alice-winter', {
-    title: 'Alice 在做异步改造',
+  const winter = db.upsertFact({
+    scopeId: 'global',
+    title: 'Alice 在做异步改造 winter',
     body: 'Alice 那阵子在改异步数据库调用。',
-    createdAt: at(2025, 11, 10),
-    updatedAt: at(2025, 11, 10),
+    validFrom: winterTs,
+    createdAt: winterTs,
+    updatedAt: winterTs,
   })
-  const query = 'Alice 去年春天在做什么'
-  assert.equal(relevanceOf(inWindow, query), relevanceOf(outOfWindow, query), 'same lexical evidence')
-  const ranked = [outOfWindow, inWindow].sort((a, b) => scoreEntry(b, query, NOW) - scoreEntry(a, query, NOW))
-  assert.deepEqual(ranked.map((item) => item.id), ['alice-spring', 'alice-winter'])
-})
-
-test('a turn with no date leaves the ordering untouched', () => {
-  const older = entry('older', { createdAt: at(2026, 6, 1), updatedAt: at(2026, 6, 1) })
-  const newer = entry('newer', { createdAt: NOW - DAY, updatedAt: NOW - DAY })
-  const query = 'Alice 在做异步改造'
-  const withoutDate = [newer, older].sort((a, b) => scoreEntry(b, query, NOW) - scoreEntry(a, query, NOW))
-  const withDate = [newer, older].sort((a, b) => scoreEntry(b, `${query} 上周`, NOW) - scoreEntry(a, `${query} 上周`, NOW))
-  assert.deepEqual(withoutDate.map((item) => item.id), withDate.map((item) => item.id))
-})
-
-test('the summary tier orders its in-window entries ahead of equally scored ones', () => {
-  const query = '上个月那个发票接口的问题怎么解决的'
-  const old = entry('invoice-old', {
-    title: '发票接口的问题',
-    body: '发票接口返回 500，最后发现是发票号码字段为空。',
-    createdAt: at(2026, 3, 1),
-    updatedAt: at(2026, 3, 1),
-  })
-  const recent = entry('invoice-recent', {
-    title: '发票接口的问题',
-    body: '发票接口返回 500，最后发现是发票号码字段为空。',
-    createdAt: at(2026, 8, 20),
-    updatedAt: at(2026, 8, 20),
-  })
-  assert.deepEqual(rankForSummary([old, recent], NOW, query).map((item) => item.id), ['invoice-recent', 'invoice-old'])
+  const hits = await retrieveFacts(db, 'Alice 去年春天在做什么', { scopeIds: ['global'], now: NOW })
+  assert.equal(hits[0]?.fact.id, spring.id)
+  assert.equal(hits[0]?.inTimeWindow, true)
+  assert.equal(hits.find((h) => h.fact.id === winter.id)?.inTimeWindow, false)
+  db.close()
 })

@@ -14,18 +14,9 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
 import { MemoriesRuntime } from '../index.js'
+import { MEMORIES_SETTINGS_DEFAULTS } from '../config.js'
+import { MemoryLog } from '../log.js'
 import { decodeSessionLog, findSessionLogs, parseSessionLog, planWindows, zstdAvailable } from '../backfill.js'
-import type { Session } from '@deepseek-ai/dsh-session'
-
-/** A session stand-in for the runtime call. */
-function stubSession(id: string): Session {
-  return {
-    id,
-    header: { version: 0, id, createdAt: 0, isSeeded: false },
-    requestHeader: () => undefined,
-    deriveMessages: () => [],
-  } as unknown as Session
-}
 
 /** One JSONL log line. */
 function line(event: unknown): string {
@@ -107,50 +98,41 @@ test('findSessionLogs finds nested logs and ignores other files', async (t) => {
   for (const log of found) assert.match(log.file, /session(\.v\d+)?\.jsonl\.zstd$/u)
 })
 
-test('backfill is a dry run unless --apply is given, and skips mined sessions', async (t) => {
+test('indexSessionLogFile indexes persisted .jsonl.zstd sessions into L3 turns idempotently', async (t) => {
   const home = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-backfill-home-'))
   const memories = join(home, 'memories')
   const logDir = join(home, 'sessions', '--C-work-alpha--', 'session-abc')
   await mkdir(logDir, { recursive: true })
+  const logFile = join(logDir, 'session.jsonl.zstd')
   const plain = Buffer.from(sampleLog('session-abc'), 'utf8')
-  await writeFile(join(logDir, 'session.jsonl.zstd'), Buffer.concat([zstdCompressSync(plain)]))
+  await writeFile(logFile, Buffer.concat([zstdCompressSync(plain)]))
 
-  const runtime = new MemoriesRuntime(stubContext(), { memoriesDir: memories, dshHome: home, autoExtract: false })
+  const runtime = new MemoriesRuntime(
+    stubContext(),
+    { memoriesDir: memories, dshHome: home, autoExtract: false },
+    () => ({ ...MEMORIES_SETTINGS_DEFAULTS, autoExtract: false }),
+    new MemoryLog(stubLogger(), () => false),
+  )
   t.after(async () => {
     runtime.dispose()
     await rm(home, { recursive: true, force: true })
   })
-  const report = await runtime.backfill(stubSession('session-live'), { apply: false, days: 3650, limit: 3 })
-  assert.match(report, /Backfill plan/u)
-  assert.match(report, /Dry run/u)
-  assert.match(report, /1 unmined/u)
+  const first = await runtime.engine.indexSessionLogFile(logFile)
+  assert.equal(first.sessionId, 'session-abc')
+  assert.ok(first.indexed >= 1)
 
-  // A watermark past the log's last seq means the session was already mined.
-  runtime.state.putSession('session-abc', { lastSeq: 99, at: Date.now(), activityAt: Date.now() })
-  const skipped = await runtime.backfill(stubSession('session-live'), { apply: false, days: 3650, limit: 3 })
-  assert.match(skipped, /0 unmined/u)
-  assert.match(skipped, /Skipped 1 already mined/u)
+  const second = await runtime.engine.indexSessionLogFile(logFile)
+  assert.equal(second.indexed, 0, 'watermark prevents re-indexing same seq')
 })
 
-test('apply without an llm route reports that nothing was mined', async (t) => {
-  const home = await mkdtemp(join(tmpdir(), 'dsh-cross-memory-backfill-nollm-'))
-  const memories = join(home, 'memories')
-  const logDir = join(home, 'sessions', 'x', 'session-abc')
-  await mkdir(logDir, { recursive: true })
-  await writeFile(join(logDir, 'session.jsonl.zstd'), zstdCompressSync(Buffer.from(sampleLog('session-abc'), 'utf8')))
-  const runtime = new MemoriesRuntime(stubContext(), { memoriesDir: memories, dshHome: home, autoExtract: false })
-  t.after(async () => {
-    runtime.dispose()
-    await rm(home, { recursive: true, force: true })
-  })
-  const report = await runtime.backfill(stubSession('session-live'), { apply: true, days: 3650, limit: 1 })
-  assert.match(report, /No llm route/u)
-})
+function stubLogger() {
+  return { info: () => undefined, warn: () => undefined, debug: () => undefined, error: () => undefined }
+}
 
 /** A context stand-in exposing only what the runtime touches. */
 function stubContext() {
   return {
     get: () => undefined,
-    logger: { info: () => undefined, warn: () => undefined, debug: () => undefined },
+    logger: stubLogger(),
   } as never
 }

@@ -1,0 +1,338 @@
+/**
+ * Append-only per-host JSONL event log (`ops/<host>-YYYY-MM.jsonl`), deterministic
+ * cross-machine replay, and unidirectional Markdown view export (`export/`).
+ *
+ * Because each machine writes strictly to its own host-partitioned JSONL file,
+ * git pull/rebase between Mac and PC produces zero merge conflicts by design.
+ * Replaying unseen ops ordered by `(ts ASC, opId ASC)` yields deterministic state
+ * convergence in SQLite.
+ *
+ * @module dsh-cross-memory/core/oplog
+ */
+import { appendFile, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { CommitmentStatus, MemoryDb, MemoryKind, RuleEnforcement } from './db.js'
+import { ulid } from './ulid.js'
+
+export type MemoryOpType =
+  | 'scope.upsert'
+  | 'rule.upsert'
+  | 'rule.delete'
+  | 'entity.upsert'
+  | 'fact.upsert'
+  | 'fact.supersede'
+  | 'fact.archive'
+  | 'fact.delete'
+  | 'edge.upsert'
+  | 'commitment.upsert'
+  | 'commitment.status'
+  | 'persona.set'
+
+export interface MemoryOp {
+  readonly opId: string
+  readonly ts: number
+  readonly host: string
+  readonly type: MemoryOpType
+  readonly payload: Record<string, unknown>
+}
+
+export interface ReplayStats {
+  readonly filesScanned: number
+  readonly opsApplied: number
+  readonly opsSkipped: number
+}
+
+/** Sanitize host name into a safe filename stem. */
+function safeHostName(host: string): string {
+  const cleaned = host.trim().toLowerCase().replace(/[^a-z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '')
+  return cleaned.length > 0 ? cleaned.slice(0, 48) : 'local'
+}
+
+/** Partitioned monthly oplog path for one host. */
+export function oplogFilePath(memoriesDir: string, host: string, now = Date.now()): string {
+  const d = new Date(now)
+  const month = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`
+  return join(memoriesDir, 'ops', `${safeHostName(host)}-${month}.jsonl`)
+}
+
+/** Append one durable operation to this machine's monthly JSONL stream and mark it applied in `db`. */
+export async function appendOp(
+  memoriesDir: string,
+  host: string,
+  type: MemoryOpType,
+  payload: Record<string, unknown>,
+  now = Date.now(),
+  db?: MemoryDb,
+): Promise<MemoryOp> {
+  const op: MemoryOp = {
+    opId: ulid(now),
+    ts: now,
+    host: safeHostName(host),
+    type,
+    payload,
+  }
+  const file = oplogFilePath(memoriesDir, op.host, now)
+  await mkdir(join(memoriesDir, 'ops'), { recursive: true })
+  await appendFile(file, `${JSON.stringify(op)}\n`, 'utf8')
+  db?.markOpApplied(op.opId, op.ts, op.host)
+  return op
+}
+
+/** Apply a single parsed operation idempotently inside `db`. */
+function applyOneOp(db: MemoryDb, op: MemoryOp): void {
+  const p = op.payload
+  switch (op.type) {
+    case 'scope.upsert': {
+      db.upsertScope({
+        scopeId: String(p['scopeId'] ?? 'global'),
+        kind: p['kind'] === 'project' ? 'project' : 'global',
+        canonicalOrigin: String(p['canonicalOrigin'] ?? ''),
+        displayName: String(p['displayName'] ?? ''),
+        rootPath: String(p['rootPath'] ?? ''),
+        legacySlug: String(p['legacySlug'] ?? ''),
+        updatedAt: typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts,
+      })
+      break
+    }
+    case 'persona.set': {
+      if (typeof p['text'] === 'string') db.setMeta('persona_text', p['text'], op.ts)
+      if (typeof p['locked'] === 'boolean') db.setMeta('persona_locked', p['locked'] ? 'true' : 'false', op.ts)
+      break
+    }
+    case 'rule.upsert': {
+      db.upsertRule({
+        id: String(p['id'] ?? ulid(op.ts)),
+        scopeId: String(p['scopeId'] ?? 'global'),
+        title: String(p['title'] ?? ''),
+        body: String(p['body'] ?? ''),
+        priority: typeof p['priority'] === 'number' ? p['priority'] : 50,
+        enforcement: (p['enforcement'] === 'hard' ? 'hard' : 'soft') as RuleEnforcement,
+        active: p['active'] !== false,
+        source: String(p['source'] ?? 'user'),
+        locked: p['locked'] === true,
+        createdAt: typeof p['createdAt'] === 'number' ? p['createdAt'] : op.ts,
+        updatedAt: typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts,
+      })
+      break
+    }
+    case 'rule.delete': {
+      const id = typeof p['id'] === 'string' ? p['id'] : ''
+      if (id.length > 0) db.deleteRule(id)
+      break
+    }
+    case 'entity.upsert': {
+      const aliases = Array.isArray(p['aliases']) ? p['aliases'].filter((a): a is string => typeof a === 'string') : []
+      db.ensureEntity({
+        ...typeof p['id'] === 'string' ? { id: p['id'] } : {},
+        scopeId: String(p['scopeId'] ?? 'global'),
+        name: String(p['name'] ?? ''),
+        kind: typeof p['kind'] === 'string' ? p['kind'] : 'concept',
+        summary: typeof p['summary'] === 'string' ? p['summary'] : '',
+        aliases,
+        now: op.ts,
+      })
+      break
+    }
+    case 'fact.upsert': {
+      const keys = Array.isArray(p['keys']) ? p['keys'].filter((k): k is string => typeof k === 'string') : []
+      const tags = Array.isArray(p['tags']) ? p['tags'].filter((t): t is string => typeof t === 'string') : []
+      db.upsertFact({
+        id: String(p['id'] ?? ulid(op.ts)),
+        scopeId: String(p['scopeId'] ?? 'global'),
+        entityId: typeof p['entityId'] === 'string' ? p['entityId'] : undefined,
+        kind: String(p['kind'] ?? 'fact') as MemoryKind,
+        title: String(p['title'] ?? ''),
+        body: String(p['body'] ?? ''),
+        keys,
+        tags,
+        appliesTo: String(p['appliesTo'] ?? ''),
+        confidence: typeof p['confidence'] === 'number' ? p['confidence'] : 0.85,
+        source: String(p['source'] ?? 'extract'),
+        sourceSession: String(p['sourceSession'] ?? ''),
+        sourceTurnId: typeof p['sourceTurnId'] === 'string' ? p['sourceTurnId'] : undefined,
+        validFrom: typeof p['validFrom'] === 'number' ? p['validFrom'] : op.ts,
+        validTo: typeof p['validTo'] === 'number' ? p['validTo'] : undefined,
+        supersededBy: typeof p['supersededBy'] === 'string' ? p['supersededBy'] : undefined,
+        archived: p['archived'] === true,
+        pinned: p['pinned'] === true,
+        permanent: p['permanent'] === true,
+        legacyId: String(p['legacyId'] ?? ''),
+        createdAt: typeof p['createdAt'] === 'number' ? p['createdAt'] : op.ts,
+        updatedAt: typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts,
+      })
+      break
+    }
+    case 'fact.supersede': {
+      const oldId = String(p['oldFactId'] ?? '')
+      const newId = String(p['newFactId'] ?? '')
+      if (oldId.length > 0 && newId.length > 0) db.supersedeFact(oldId, newId, op.ts)
+      break
+    }
+    case 'fact.archive': {
+      const id = String(p['factId'] ?? '')
+      if (id.length > 0) db.archiveFact(id, p['archived'] !== false, op.ts)
+      break
+    }
+    case 'fact.delete': {
+      const id = String(p['factId'] ?? '')
+      if (id.length > 0) db.deleteFact(id)
+      break
+    }
+    case 'edge.upsert': {
+      db.upsertEdge({
+        id: typeof p['id'] === 'string' ? p['id'] : ulid(op.ts),
+        fromEntityId: String(p['fromEntityId'] ?? ''),
+        relation: String(p['relation'] ?? 'related'),
+        toEntityId: String(p['toEntityId'] ?? ''),
+        factId: typeof p['factId'] === 'string' ? p['factId'] : undefined,
+        validFrom: typeof p['validFrom'] === 'number' ? p['validFrom'] : op.ts,
+        validTo: typeof p['validTo'] === 'number' ? p['validTo'] : undefined,
+        createdAt: op.ts,
+      })
+      break
+    }
+    case 'commitment.upsert': {
+      db.upsertCommitment({
+        id: String(p['id'] ?? ulid(op.ts)),
+        scopeId: String(p['scopeId'] ?? 'global'),
+        text: String(p['text'] ?? ''),
+        status: (String(p['status'] ?? 'open') as CommitmentStatus),
+        dueAt: typeof p['dueAt'] === 'number' ? p['dueAt'] : undefined,
+        nextCheckAt: typeof p['nextCheckAt'] === 'number' ? p['nextCheckAt'] : undefined,
+        sourceSession: String(p['sourceSession'] ?? ''),
+        sourceTurnId: typeof p['sourceTurnId'] === 'string' ? p['sourceTurnId'] : undefined,
+        createdAt: typeof p['createdAt'] === 'number' ? p['createdAt'] : op.ts,
+        updatedAt: typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts,
+      })
+      break
+    }
+    case 'commitment.status': {
+      const id = String(p['id'] ?? '')
+      const existing = id.length > 0 ? db.getCommitment(id) : undefined
+      if (existing !== undefined) {
+        db.upsertCommitment({
+          ...existing,
+          status: String(p['status'] ?? existing.status) as CommitmentStatus,
+          notifiedAt: typeof p['notifiedAt'] === 'number' ? p['notifiedAt'] : existing.notifiedAt,
+          updatedAt: op.ts,
+        })
+      }
+      break
+    }
+  }
+}
+
+/** Replay all unseen operations from `<memoriesDir>/ops/*.jsonl` in deterministic timestamp+ULID order. */
+export async function replayOplogs(db: MemoryDb, memoriesDir: string): Promise<ReplayStats> {
+  const opsDir = join(memoriesDir, 'ops')
+  let fileNames: string[]
+  try {
+    fileNames = (await readdir(opsDir)).filter((name) => name.endsWith('.jsonl')).sort()
+  } catch {
+    return { filesScanned: 0, opsApplied: 0, opsSkipped: 0 }
+  }
+  const pending: MemoryOp[] = []
+  let opsSkipped = 0
+  for (const name of fileNames) {
+    const raw = await readFile(join(opsDir, name), 'utf8')
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim()
+      if (trimmed.length === 0) continue
+      let parsed: MemoryOp
+      try {
+        parsed = JSON.parse(trimmed) as MemoryOp
+      } catch {
+        continue
+      }
+      if (typeof parsed.opId !== 'string' || typeof parsed.type !== 'string') continue
+      if (db.hasAppliedOp(parsed.opId)) {
+        opsSkipped += 1
+        continue
+      }
+      pending.push(parsed)
+    }
+  }
+  if (pending.length === 0) return { filesScanned: fileNames.length, opsApplied: 0, opsSkipped }
+  pending.sort((a, b) => a.ts - b.ts || (a.opId < b.opId ? -1 : a.opId > b.opId ? 1 : 0))
+  db.transaction(() => {
+    for (const op of pending) {
+      if (db.hasAppliedOp(op.opId)) {
+        opsSkipped += 1
+        continue
+      }
+      applyOneOp(db, op)
+      db.markOpApplied(op.opId, op.ts, op.host ?? 'unknown')
+    }
+  })
+  return { filesScanned: fileNames.length, opsApplied: pending.length, opsSkipped }
+}
+
+/** Atomic write helper for unidirectional Markdown exports. */
+async function writeAtomic(file: string, content: string): Promise<void> {
+  await mkdir(join(file, '..'), { recursive: true })
+  const temp = `${file}.${process.pid}.${Date.now()}.tmp`
+  await writeFile(temp, content, 'utf8')
+  await rename(temp, file)
+}
+
+/** Unidirectional Markdown view exporter under `<memoriesDir>/export/`. Never parsed back. */
+export async function exportMarkdownView(db: MemoryDb, memoriesDir: string): Promise<string[]> {
+  const outDir = join(memoriesDir, 'export')
+  const written: string[] = []
+
+  const rules = db.listRules(undefined, true)
+  const personaText = db.getMeta('persona_text') ?? ''
+  const rulesMd = [
+    '# Rules & Persona',
+    '',
+    ...personaText.trim().length > 0 ? ['## Persona', '', personaText.trim(), ''] : [],
+    '## Active Rules',
+    '',
+    ...rules.map((r) => `- [${r.enforcement}] **${r.title}** (${r.scopeId}): ${r.body}`),
+    '',
+  ].join('\n')
+  const rulesPath = join(outDir, 'rules.md')
+  await writeAtomic(rulesPath, rulesMd)
+  written.push(rulesPath)
+
+  const commitments = db.listCommitments()
+  const commitmentsMd = [
+    '# Commitments',
+    '',
+    ...commitments.map((c) => {
+      const due = c.dueAt !== undefined ? ` (due ${new Date(c.dueAt).toISOString().slice(0, 10)})` : ''
+      return `- [${c.status}] ${c.text}${due} — \`${c.id}\``
+    }),
+    '',
+  ].join('\n')
+  const commitmentsPath = join(outDir, 'commitments.md')
+  await writeAtomic(commitmentsPath, commitmentsMd)
+  written.push(commitmentsPath)
+
+  const globalFacts = db.listFacts({ scopeIds: ['global'], limit: 5000 })
+  const globalMd = [
+    '# Global Facts',
+    '',
+    ...globalFacts.map((f) => `## ${f.title}\n\n- id: \`${f.id}\` · kind: ${f.kind} · updated: ${new Date(f.updatedAt).toISOString()}\n\n${f.body}\n`),
+  ].join('\n')
+  const globalPath = join(outDir, 'global.md')
+  await writeAtomic(globalPath, globalMd)
+  written.push(globalPath)
+
+  for (const proj of db.listProjectScopes()) {
+    const facts = db.listFacts({ scopeIds: [proj.scopeId], limit: 2000 })
+    if (facts.length === 0) continue
+    const stem = proj.legacySlug || proj.scopeId.replace(/[^a-z0-9_-]/gu, '-')
+    const projPath = join(outDir, 'projects', `${stem}.md`)
+    const md = [
+      `# ${proj.displayName} (${proj.scopeId})`,
+      '',
+      ...proj.canonicalOrigin.length > 0 ? [`Origin: \`${proj.canonicalOrigin}\``, ''] : [],
+      ...facts.map((f) => `## ${f.title}\n\n- id: \`${f.id}\` · kind: ${f.kind} · updated: ${new Date(f.updatedAt).toISOString()}\n\n${f.body}\n`),
+    ].join('\n')
+    await writeAtomic(projPath, md)
+    written.push(projPath)
+  }
+
+  return written
+}

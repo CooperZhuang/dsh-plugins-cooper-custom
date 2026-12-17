@@ -21,9 +21,10 @@ import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { MemoryStore } from '../../lib/storage.js'
-import { renderHit, renderMemorySummary } from '../../lib/render.js'
-import { searchMemories } from '../../lib/search.js'
+import { MemoryDb } from '../../lib/core/db.js'
+import { migrateLegacyStore } from '../../lib/core/migrate.js'
+import { retrieveFacts, renderRetrievalHit } from '../../lib/core/retrieve.js'
+import { GLOBAL_SCOPE } from '../../lib/core/scope.js'
 import { anchorGate, createJudge, percentage } from '../e2e/judge.mts'
 import { createChat } from './chat.mts'
 
@@ -67,20 +68,34 @@ function offPeak(now = Date.now()) {
   return minutes >= 30 && minutes <= 8 * 60 + 30
 }
 
-/** The memory arm's context: the injected summary over this session's entries, plus recall. */
-function memoryContext(entries, question) {
-  const groups = [
-    { scope: 'global', label: 'global', entries: entries.filter((entry) => entry.scope === 'global') },
-    { scope: 'project', label: 'project', entries: entries.filter((entry) => entry.scope === 'project') },
-  ].filter((group) => group.entries.length > 0)
-  const summary = renderMemorySummary(groups.map((group) => ({
-    label: group.label,
-    heading: group.label,
-    entries: group.entries,
-    total: group.entries.length,
-  })), { maxBytes: SUMMARY_BYTES, maxEntriesPerScope: 12 })
-  const hits = searchMemories(groups.map((group) => ({ ...group, label: group.label })), question, { limit: RECALL_LIMIT }).map(renderHit)
-  return [summary ?? '', ...hits.length === 0 ? [] : ['', 'On-demand recall:', ...hits]].join('\n')
+/** The memory arm's context: v1.0 SQLite retrieval over this session's entries. */
+async function memoryContext(entries, question) {
+  const db = new MemoryDb(':memory:')
+  db.upsertScope(GLOBAL_SCOPE)
+  db.upsertScope({ scopeId: 'proj:bench', kind: 'project', canonicalOrigin: '', displayName: 'project', rootPath: '', legacySlug: 'project', updatedAt: Date.now() })
+  db.transaction(() => {
+    for (const entry of entries) {
+      db.upsertFact({
+        id: entry.id,
+        scopeId: entry.scope === 'project' ? 'proj:bench' : 'global',
+        kind: entry.kind ?? 'fact',
+        title: entry.title,
+        body: entry.body,
+        keys: entry.keys ?? [],
+        tags: entry.tags ?? [],
+        appliesTo: entry.appliesTo ?? '',
+        createdAt: entry.createdAt ?? Date.now(),
+        updatedAt: entry.updatedAt ?? Date.now(),
+      })
+    }
+  })
+  const hits = await retrieveFacts(db, question, { scopeIds: ['proj:bench', 'global'], limit: Math.max(RECALL_LIMIT, 6) })
+  const fallbackFacts = db.listFacts({ scopeIds: ['proj:bench', 'global'], limit: 12 })
+  db.close()
+  const lines = hits.length > 0
+    ? hits.map((h, i) => renderRetrievalHit(h, i))
+    : fallbackFacts.map((f, i) => `${i + 1}. [${f.scopeId}] ${f.title}: ${f.body}`)
+  return lines.join('\n')
 }
 
 /** Ask one arm to answer, using only what that arm is given. */
@@ -101,12 +116,10 @@ async function main() {
   if (reextract !== undefined) {
     for (const session of candidates.sessions) {
       const dir = join(REEXTRACT_ROOT, reextract, session.sessionId, 'store')
-      const root = join(REEXTRACT_ROOT, reextract, session.sessionId, 'project')
-      const store = new MemoryStore(dir)
-      session.entries = [
-        ...await store.list('project', root, { fresh: true }),
-        ...await store.list('global', undefined, { fresh: true }),
-      ]
+      const db = new MemoryDb(':memory:')
+      await migrateLegacyStore(db, dir, { host: 'bench', createBackup: false, indexSessions: false })
+      session.entries = db.listFacts({ limit: 5000 }).map((f) => ({ ...f, scope: f.scopeId === 'global' ? 'global' : 'project' }))
+      db.close()
     }
   }
   const memoryOnly = process.argv.includes('--memory-only')
@@ -125,15 +138,13 @@ async function main() {
     const candidate = bySession.get(session.sessionId)
     if (candidate === undefined) throw new Error(`bank session ${session.sessionId} is not in the candidates file`)
     const arms = {
-      memory: memoryContext(candidate.entries, session.questions[0]?.question ?? ''),
+      memory: await memoryContext(candidate.entries, session.questions[0]?.question ?? ''),
       ...memoryOnly ? {} : { rag: candidate.transcript, closed: '' },
     }
     for (const question of session.questions) {
       const row = { sessionId: session.sessionId, questionId: question.id, question: question.question }
       for (const [arm, context] of Object.entries(arms)) {
-        // The recall query is the question itself, so the memory arm is rebuilt
-        // per question; the summary half is the same and stays cheap.
-        const armContext = arm === 'memory' ? memoryContext(candidate.entries, question.question) : context
+        const armContext = arm === 'memory' ? await memoryContext(candidate.entries, question.question) : context
         const reply = await answer(chat, question.question, armContext)
         const verdict = await judge(question, reply)
         row[arm] = { pass: verdict.pass, answer: reply.trim(), reason: verdict.reason, checks: verdict.checks }

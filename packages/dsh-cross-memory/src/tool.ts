@@ -1,46 +1,48 @@
 /**
- * The model-facing `memory` tool.
+ * Unified model-facing `memory` tool backed by {@link MemoryEngine}.
  *
- * One tool with an `action` switch keeps the tool catalog small while giving the
- * model explicit control over scope: it must name `global` or `project` on every
- * write, which is the decision the two-mode design is about.
+ * Supports:
+ * - `write`: store/supersede L2 fact (or L1 `rule` / L4 `commitment`).
+ * - `search`: hybrid FTS5 + entity graph + Float32 dense retrieval (supports `includeHistory`).
+ * - `read`: inspect full fact detail (with validity window).
+ * - `forget`: permanently delete a fact or archive it.
+ * - `evidence`: show L3 original conversation turns linked via `sourceTurnId` (or legacy session notes).
+ * - `timeline`: trace bi-temporal evolution of an entity or topic.
+ * - `episodes`: search L3 raw historical turns across all persisted sessions.
+ * - `rule`: list / add / remove L1 rules.
+ * - `commitment`: list / add / transition L4 commitments (`open|waiting|done|dropped`).
  *
  * @module dsh-cross-memory/tool
  */
+import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import type { MemoriesRuntime } from './index.js'
-import { redactSecrets } from './extract.js'
-import { renderEntry, renderEvidence, renderHit } from './render.js'
-import type { MemoryScope } from './types.js'
+import type { CommitmentStatus, FactRow } from './core/db.js'
+import { renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
+import { redactSecrets } from './core/tokenize.js'
 
-/** The scopes the model may name. */
 const SCOPES = ['global', 'project'] as const
-
-/** The kinds the model may name. */
 const KINDS = ['fact', 'preference', 'knowledge', 'failure', 'procedure'] as const
+const ACTIONS = ['write', 'search', 'read', 'forget', 'evidence', 'timeline', 'episodes', 'rule', 'commitment'] as const
 
-/** The actions the model may take. */
-const ACTIONS = ['write', 'search', 'read', 'forget', 'evidence'] as const
-
-/** Description head: what the tool is for. */
 const DESCRIPTION = [
-  'Your durable cross-session memory. Use it to remember facts that should survive into future sessions, and to recall what earlier sessions learned.',
+  'Unified cross-session memory backed by SQLite (L1 Rules, L2 Bi-Temporal Entity Facts, L3 Episodic Turns, L4 Commitments).',
   '',
-  'When to write (action=write): the user states a preference or working style, a project decision is made with its reason, a command or workflow is discovered, an environment quirk or gotcha is found, or the user asks you to remember something. Do NOT write transient task state, secrets, credentials, or anything already captured in the repository.',
-  'When to search (action=search): before starting work that may have been done before, when the user references earlier sessions, or when you need a detail the injected summary only previews.',
-  'When a memory\'s wording, age, or context could change your answer, action=evidence returns the conversation it came from: what that session was about, and which memories it produced. Do not open evidence speculatively; open it when the memory alone is not enough.',
-  '',
-  'Choose the scope deliberately on every write:',
-  '- "global" — true across every project: how the user likes to work, durable preferences, general tooling facts. A memory that would help on an unrelated repository belongs here.',
-  '- "project" — true only for the current workspace: its architecture, conventions, build/test commands, and gotchas.',
-  'If a project memory turns out to be broadly useful, write it to "global" as well rather than moving it.',
-  '',
-  'Titles are the identity: writing the same title again updates that memory instead of duplicating it.',
+  '- write: record or supersede a durable fact (`scope="global"|"project"`). Same entity/title supersedes old facts cleanly while keeping history.',
+  '- search: hybrid lexical + entity + vector retrieval across active facts (set `includeHistory=true` for superseded history).',
+  '- read: inspect full metadata and valid interval of one fact by id.',
+  '- forget: remove a fact by id.',
+  '- evidence: inspect original L3 conversation turns behind a fact (`id`) or session (`evidenceSession`).',
+  '- timeline: inspect bi-temporal change history (`query` or `id`).',
+  '- episodes: search raw L3 historical conversation turns directly (`query`).',
+  '- rule: add or delete an L1 hard/soft rule (`title` + `body`, or `id` with `forget`).',
+  '- commitment: create (`body`/`title`) or update status (`id` + `status=open|waiting|done|dropped`) of an L4 commitment.',
 ].join('\n')
 
-/** Output schema shared by every action. */
 const OUTPUT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -56,7 +58,7 @@ const OUTPUT_SCHEMA = {
         additionalProperties: false,
         properties: {
           id: { type: 'string', required: true },
-          scope: { type: 'string', required: true, enum: [...SCOPES] },
+          scope: { type: 'string', required: true },
           title: { type: 'string', required: true },
           body: { type: 'string', required: true },
           tags: { type: 'array', required: true, items: { type: 'string' } },
@@ -66,12 +68,16 @@ const OUTPUT_SCHEMA = {
   },
 } as const
 
-/**
- * Register the `memory` tool.
- * @param ctx - context carrying the tool registry.
- * @param runtime - the memory runtime the tool operates on.
- * @returns the exact disposer that unregisters the tool.
- */
+function toResult(fact: FactRow) {
+  return {
+    id: fact.id,
+    scope: fact.scopeId === 'global' ? 'global' : 'project',
+    title: fact.title,
+    body: fact.body,
+    tags: [...fact.tags],
+  }
+}
+
 export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () => void {
   return ctx.tools.register(defineTool({
     name: 'memory',
@@ -81,248 +87,274 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
         type: 'string',
         required: true,
         enum: [...ACTIONS],
-        description: 'write (store a memory), search (find memories), read (show one by id), forget (delete one), evidence (show the session a memory came from).',
+        description: 'Operation: write, search, read, forget, evidence, timeline, episodes, rule, commitment.',
       },
       scope: {
         type: 'string',
         enum: [...SCOPES],
-        description: 'global for cross-project facts, project for this workspace. Required for write and forget; use it to filter search and read.',
+        description: 'global (all projects) or project (current workspace).',
       },
-      title: {
-        type: 'string',
-        description: 'write: short imperative heading (max 80 chars). Also the identity used for deduplication.',
-      },
-      body: {
-        type: 'string',
-        description: 'write: the fact to remember, 1-4 sentences, self-contained.',
-      },
-      tags: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'write/search: lowercase keyword tags.',
-      },
-      keys: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'write: the words a future search must find this memory by — the other name for the same thing, the command, the file, the error text, the product\'s own term, and the English technical term when the memory is Chinese (and the reverse). Retrieval matches characters, not meaning, so a turn saying "system prompt" cannot reach a memory that only says "前缀缓存". Preferred over restating the body.',
-      },
-      kind: {
-        type: 'string',
-        enum: [...KINDS],
-        description: 'write: what kind of memory this is — preference (how the user wants work done), failure (what went wrong), procedure (an ordered recipe), knowledge (a non-obvious technique), fact (background). Defaults to fact. search: keep only this kind.',
-      },
-      appliesTo: {
-        type: 'string',
-        description: 'write: a short phrase saying when this memory matters, when the title does not make it obvious.',
-      },
-      durability: {
-        type: 'string',
-        enum: ['durable', 'snapshot'],
-        description: 'write: how long this memory stays true. durable (default) is a fact that does not move — a convention, a command, a constraint. snapshot is a reading taken at one moment — a count, a pass rate, the state of a system — and is listed with the date it was taken and archived once it is old. Use snapshot instead of writing a number as if it were a rule.',
-      },
-      asOf: {
-        type: 'string',
-        description: 'write: for durability=snapshot, when the reading was taken (ISO date or epoch ms). Defaults to now.',
-      },
-      pinned: {
-        type: 'boolean',
-        description: 'write: keep this memory in the injected summary whenever it fits, ahead of what the ranking would choose. For the few rules that must be visible in every session; pinned memories are also never archived for being unused.',
-      },
-      permanent: {
-        type: 'boolean',
-        description: 'write: never retire this memory on its own — retention, the per-scope cap, and unattended consolidation all leave it alone, and only /memories forget removes it. Costs no summary slot; use it for a rule that should survive until you change your mind (rewriting the same title is how you change your mind).',
-      },
-      query: {
-        type: 'string',
-        description: 'search: what to look for. Empty lists the most recent memories.',
-      },
-      id: {
-        type: 'string',
-        description: 'read/forget: the memory id from a search result.',
-      },
-      evidenceSession: {
-        type: 'string',
-        description: 'evidence: the session id whose evidence note to read. Use this when you already know the session; otherwise pass the memory id instead.',
-      },
-      limit: {
-        type: 'integer',
-        description: 'search: maximum hits (default 8, max 25).',
-      },
+      title: { type: 'string', description: 'Short imperative heading (max 120 chars).' },
+      body: { type: 'string', description: 'Fact/rule/commitment content.' },
+      entity: { type: 'string', description: 'Primary entity name for entity-scoped linking & supersession.' },
+      aliases: { type: 'array', items: { type: 'string' }, description: 'Entity aliases for exact lookup.' },
+      tags: { type: 'array', items: { type: 'string' }, description: 'Lowercase tags.' },
+      keys: { type: 'array', items: { type: 'string' }, description: 'Bilingual search terms / identifiers.' },
+      kind: { type: 'string', enum: [...KINDS], description: 'fact, preference, knowledge, failure, procedure.' },
+      appliesTo: { type: 'string', description: 'When this fact applies.' },
+      durability: { type: 'string', enum: ['durable', 'snapshot'] },
+      asOf: { type: 'string', description: 'ISO date or epoch ms for snapshot readings.' },
+      pinned: { type: 'boolean' },
+      permanent: { type: 'boolean' },
+      enforcement: { type: 'string', enum: ['hard', 'soft'], description: 'rule enforcement level.' },
+      status: { type: 'string', enum: ['open', 'waiting', 'done', 'dropped'], description: 'commitment status.' },
+      dueAt: { type: 'string', description: 'ISO date or epoch ms for commitment deadline.' },
+      includeHistory: { type: 'boolean', description: 'search: include superseded historical facts.' },
+      query: { type: 'string', description: 'search/timeline/episodes query.' },
+      id: { type: 'string', description: 'Target record id.' },
+      evidenceSession: { type: 'string', description: 'Session id for L3 evidence lookup.' },
+      limit: { type: 'integer', description: 'Max results (default 8, max 25).' },
     },
     output: {
       schema: OUTPUT_SCHEMA,
       render: (_args, value) => [{ type: 'text', text: value.message }],
       presentationMeta: (_args, value) => ({ action: value.action, count: value.results.length }),
     },
-    // Reading evidence costs nothing, so it runs alongside other read-only calls.
-    isConcurrencySafe: (args) => args.action === 'search' || args.action === 'read' || args.action === 'evidence',
+    isConcurrencySafe: (args) =>
+      args.action === 'search' || args.action === 'read' || args.action === 'evidence'
+      || args.action === 'timeline' || args.action === 'episodes',
     async execute(args, exec: ToolRunContext) {
       const agent = exec.agent
       if (agent === undefined) throw new Error('dsh-cross-memory: the memory tool requires an owning agent session')
       const session = agent.session
+      const scopeIdentity = await runtime.resolveSessionScope(session)
+      const scopeIds = args.scope === 'global'
+        ? ['global']
+        : args.scope === 'project'
+          ? [scopeIdentity.scopeId]
+          : scopeIdentity.scopeId === 'global'
+            ? ['global']
+            : [scopeIdentity.scopeId, 'global']
+
       switch (args.action) {
         case 'write': {
-          if (args.scope === undefined) throw new Error('dsh-cross-memory: write requires an explicit scope (global or project)')
+          if (args.scope === undefined) throw new Error('dsh-cross-memory: write requires scope (global or project)')
           const title = args.title?.trim()
           const body = args.body?.trim()
-          if (title === undefined || title.length === 0) throw new Error('dsh-cross-memory: write requires a non-empty title')
-          if (body === undefined || body.length === 0) throw new Error('dsh-cross-memory: write requires a non-empty body')
+          if (!title) throw new Error('dsh-cross-memory: write requires non-empty title')
+          if (!body) throw new Error('dsh-cross-memory: write requires non-empty body')
           const asOf = args.asOf === undefined ? undefined : Date.parse(args.asOf)
           if (args.asOf !== undefined && !Number.isFinite(asOf)) {
-            throw new Error('dsh-cross-memory: asOf must be an ISO date or epoch milliseconds')
+            throw new Error('dsh-cross-memory: asOf must be an ISO date or epoch ms')
           }
-          const result = await runtime.write(session, {
+          const res = await runtime.engine.writeFact({
             scope: args.scope,
-            title: redactSecrets(title).slice(0, 120),
-            body: redactSecrets(body),
+            title,
+            body,
             tags: args.tags ?? [],
-            ...args.kind === undefined ? {} : { kind: args.kind },
-            ...args.keys === undefined ? {} : { keys: args.keys },
-            ...args.appliesTo === undefined ? {} : { appliesTo: redactSecrets(args.appliesTo) },
-            ...args.durability === undefined ? {} : { durability: args.durability },
-            ...asOf === undefined ? {} : { asOf },
-            ...args.pinned === undefined ? {} : { pinned: args.pinned },
-            ...args.permanent === undefined ? {} : { permanent: args.permanent },
-          }, 'tool')
-          // The runtime may have stored a project draft globally: a session with
-          // no workspace of its own has no project scope, and reporting the scope
-          // the caller asked for would describe a memory that does not exist.
-          const scope = result.entry.scope
-          const moved = scope === args.scope
-            ? ''
-            : ` This session has no workspace of its own, so it was stored as ${scope}.`
-          const hint = scope === 'project'
-            ? ' If this fact also applies to unrelated projects, write a global copy of it too.'
-            : ''
+            ...args.kind !== undefined ? { kind: args.kind } : {},
+            ...args.entity !== undefined ? { entity: args.entity } : {},
+            ...args.aliases !== undefined ? { aliases: args.aliases } : {},
+            ...args.keys !== undefined ? { keys: args.keys } : {},
+            ...args.appliesTo !== undefined ? { appliesTo: args.appliesTo } : {},
+            ...args.durability !== undefined ? { durability: args.durability } : {},
+            ...asOf !== undefined ? { asOf } : {},
+            ...args.pinned !== undefined ? { pinned: args.pinned } : {},
+            ...args.permanent !== undefined ? { permanent: args.permanent } : {},
+            source: 'tool',
+            sourceSession: session.id,
+          }, scopeIdentity)
+          runtime.notifyWrite()
+          const scopeLabel = res.fact.scopeId === 'global' ? 'global' : 'project'
+          const sup = res.supersededId ? ` (superseded ${res.supersededId})` : ''
           return {
             ok: true,
             action: args.action,
-            message: `${result.action === 'created' ? 'Remembered' : 'Updated'} ${scope} memory "${result.entry.title}" (id=${result.entry.id}).${hint}${moved}`,
-            results: [toResult(result.entry)],
+            message: `${res.action === 'created' ? 'Remembered' : res.action === 'superseded' ? 'Updated/superseded' : 'Updated'} ${scopeLabel} fact "${res.fact.title}" (id=${res.fact.id})${sup}.`,
+            results: [toResult(res.fact)],
           }
         }
+
         case 'search': {
           const limit = Math.min(Math.max(args.limit ?? 8, 1), 25)
-          const scopes = args.scope === undefined ? undefined : [args.scope]
-          const tags = args.tags ?? []
           const query = args.query?.trim() ?? ''
-          const filters = {
-            ...scopes === undefined ? {} : { scopes },
-            tags,
-            ...args.kind === undefined ? {} : { kinds: [args.kind] },
+          const hits = await runtime.engine.searchFacts(query, {
+            scopeIds,
             limit,
-          }
-          const hits = query.length === 0
-            ? await runtime.browse(session, filters)
-            : await runtime.search(session, query, filters)
+            ...args.kind !== undefined ? { kinds: [args.kind] } : {},
+            ...args.tags !== undefined ? { tags: args.tags } : {},
+            ...args.includeHistory !== undefined ? { includeHistory: args.includeHistory } : {},
+          })
           if (hits.length === 0) {
-            // Search is lexical, so a miss can mean "filed under another name"
-            // rather than "not recorded". Handing back the aliases and tags the
-            // store actually uses lets the caller retry with its vocabulary
-            // instead of concluding the fact is absent.
-            const hints = query.length === 0 ? [] : await runtime.aliasHints(session, query, 12).catch(() => [])
-            const vocabulary = hints.length === 0
-              ? ''
-              : ` The store files memories under these aliases/tags: ${hints.map((hint) => hint.term).join(', ')}. Retry with one of those words.`
+            const vocab = query.length > 0 ? runtime.engine.suggestVocabulary(scopeIds, 10) : []
+            const hint = vocab.length > 0 ? ` Store aliases/tags: ${vocab.join(', ')}.` : ''
             return {
               ok: true,
               action: args.action,
-              message: query.length === 0 ? 'No memories stored yet.' : `No memories match ${JSON.stringify(query)}.${vocabulary}`,
+              message: query.length === 0 ? 'No facts stored yet.' : `No memories match ${JSON.stringify(query)}.${hint}`,
               results: [],
             }
           }
-          await runtime.recordUsage(session, hits.map((hit) => hit.entry))
+          for (const hit of hits) {
+            runtime.engine.recordFeedback('fact', hit.fact.id, 'used', session.id, query)
+          }
           return {
             ok: true,
             action: args.action,
-            message: [`${hits.length} ${hits.length === 1 ? 'memory' : 'memories'}:`, ...hits.map((hit, index) => renderHit(hit, index))].join('\n'),
-            results: hits.map((hit) => toResult(hit.entry)),
+            message: [`${hits.length} ${hits.length === 1 ? 'memory' : 'memories'}:`, ...hits.map((h, i) => renderRetrievalHit(h, i))].join('\n'),
+            results: hits.map((h) => toResult(h.fact)),
           }
         }
+
         case 'read': {
           const id = args.id?.trim()
-          if (id === undefined || id.length === 0) throw new Error('dsh-cross-memory: read requires an id')
-          const order: readonly MemoryScope[] = args.scope === undefined ? ['project', 'global'] : [args.scope]
-          for (const scope of order) {
-            const entry = await runtime.read(session, scope, id)
-            if (entry !== undefined) {
-              return { ok: true, action: args.action, message: renderEntry(entry), results: [toResult(entry)] }
-            }
+          if (!id) throw new Error('dsh-cross-memory: read requires id')
+          const fact = runtime.engine.readFact(id)
+          if (fact === undefined) {
+            return { ok: false, action: args.action, message: `No memory with id ${JSON.stringify(id)}.`, results: [] }
           }
-          return { ok: false, action: args.action, message: `No memory with id ${JSON.stringify(id)}.`, results: [] }
+          runtime.engine.recordFeedback('fact', fact.id, 'used', session.id, 'read')
+          return { ok: true, action: args.action, message: renderFactDetail(fact), results: [toResult(fact)] }
         }
+
         case 'forget': {
           const id = args.id?.trim()
-          if (id === undefined || id.length === 0) throw new Error('dsh-cross-memory: forget requires an id')
-          const order: readonly MemoryScope[] = args.scope === undefined ? ['project', 'global'] : [args.scope]
-          for (const scope of order) {
-            if (await runtime.forget(session, scope, id)) {
-              return { ok: true, action: args.action, message: `Forgot ${scope} memory ${JSON.stringify(id)}.`, results: [] }
-            }
+          if (!id) throw new Error('dsh-cross-memory: forget requires id')
+          const deleted = await runtime.engine.forgetFact(id)
+          if (!deleted) {
+            return { ok: false, action: args.action, message: `No memory with id ${JSON.stringify(id)}.`, results: [] }
           }
-          return { ok: false, action: args.action, message: `No memory with id ${JSON.stringify(id)}.`, results: [] }
+          runtime.notifyWrite()
+          return { ok: true, action: args.action, message: `Deleted memory ${JSON.stringify(id)}.`, results: [] }
         }
+
         case 'evidence': {
-          // The model can name the memory (the usual case: it just read one) or the
-          // session id directly when the note mentioned it.
-          let target = args.evidenceSession?.trim()
-          let context = ''
-          let trail = ''
-          const id = args.id?.trim()
-          if ((target === undefined || target.length === 0) && id !== undefined && id.length > 0) {
-            const order: readonly MemoryScope[] = args.scope === undefined ? ['project', 'global'] : [args.scope]
-            let found
-            for (const scope of order) {
-              found = await runtime.read(session, scope, id, false)
-              if (found !== undefined) break
+          const targetId = args.id?.trim()
+          let targetSession = args.evidenceSession?.trim()
+          const lines: string[] = []
+          if (targetId) {
+            const fact = runtime.engine.readFact(targetId)
+            if (fact === undefined) {
+              return { ok: false, action: args.action, message: `No memory with id ${JSON.stringify(targetId)}.`, results: [] }
             }
-            if (found === undefined) {
-              return { ok: false, action: args.action, message: `No memory with id ${JSON.stringify(id)}.`, results: [] }
-            }
-            context = `Memory ${JSON.stringify(found.title)}: `
-            // The verbatim excerpt checked before the entry was written. Without
-            // it the reader can only open the session note, which is the model's
-            // own summary — the very thing the quote exists to be checked against.
-            if (found.quote !== undefined && found.quote.length > 0) {
-              const at = found.evidenceSeq === undefined ? '' : ` @seq ${found.evidenceSeq}`
-              context += `\nevidence${at}: "${found.quote}"\n`
-            }
-            // The merge trail. A consolidation folds several memories into one
-            // and archives the sources, so without this the only record of what
-            // the surviving claim was built from is a list of ids nobody can
-            // open. Resolved here, and a source that is really gone says so
-            // instead of being dropped silently.
-            const sources = found.derivedFrom ?? []
-            if (sources.length > 0) {
-              const lines: string[] = []
-              for (const source of sources) {
-                let origin
-                for (const scope of order) {
-                  origin = await runtime.read(session, scope, source, false)
-                  if (origin !== undefined) break
-                }
-                lines.push(origin === undefined
-                  ? `  - ${source} (no longer in the store)`
-                  : `  - ${source}: ${origin.title}`)
+            lines.push(`Fact ${JSON.stringify(fact.title)} (id=${fact.id}):`)
+            if (fact.sourceTurnId !== undefined) {
+              const turn = runtime.engine.db.getTurn(fact.sourceTurnId)
+              if (turn !== undefined) {
+                const around = runtime.engine.db.listSessionTurns(turn.sessionId, Math.max(0, turn.seq - 2), turn.seq + 2)
+                lines.push(`Source turns (session=${turn.sessionId} @seq ${turn.seq}):`)
+                for (const t of around) lines.push(`[seq=${t.seq}] ${t.role.toUpperCase()}: ${t.text}`)
+                return { ok: true, action: args.action, message: lines.join('\n'), results: [toResult(fact)] }
               }
-              trail = `merged from ${sources.length} ${sources.length === 1 ? 'memory' : 'memories'}:\n${lines.join('\n')}\n\n`
             }
-            target = found.sourceSession
-            if (target === undefined || target.length === 0) {
-              const note = trail.length === 0 ? '' : `\n\n${trail.trimEnd()}`
-              return { ok: true, action: args.action, message: `${context}this memory records no source session.${note}`, results: [toResult(found)] }
-            }
+            if (!targetSession && fact.sourceSession.length > 0) targetSession = fact.sourceSession
           }
-          if (target === undefined || target.length === 0) {
-            throw new Error('dsh-cross-memory: evidence requires an id or evidenceSession')
+          if (!targetSession) throw new Error('dsh-cross-memory: evidence requires id or evidenceSession')
+
+          const turns = runtime.engine.db.listSessionTurns(targetSession)
+          if (turns.length > 0) {
+            const slice = turns.slice(0, 12).map((t) => `[seq=${t.seq}] ${t.role.toUpperCase()}: ${t.text}`)
+            return { ok: true, action: args.action, message: [`Session ${targetSession}:`, ...slice].join('\n'), results: [] }
           }
-          const note = await runtime.store.readSessionNote(target)
-          if (note === undefined) {
-            return { ok: true, action: args.action, message: `${trail}No evidence note for session ${JSON.stringify(target)} (only mined sessions have one).`, results: [] }
+          const legacyNotePath = join(runtime.engine.memoriesDir, 'sessions', `${targetSession}.md`)
+          if (existsSync(legacyNotePath)) {
+            const raw = await readFile(legacyNotePath, 'utf8')
+            const body = raw.replace(/^---[\s\S]*?---\s*/u, '').trim()
+            return { ok: true, action: args.action, message: `Session ${targetSession}\n\n${body}`, results: [] }
           }
-          return { ok: true, action: args.action, message: `${context}${trail}${renderEvidence(note)}`, results: [] }
+          return {
+            ok: true,
+            action: args.action,
+            message: `No evidence note for session ${JSON.stringify(targetSession)} (only mined sessions have one).`,
+            results: [],
+          }
         }
-        /* c8 ignore next 2 -- the registry validates the action enum before dispatch */
+
+        case 'timeline': {
+          const target = args.id?.trim() || args.query?.trim()
+          if (!target) throw new Error('dsh-cross-memory: timeline requires id or query')
+          const chain = runtime.engine.timeline(target, scopeIds)
+          if (chain.length === 0) {
+            return { ok: true, action: args.action, message: `No timeline records found for ${JSON.stringify(target)}.`, results: [] }
+          }
+          const formatted = chain.map((f) => {
+            const from = new Date(f.validFrom).toISOString().slice(0, 10)
+            const to = f.validTo !== undefined ? new Date(f.validTo).toISOString().slice(0, 10) : 'present'
+            return `- [${from} -> ${to}] ${f.title} (id=${f.id}): ${f.body}`
+          })
+          return {
+            ok: true,
+            action: args.action,
+            message: [`Timeline (${chain.length}):`, ...formatted].join('\n'),
+            results: chain.map(toResult),
+          }
+        }
+
+        case 'episodes': {
+          const query = args.query?.trim() ?? ''
+          if (!query) throw new Error('dsh-cross-memory: episodes requires non-empty query')
+          const episodes = runtime.engine.searchEpisodes(query, {
+            scopeIds,
+            excludeSessionId: session.id,
+            limit: Math.min(Math.max(args.limit ?? 4, 1), 12),
+          })
+          if (episodes.length === 0) {
+            return { ok: true, action: args.action, message: `No past conversation episodes matched ${JSON.stringify(query)}.`, results: [] }
+          }
+          const msg = episodes.map((ep, i) => `(${i + 1}) session=${ep.sessionId} @seq ${ep.anchorSeq} (${new Date(ep.ts).toISOString().slice(0, 10)}):\n${ep.text}`).join('\n\n')
+          return { ok: true, action: args.action, message: msg, results: [] }
+        }
+
+        case 'rule': {
+          if (args.id !== undefined && args.title === undefined && args.body === undefined) {
+            const ok = await runtime.engine.deleteRule(args.id.trim())
+            runtime.notifyWrite()
+            return { ok, action: args.action, message: ok ? `Deleted rule ${args.id}.` : `Rule not found: ${args.id}`, results: [] }
+          }
+          if (args.title && args.body) {
+            const rule = await runtime.engine.upsertRule({
+              ...args.id ? { id: args.id } : {},
+              scopeId: args.scope === 'project' ? scopeIdentity.scopeId : 'global',
+              title: args.title,
+              body: args.body,
+              ...args.enforcement ? { enforcement: args.enforcement } : {},
+              source: 'tool',
+            })
+            runtime.notifyWrite()
+            return { ok: true, action: args.action, message: `Saved rule "${rule.title}" (id=${rule.id}, ${rule.enforcement}).`, results: [] }
+          }
+          const rules = runtime.engine.listRules(scopeIds, true)
+          const msg = rules.length === 0 ? 'No active rules.' : rules.map((r) => `- [${r.enforcement}] ${r.title} (id=${r.id}): ${r.body}`).join('\n')
+          return { ok: true, action: args.action, message: msg, results: [] }
+        }
+
+        case 'commitment': {
+          if (args.id && args.status) {
+            const updated = await runtime.engine.transitionCommitment(args.id, args.status as CommitmentStatus)
+            if (updated === undefined) {
+              return { ok: false, action: args.action, message: `Commitment not found: ${args.id}`, results: [] }
+            }
+            runtime.notifyWrite()
+            return { ok: true, action: args.action, message: `Updated commitment ${updated.id} -> ${updated.status}.`, results: [] }
+          }
+          const text = (args.body ?? args.title ?? '').trim()
+          if (text.length > 0) {
+            const dueMs = args.dueAt ? Date.parse(args.dueAt) : undefined
+            const row = await runtime.engine.upsertCommitment({
+              scopeId: args.scope === 'project' ? scopeIdentity.scopeId : 'global',
+              text: redactSecrets(text),
+              ...args.status ? { status: args.status as CommitmentStatus } : {},
+              ...dueMs !== undefined && Number.isFinite(dueMs) ? { dueAt: dueMs } : {},
+              sourceSession: session.id,
+            })
+            runtime.notifyWrite()
+            return { ok: true, action: args.action, message: `Recorded commitment "${row.text}" (id=${row.id}).`, results: [] }
+          }
+          const items = runtime.engine.listCommitments({ scopeIds, statuses: ['open', 'waiting'] })
+          const msg = items.length === 0 ? 'No open commitments.' : items.map((c) => `- [${c.status}] ${c.text} (id=${c.id})`).join('\n')
+          return { ok: true, action: args.action, message: msg, results: [] }
+        }
+
         default:
           throw new Error(`dsh-cross-memory: unsupported action ${String(args.action)}`)
       }
@@ -334,9 +366,4 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
       rawInput: args,
     }),
   }))
-}
-
-/** Project one entry onto the tool's result payload. */
-function toResult(entry: { id: string; scope: MemoryScope; title: string; body: string; tags: readonly string[] }) {
-  return { id: entry.id, scope: entry.scope, title: entry.title, body: entry.body, tags: [...entry.tags] }
 }

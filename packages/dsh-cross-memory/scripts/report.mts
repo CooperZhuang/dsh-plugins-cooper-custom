@@ -119,42 +119,25 @@ if (!existsSync(logPath)) {
 }
 
 // ── The store's own counters ────────────────────────────────────────────────
-const stateDb = join(storePath, 'state.db')
-if (!existsSync(stateDb)) {
-  console.log(`\n没有状态库：${stateDb}`)
-} else {
-  console.log(`\n## 存储  ${storePath}`)
-  const scopes = [['global', join(storePath, 'entries')]]
-  for (const name of existsSync(join(storePath, 'projects')) ? readdirSync(join(storePath, 'projects')) : []) {
-    const dir = join(storePath, 'projects', name, 'entries')
-    if (existsSync(dir)) scopes.push([`project:${name}`, dir])
-  }
-  let total = 0
-  const perScope = []
-  for (const [name, dir] of scopes) {
-    const count = readdirSync(dir).filter((file) => file.endsWith('.md')).length
-    total += count
-    if (count > 0) perScope.push(`${name}=${count}`)
-  }
-  console.log(`   条目 ${total} 条 / ${perScope.length} 个作用域`)
-  console.log(`   ${perScope.sort((left, right) => Number(right.split('=')[1]) - Number(left.split('=')[1])).slice(0, 6).join('  ')}`)
-
+const memoryDb = join(storePath, 'memory.db')
+if (existsSync(memoryDb)) {
+  console.log(`\n## 存储（v1.0 SQLite） ${memoryDb}`)
   try {
     const { DatabaseSync } = await import('node:sqlite')
-    const db = new DatabaseSync(stateDb, { readOnly: true })
-    const usage = db.prepare('select count(*) as n, sum(case when uses > 0 then 1 else 0 end) as read, sum(case when surfaced_at > 0 then 1 else 0 end) as surfaced from usage').get()
-    console.log(`   用量：${usage.n} 条有记录，${usage.read} 条被读过，${usage.surfaced} 条露过面`)
-    const never = db.prepare('select count(*) as n from usage where uses = 0 and surfaced_at = 0').get()
-    console.log(`   从未被读过也从未露面：${never.n} 条（只有 memory_search 或合并能碰到它们）`)
-    const sessions = db.prepare('select count(*) as n, max(at) as last, sum(case when last_seq > 0 then 1 else 0 end) as mined from sessions').get()
-    console.log(`   会话：${sessions.n} 个被跟踪，${sessions.mined} 个被抽过；最近水位线 ${sessions.last > 0 ? localStamp(new Date(sessions.last).toISOString()) : '（从未）'}`)
-    const stale = db.prepare('select max(at) as last from sessions where last_seq > 0').get()
-    if (sessions.n > 0 && stale.last > 0) {
-      const ageHours = (Date.now() - stale.last) / 3_600_000
-      if (ageHours > 24) console.log(`   ⚠ 最近一次成功抽取在 ${ageHours.toFixed(0)} 小时前 —— 抽取可能停摆了（看上面的「抽取轮次」尾部原因）`)
-    }
+    const db = new DatabaseSync(memoryDb, { readOnly: true })
+    const q = (sql) => Number(db.prepare(sql).get()?.c ?? 0)
+    console.log(`   事实: active=${q('SELECT COUNT(*) AS c FROM facts WHERE valid_to IS NULL AND archived = 0')} historical=${q('SELECT COUNT(*) AS c FROM facts WHERE valid_to IS NOT NULL')} archived=${q('SELECT COUNT(*) AS c FROM facts WHERE archived = 1')}`)
+    console.log(`   规则=${q('SELECT COUNT(*) AS c FROM rules WHERE active = 1')} · 实体=${q('SELECT COUNT(*) AS c FROM entities')} · 对话回合(L3)=${q('SELECT COUNT(*) AS c FROM turns')} · 向量=${q('SELECT COUNT(*) AS c FROM vectors')} · 待办=${q("SELECT COUNT(*) AS c FROM commitments WHERE status IN ('open','waiting')")}`)
     db.close()
   } catch (error) {
-    console.log(`   （状态库读不了：${error instanceof Error ? error.message : String(error)}）`)
+    console.log(`   （memory.db 读不了：${error instanceof Error ? error.message : String(error)}）`)
+  }
+} else {
+  const stateDb = join(storePath, 'state.db')
+  if (!existsSync(stateDb)) {
+    console.log(`\n没有状态库：${stateDb}`)
+  } else {
+    console.log(`\n## 存储  ${storePath}`)
+    console.log(`   仅检测到旧版 state.db（等待迁移至 memory.db）`)
   }
 }

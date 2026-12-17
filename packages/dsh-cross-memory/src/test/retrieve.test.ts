@@ -1,0 +1,135 @@
+/**
+ * Tests for 3-way Hybrid RRF retrieval, temporal timeline mode, L3 episodic retrieval,
+ * prompt-cache-stable push context, restrained short-turn auto-recall, and exact-fit packing.
+ */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { MemoryDb } from '../core/db.js'
+import { GLOBAL_SCOPE } from '../core/scope.js'
+import { autoRecallForTurn, isSubstantiveTurn, isTemporalQuery, renderSessionContext, retrieveEpisodes, retrieveFacts } from '../core/retrieve.js'
+
+test('isTemporalQuery & isSubstantiveTurn enforce clean boundaries', () => {
+  assert.equal(isTemporalQuery('以前 Python 默认版本是多少'), true)
+  assert.equal(isTemporalQuery('Mubea_Common git repository url'), false)
+
+  assert.equal(isSubstantiveTurn('好'), false)
+  assert.equal(isSubstantiveTurn('继续吧'), false)
+  assert.equal(isSubstantiveTurn('附件'), false)
+  assert.equal(isSubstantiveTurn('ok'), false)
+  assert.equal(isSubstantiveTurn('小米11服务在哪个端口'), true)
+  assert.equal(isSubstantiveTurn('Check docker compose port'), true)
+})
+
+test('retrieveFacts combines FTS5 BM25, entity alias lookup, dense cosine RRF, and temporal history mode', async () => {
+  const db = new MemoryDb(':memory:')
+  db.upsertScope(GLOBAL_SCOPE)
+
+  const ent = db.ensureEntity({ scopeId: 'global', name: 'Mi11', aliases: ['小米11', '常驻节点'] })
+  const oldFact = db.upsertFact({
+    scopeId: 'global',
+    entityId: ent.id,
+    title: '小米11 ssh 端口',
+    body: '早期使用 2222 端口直连。',
+    keys: ['小米11', 'ssh'],
+    validFrom: 1000,
+    createdAt: 1000,
+    updatedAt: 1000,
+  })
+  const curFact = db.upsertFact({
+    scopeId: 'global',
+    entityId: ent.id,
+    title: '小米11 ssh 端口与面板',
+    body: 'Tailscale 内网直连 8022，管理面板在 9090 端口。',
+    keys: ['小米11', 'ssh', 'tailscale'],
+    validFrom: 2000,
+    createdAt: 2000,
+    updatedAt: 2000,
+  })
+  db.supersedeFact(oldFact.id, curFact.id, 2000)
+
+  // Semantic-only fact with zero lexical overlap to "邮件写作风格" vs "附件"
+  const styleFact = db.upsertFact({
+    scopeId: 'global',
+    title: '阿里云企业邮箱引用回复习惯',
+    body: '回复客户报价单时正文不超过三段。',
+    validFrom: 3000,
+  })
+  db.upsertVector('fact', styleFact.id, 'test-emb', 'h1', new Float32Array([1, 0, 0]))
+  db.upsertVector('fact', curFact.id, 'test-emb', 'h2', new Float32Array([0, 1, 0]))
+
+  // Default query only sees active facts
+  const activeHits = await retrieveFacts(db, '小米11 ssh 端口是多少', { scopeIds: ['global'] })
+  assert.deepEqual(activeHits.map((h) => h.fact.id), [curFact.id])
+  assert.equal(activeHits[0]?.entityMatch, true)
+
+  // Temporal query automatically unlocks superseded history
+  const histHits = await retrieveFacts(db, '小米11 以前 ssh 端口是多少', { scopeIds: ['global'] })
+  assert.equal(histHits.some((h) => h.fact.id === oldFact.id), true)
+
+  // Dense rescue on zero lexical overlap
+  const denseHits = await retrieveFacts(db, '写商务信需要注意什么', {
+    scopeIds: ['global'],
+    dense: { enabled: true, url: 'http://127.0.0.1:1', model: 'test-emb' },
+    precomputedQueryVec: new Float32Array([1, 0, 0]),
+  })
+  assert.equal(denseHits[0]?.fact.id, styleFact.id)
+  assert.ok(denseHits[0]!.cosine > 0.99)
+  db.close()
+})
+
+test('renderSessionContext keeps <rules> prefix-cache-stable (zero mutable counters)', () => {
+  const db = new MemoryDb(':memory:')
+  db.upsertScope(GLOBAL_SCOPE)
+  db.setMeta('persona_text', '- 汇报结论先行，无 emoji。')
+  const rule = db.upsertRule({ scopeId: 'global', title: '端口分配', body: '起服务先查 berth-ports', enforcement: 'hard', priority: 90 })
+  db.upsertCommitment({ scopeId: 'global', text: '周一前交 Mubea 周报草稿', status: 'open' })
+
+  const snap1 = renderSessionContext(db, ['global'])
+  // Mutate uses counter & lastUsedAt — rendered <rules> MUST stay byte-for-byte identical
+  db.recordFeedback('rule', rule.id, 'used', 's1')
+  const snap2 = renderSessionContext(db, ['global'])
+
+  assert.equal(snap1.rulesBlock, snap2.rulesBlock)
+  assert.match(snap1.rulesBlock ?? '', /端口分配/u)
+  assert.match(snap1.commitmentsBlock ?? '', /Mubea 周报草稿/u)
+  db.close()
+})
+
+test('autoRecallForTurn packs exact-fit candidates without slicing and returns L3 episodes', async () => {
+  const db = new MemoryDb(':memory:')
+  db.upsertScope(GLOBAL_SCOPE)
+  db.upsertFact({
+    scopeId: 'global',
+    title: 'DocIDP 识别接口超时参数',
+    body: '同步接口 timeout 需设 60s。',
+    keys: ['docidp', '超时'],
+  })
+  db.upsertFact({
+    scopeId: 'global',
+    title: 'DocIDP 超大文档说明',
+    body: 'A'.repeat(1800),
+    keys: ['docidp', '超时'],
+  })
+  db.upsertTurn({ sessionId: 'sess-old', seq: 1, scopeId: 'global', role: 'user', text: 'DocIDP 为什么一直 504 超时？', ts: 1000 })
+  db.upsertTurn({ sessionId: 'sess-old', seq: 2, scopeId: 'global', role: 'assistant', text: '默认 gateway 超时 30s，需改成 60s。', ts: 1001 })
+
+  // A bare acknowledgement is skipped
+  const ack = await autoRecallForTurn(db, '收到', ['global'])
+  assert.equal(ack.text, undefined)
+
+  // Budget of 500 bytes skips the 1800B entry instead of slicing mid-sentence!
+  const res = await autoRecallForTurn(db, '查一下 DocIDP 超时参数', ['global'], {
+    maxBytes: 500,
+    ragRecall: true,
+    excludeSessionId: 'sess-live',
+  })
+  assert.ok(res.text !== undefined)
+  assert.equal(res.recalledFactIds.length, 1)
+  assert.equal(res.text.includes('AAA'), false)
+  assert.ok(res.episodes.length >= 1)
+  assert.match(res.text, /30s.*60s/u)
+
+  const ep = retrieveEpisodes(db, 'DocIDP 超时', { scopeIds: ['global'] })
+  assert.equal(ep.length, 1)
+  db.close()
+})
