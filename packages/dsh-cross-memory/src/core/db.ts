@@ -128,6 +128,7 @@ export interface CommitmentRow {
   readonly sourceSession: string
   readonly sourceTurnId: string | undefined
   readonly notifiedAt: number
+  readonly notifiedCount: number
   readonly createdAt: number
   readonly updatedAt: number
 }
@@ -289,6 +290,7 @@ CREATE TABLE IF NOT EXISTS commitments (
   source_session TEXT NOT NULL DEFAULT '',
   source_turn_id TEXT,
   notified_at INTEGER NOT NULL DEFAULT 0,
+  notified_count INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -404,7 +406,7 @@ export class MemoryDb {
   private inTx = false
   private revisionCounter = 0
 
-  constructor(pathOrMemoriesDir: string) {
+  constructor(pathOrMemoriesDir: string, options?: { readonly allowSchemaMigration?: boolean }) {
     this.path = pathOrMemoriesDir.endsWith('.db') || pathOrMemoriesDir === ':memory:'
       ? pathOrMemoriesDir
       : memoryDbPath(pathOrMemoriesDir)
@@ -418,7 +420,28 @@ export class MemoryDb {
     this.db.exec('PRAGMA busy_timeout = 5000;')
     this.db.exec('PRAGMA temp_store = MEMORY;')
     this.db.exec(SCHEMA_SQL)
-    this.migrateFtsIfNeeded()
+    if (options?.allowSchemaMigration !== false) {
+      this.migrateFtsIfNeeded()
+      this.migrateCommitmentsIfNeeded()
+      this.db.exec('PRAGMA user_version = 2;')
+    }
+  }
+
+  /** Run a lightweight passive WAL checkpoint so long-lived hosts do not accumulate multi-MB WAL files. */
+  checkpointWal(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE);')
+    } catch {
+      // ignore if another process temporarily holds a snapshot lock
+    }
+  }
+
+  private migrateCommitmentsIfNeeded(): void {
+    const cols = this.db.prepare('PRAGMA table_info(commitments)').all() as { name?: string }[]
+    const hasNotifiedCount = cols.some((c) => c.name === 'notified_count')
+    if (!hasNotifiedCount) {
+      this.db.exec('ALTER TABLE commitments ADD COLUMN notified_count INTEGER NOT NULL DEFAULT 0;')
+    }
   }
 
   /** Upgrade pre-1.0.2 FTS5 tables to contentless storage and drop duplicate indexes. */
@@ -1207,6 +1230,7 @@ export class MemoryDb {
     readonly sourceSession?: string
     readonly sourceTurnId?: string | undefined
     readonly notifiedAt?: number
+    readonly notifiedCount?: number
     readonly createdAt?: number
     readonly updatedAt?: number
   }): CommitmentRow {
@@ -1214,8 +1238,8 @@ export class MemoryDb {
     const id = input.id ?? ulid(now)
     const createdAt = input.createdAt ?? now
     this.db.prepare(`
-      INSERT INTO commitments(id, scope_id, text, status, due_at, next_check_at, source_session, source_turn_id, notified_at, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO commitments(id, scope_id, text, status, due_at, next_check_at, source_session, source_turn_id, notified_at, notified_count, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         scope_id = excluded.scope_id,
         text = excluded.text,
@@ -1223,6 +1247,7 @@ export class MemoryDb {
         due_at = excluded.due_at,
         next_check_at = excluded.next_check_at,
         notified_at = MAX(commitments.notified_at, excluded.notified_at),
+        notified_count = MAX(commitments.notified_count, excluded.notified_count),
         updated_at = excluded.updated_at
     `).run(
       id,
@@ -1234,6 +1259,7 @@ export class MemoryDb {
       input.sourceSession ?? '',
       input.sourceTurnId ?? null,
       input.notifiedAt ?? 0,
+      input.notifiedCount ?? 0,
       createdAt,
       now,
     )
@@ -1254,6 +1280,7 @@ export class MemoryDb {
       sourceSession: String(row['source_session'] ?? ''),
       sourceTurnId: typeof row['source_turn_id'] === 'string' && row['source_turn_id'].length > 0 ? row['source_turn_id'] : undefined,
       notifiedAt: Number(row['notified_at'] ?? 0),
+      notifiedCount: Number(row['notified_count'] ?? 0),
       createdAt: Number(row['created_at'] ?? 0),
       updatedAt: Number(row['updated_at'] ?? 0),
     }
@@ -1285,6 +1312,7 @@ export class MemoryDb {
       sourceSession: String(row['source_session'] ?? ''),
       sourceTurnId: typeof row['source_turn_id'] === 'string' && row['source_turn_id'].length > 0 ? row['source_turn_id'] : undefined,
       notifiedAt: Number(row['notified_at'] ?? 0),
+      notifiedCount: Number(row['notified_count'] ?? 0),
       createdAt: Number(row['created_at'] ?? 0),
       updatedAt: Number(row['updated_at'] ?? 0),
     }))

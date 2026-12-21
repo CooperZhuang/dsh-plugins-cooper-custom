@@ -8,10 +8,14 @@ import type { CommitmentRow, CommitmentStatus, MemoryDb } from './db.js'
 import { appendOp } from './oplog.js'
 import { sendBarkNotification } from './bark.js'
 import type { BarkSendResult } from './bark.js'
+import { tokenJaccard } from './tokenize.js'
 import { ulid } from './ulid.js'
 
 const DAY_MS = 86_400_000
 const DEFAULT_NOTIFY_COOLDOWN_MS = DAY_MS
+export const MAX_BARK_NOTIFICATIONS = 3
+export const OVERDUE_EXPIRE_MS = 14 * DAY_MS
+export const STALE_NO_DUE_EXPIRE_MS = 30 * DAY_MS
 
 /** Parse `"HH:MM-HH:MM, ..."` quiet windows against a local Date. */
 export function isQuietHours(spec: string, now = new Date()): boolean {
@@ -52,10 +56,11 @@ export async function upsertCommitment(
   now = Date.now(),
 ): Promise<CommitmentRow> {
   const text = input.text.replace(/\s+/gu, ' ').trim().slice(0, 240)
+  const norm = text.toLowerCase()
   const existing = input.id !== undefined
     ? db.getCommitment(input.id)
     : db.listCommitments({ scopeIds: [input.scopeId], statuses: ['open', 'waiting'] }).find(
-        (c) => c.text.toLowerCase() === text.toLowerCase(),
+        (c) => c.text.toLowerCase() === norm || tokenJaccard(c.text, text) >= 0.72,
       )
   const id = existing?.id ?? input.id ?? ulid(now)
   const row = db.upsertCommitment({
@@ -67,6 +72,8 @@ export async function upsertCommitment(
     nextCheckAt: input.nextCheckAt ?? existing?.nextCheckAt,
     sourceSession: input.sourceSession ?? existing?.sourceSession ?? '',
     sourceTurnId: input.sourceTurnId ?? existing?.sourceTurnId,
+    notifiedAt: existing?.notifiedAt ?? 0,
+    notifiedCount: existing?.notifiedCount ?? 0,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   })
@@ -79,10 +86,35 @@ export async function upsertCommitment(
     ...row.nextCheckAt === undefined ? {} : { nextCheckAt: row.nextCheckAt },
     sourceSession: row.sourceSession,
     ...row.sourceTurnId === undefined ? {} : { sourceTurnId: row.sourceTurnId },
+    ...row.notifiedAt > 0 ? { notifiedAt: row.notifiedAt } : {},
+    ...row.notifiedCount > 0 ? { notifiedCount: row.notifiedCount } : {},
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   }, now, db)
   return row
+}
+
+/** Auto-drop commitments that are far past due (>14d) or untouched without a due date (>30d). */
+export async function expireStaleCommitments(
+  db: MemoryDb,
+  memoriesDir: string,
+  host: string,
+  now = Date.now(),
+  options: { readonly overdueMs?: number; readonly staleNoDueMs?: number } = {},
+): Promise<string[]> {
+  const overdueMs = options.overdueMs ?? OVERDUE_EXPIRE_MS
+  const staleNoDueMs = options.staleNoDueMs ?? STALE_NO_DUE_EXPIRE_MS
+  const openItems = db.listCommitments({ statuses: ['open', 'waiting'] })
+  const dropped: string[] = []
+  for (const item of openItems) {
+    const expiredOverdue = item.dueAt !== undefined && now - item.dueAt > overdueMs
+    const expiredStale = item.dueAt === undefined && now - Math.max(item.updatedAt, item.createdAt) > staleNoDueMs
+    if (!expiredOverdue && !expiredStale) continue
+    db.upsertCommitment({ ...item, status: 'dropped', updatedAt: now })
+    await appendOp(memoriesDir, host, 'commitment.status', { id: item.id, status: 'dropped' }, now, db)
+    dropped.push(item.id)
+  }
+  return dropped
 }
 
 /** Transition a commitment's status (`open` | `waiting` | `done` | `dropped`). */
@@ -116,22 +148,26 @@ export async function checkDueCommitmentsAndNotify(
     readonly barkConfigPath?: string
     readonly barkGroup?: string
     readonly cooldownMs?: number
+    readonly maxNotifications?: number
     readonly now?: number
     readonly fetchImpl?: typeof fetch
   },
-): Promise<{ readonly dueCount: number; readonly sent: boolean; readonly result?: BarkSendResult }> {
-  if (!options.enabled) return { dueCount: 0, sent: false }
+): Promise<{ readonly dueCount: number; readonly sent: boolean; readonly expiredCount: number; readonly result?: BarkSendResult }> {
   const now = options.now ?? Date.now()
-  if (isQuietHours(options.quietHours, new Date(now))) return { dueCount: 0, sent: false }
+  const expired = await expireStaleCommitments(db, memoriesDir, host, now)
+  if (!options.enabled) return { dueCount: 0, sent: false, expiredCount: expired.length }
+  if (isQuietHours(options.quietHours, new Date(now))) return { dueCount: 0, sent: false, expiredCount: expired.length }
   const cooldownMs = options.cooldownMs ?? DEFAULT_NOTIFY_COOLDOWN_MS
+  const maxNotifications = options.maxNotifications ?? MAX_BARK_NOTIFICATIONS
 
   const openItems = db.listCommitments({ statuses: ['open', 'waiting'] })
   const due = openItems.filter((item) => {
     const triggerAt = item.dueAt ?? item.nextCheckAt
     if (triggerAt === undefined || triggerAt > now) return false
+    if (item.notifiedCount >= maxNotifications) return false
     return now - item.notifiedAt >= cooldownMs
   })
-  if (due.length === 0) return { dueCount: 0, sent: false }
+  if (due.length === 0) return { dueCount: 0, sent: false, expiredCount: expired.length }
 
   const lines = due.slice(0, 3).map((item) => `• ${item.text.slice(0, 60)}`)
   if (due.length > 3) lines.push(`其余 ${due.length - 3} 项见 /memories loops`)
@@ -145,9 +181,10 @@ export async function checkDueCommitmentsAndNotify(
 
   if (result.ok) {
     for (const item of due) {
-      db.upsertCommitment({ ...item, notifiedAt: now, updatedAt: now })
-      await appendOp(memoriesDir, host, 'commitment.status', { id: item.id, status: item.status, notifiedAt: now }, now, db)
+      const nextCount = item.notifiedCount + 1
+      db.upsertCommitment({ ...item, notifiedAt: now, notifiedCount: nextCount, updatedAt: now })
+      await appendOp(memoriesDir, host, 'commitment.status', { id: item.id, status: item.status, notifiedAt: now, notifiedCount: nextCount }, now, db)
     }
   }
-  return { dueCount: due.length, sent: result.ok, result }
+  return { dueCount: due.length, sent: result.ok, expiredCount: expired.length, result }
 }

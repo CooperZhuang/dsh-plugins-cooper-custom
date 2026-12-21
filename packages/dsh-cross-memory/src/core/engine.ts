@@ -15,7 +15,7 @@ import type { CommitmentRow, CommitmentStatus, FactRow, FeedbackSignal, MemoryKi
 import { checkDueCommitmentsAndNotify, transitionCommitment, upsertCommitment } from './commitments.js'
 import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, warmFactVectors } from './embeddings.js'
 import type { DenseOptions } from './embeddings.js'
-import { buildExtractionPrompt, indexSessionLogFile, indexTurns, linkExistingEntitiesAndEdges, parseExtractionResponse, reconcileCandidate } from './ingest.js'
+import { buildExtractionPrompt, indexSessionLogFile, indexTurns, linkExistingEntitiesAndEdges, parseClosedCommitmentIds, parseExtractionResponse, reconcileCandidate } from './ingest.js'
 import type { EntityReconciler, ExtractedCandidate, ReconcileOutcome, TurnInput } from './ingest.js'
 import { hasLegacyData, migrateLegacyStore } from './migrate.js'
 import type { MigrationReport } from './migrate.js'
@@ -37,6 +37,7 @@ export interface MemoryEngineOptions {
   readonly barkConfigPath?: string
   readonly barkGroup?: string
   readonly autoMigrate?: boolean
+  readonly allowSchemaMigration?: boolean
 }
 
 export interface WriteFactInput {
@@ -79,7 +80,10 @@ export class MemoryEngine {
     this.dense = options.dense ?? { enabled: false, url: DEFAULT_DENSE_URL, model: DEFAULT_DENSE_MODEL }
     this.barkConfigPath = options.barkConfigPath ?? ''
     this.barkGroup = options.barkGroup ?? 'dsh-memory'
-    this.db = new MemoryDb(this.memoriesDir)
+    this.db = new MemoryDb(
+      this.memoriesDir,
+      options.allowSchemaMigration !== undefined ? { allowSchemaMigration: options.allowSchemaMigration } : undefined,
+    )
     this.db.upsertScope(GLOBAL_SCOPE)
   }
 
@@ -379,7 +383,10 @@ export class MemoryEngine {
 
   buildExtractionPrompt(turns: readonly TurnInput[], scopeId: string, recordScope: 'work' | 'both' = 'both'): string {
     const known = this.db.listEntityAliases([scopeId, 'global']).map((a) => a.alias)
-    return buildExtractionPrompt(turns, known, recordScope)
+    const open = this.db.listCommitments({ scopeIds: [scopeId, 'global'], statuses: ['open', 'waiting'] })
+      .slice(0, 12)
+      .map((c) => ({ id: c.id, text: c.text }))
+    return buildExtractionPrompt(turns, known, recordScope, open)
   }
 
   async ingestExtractionReply(
@@ -409,6 +416,12 @@ export class MemoryEngine {
           now,
         ),
       )
+    }
+    const openIds = new Set(this.db.listCommitments({ statuses: ['open', 'waiting'] }).map((c) => c.id))
+    for (const cid of parseClosedCommitmentIds(rawReply)) {
+      if (!openIds.has(cid)) continue
+      const closed = await this.transitionCommitment(cid, 'done', now)
+      if (closed !== undefined) outcomes.push({ layer: 'commitment', action: 'updated', id: closed.id })
     }
     return outcomes
   }

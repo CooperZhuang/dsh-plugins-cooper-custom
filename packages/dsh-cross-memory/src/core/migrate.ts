@@ -358,13 +358,24 @@ export async function migrateLegacyStore(
         const text = String(rec['text'] ?? '').trim()
         if (text.length === 0) continue
         const closedAt = typeof rec['closedAt'] === 'number' ? rec['closedAt'] : undefined
+        const rawState = String(rec['state'] ?? rec['status'] ?? 'open').trim().toLowerCase()
+        const status: CommitmentStatus = (rawState === 'done' || closedAt !== undefined)
+          ? 'done'
+          : (rawState === 'expired' || rawState === 'dropped')
+            ? 'dropped'
+            : 'open'
+        const createdAt = typeof rec['openedAt'] === 'number'
+          ? rec['openedAt']
+          : typeof rec['createdAt'] === 'number'
+            ? rec['createdAt']
+            : now
         legacyLoops.push({
           id: typeof rec['id'] === 'string' && rec['id'].length > 0 ? rec['id'] : ulid(),
           text,
-          status: rec['status'] === 'done' || closedAt !== undefined ? 'done' : 'open',
+          status,
           ...typeof rec['dueAt'] === 'number' ? { dueAt: rec['dueAt'] } : {},
-          createdAt: typeof rec['createdAt'] === 'number' ? rec['createdAt'] : now,
-          updatedAt: closedAt ?? (typeof rec['updatedAt'] === 'number' ? rec['updatedAt'] : now),
+          createdAt,
+          updatedAt: closedAt ?? (typeof rec['updatedAt'] === 'number' ? rec['updatedAt'] : createdAt),
           ...typeof rec['sourceSession'] === 'string' ? { sourceSession: rec['sourceSession'] } : {},
         })
       }

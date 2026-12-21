@@ -109,5 +109,26 @@ test('MemoryDb migrates legacy FTS5 tables to contentless storage and drops dupl
   assert.equal(migrated.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_turns_session_seq'").get(), undefined)
   assert.equal(migrated.db.prepare("SELECT COUNT(*) AS c FROM facts_fts JOIN facts f ON f.rowid = facts_fts.rowid WHERE facts_fts MATCH 'alpha'").get()?.['c'], 1)
   assert.equal(migrated.db.prepare("SELECT COUNT(*) AS c FROM turns_fts JOIN turns t ON t.rowid = turns_fts.rowid WHERE turns_fts MATCH 'turn'").get()?.['c'], 1)
+  migrated.checkpointWal()
   migrated.close()
+})
+
+test('MemoryDb with allowSchemaMigration=false leaves legacy FTS5 untouched for running older hosts', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-nomig-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const dbPath = join(dir, 'memory.db')
+  const raw = new DatabaseSync(dbPath)
+  raw.exec(`
+    CREATE TABLE scopes (scope_id TEXT PRIMARY KEY, kind TEXT NOT NULL, canonical_origin TEXT NOT NULL DEFAULT '', display_name TEXT NOT NULL DEFAULT '', root_path TEXT NOT NULL DEFAULT '', legacy_slug TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL);
+    CREATE TABLE facts (id TEXT PRIMARY KEY, scope_id TEXT NOT NULL, entity_id TEXT, kind TEXT NOT NULL DEFAULT 'fact', title TEXT NOT NULL, body TEXT NOT NULL, keys_json TEXT NOT NULL DEFAULT '[]', tags_json TEXT NOT NULL DEFAULT '[]', applies_to TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 0.85, source TEXT NOT NULL DEFAULT 'extract', source_session TEXT NOT NULL DEFAULT '', source_turn_id TEXT, valid_from INTEGER NOT NULL, valid_to INTEGER, superseded_by TEXT, archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, permanent INTEGER NOT NULL DEFAULT 0, legacy_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL DEFAULT 0);
+    CREATE VIRTUAL TABLE facts_fts USING fts5(fact_id UNINDEXED, title_tok, keys_tok, body_tok, tokenize='unicode61');
+    CREATE TABLE turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, scope_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, ts INTEGER NOT NULL, source_file TEXT NOT NULL DEFAULT '', UNIQUE(session_id, seq));
+    CREATE VIRTUAL TABLE turns_fts USING fts5(turn_id UNINDEXED, text_tok, tokenize='unicode61');
+  `)
+  raw.close()
+
+  const safeDb = new MemoryDb(dbPath, { allowSchemaMigration: false })
+  const factsSql = (safeDb.db.prepare("SELECT sql FROM sqlite_master WHERE name='facts_fts'").get() as { sql: string }).sql
+  assert.match(factsSql, /fact_id UNINDEXED/u)
+  safeDb.close()
 })

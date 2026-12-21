@@ -13,7 +13,7 @@ import { MemoryDb } from '../core/db.js'
 import { MemoryEngine } from '../core/engine.js'
 import { appendOp, exportMarkdownView, replayOplogs } from '../core/oplog.js'
 import { GLOBAL_SCOPE } from '../core/scope.js'
-import { MemorySync } from '../sync.js'
+import { MemorySync, hostJitterMs } from '../sync.js'
 
 const exec = promisify(execFile)
 
@@ -176,4 +176,65 @@ test('exportBootstrapSnapshot + replayOplogs reconstructs full store identically
 
   src.close()
   dst.close()
+})
+
+test('MemorySync retries on push collision (fetch-first) cleanly and computes deterministic host jitter', async (t) => {
+  const j1 = hostJitterMs('coopers-macbook-pro.local')
+  const j2 = hostJitterMs('cooper-home-pc')
+  assert.ok(j1 >= 0 && j1 < 45_000)
+  assert.ok(j2 >= 0 && j2 < 45_000)
+  assert.equal(j1, hostJitterMs('coopers-macbook-pro.local'))
+  assert.notEqual(j1, j2)
+
+  const root = await mkdtemp(join(tmpdir(), 'dsh-v1-push-retry-'))
+  const remote = join(root, 'remote.git')
+  const dirA = join(root, 'a')
+  const dirB = join(root, 'b')
+  t.after(() => rm(root, { recursive: true, force: true }))
+
+  await mkdir(remote, { recursive: true })
+  await exec('git', ['init', '--bare', '-b', 'main', remote])
+  const noopLog = { info: () => undefined, warn: () => undefined, decision: () => undefined }
+
+  // Seed initial commit from A
+  await mkdir(dirA, { recursive: true })
+  const syncA = new MemorySync({ memoriesDir: dirA, remote, intervalMs: 0, debounceMs: 0, gitTimeoutMs: 10_000, networkTimeoutMs: 10_000, log: noopLog, host: 'host-a' })
+  await appendOp(dirA, 'host-a', 'scope.upsert', { scopeId: 'global', kind: 'global' }, 100)
+  assert.equal((await syncA.run('init')).pushed, true)
+
+  // Clone B so both share base commit, then B pushes ahead while A also writes locally
+  await exec('git', ['clone', remote, dirB])
+  const syncB = new MemorySync({ memoriesDir: dirB, remote, intervalMs: 0, debounceMs: 0, gitTimeoutMs: 10_000, networkTimeoutMs: 10_000, log: noopLog, host: 'host-b' })
+  await appendOp(dirB, 'host-b', 'rule.upsert', { id: 'R1', scopeId: 'global', title: 'B rule', body: 'body' }, 200)
+  assert.equal((await syncB.run('b-ahead')).pushed, true)
+
+  // Push B mid-flight during A's first onPulled so A's initial git push hits non-fast-forward and exercises auto-retry!
+  let replayed = 0
+  const syncA2 = new MemorySync({
+    memoriesDir: dirA,
+    remote,
+    intervalMs: 0,
+    debounceMs: 0,
+    gitTimeoutMs: 10_000,
+    networkTimeoutMs: 10_000,
+    log: noopLog,
+    host: 'host-a',
+    onPulled: async () => {
+      replayed += 1
+      if (replayed === 1) {
+        await appendOp(dirB, 'host-b', 'rule.upsert', { id: 'R3', scopeId: 'global', title: 'Race rule', body: 'body' }, 250)
+        await syncB.run('b-race')
+      }
+      return 1
+    },
+  })
+  await appendOp(dirA, 'host-a', 'rule.upsert', { id: 'R2', scopeId: 'global', title: 'A rule', body: 'body' }, 300)
+  const out = await syncA2.run('a-sync')
+  assert.equal(out.pushed, true)
+  assert.equal(out.pulled, 1)
+  assert.equal(replayed, 2)
+
+  syncA.dispose()
+  syncA2.dispose()
+  syncB.dispose()
 })

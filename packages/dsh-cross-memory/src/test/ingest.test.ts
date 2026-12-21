@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { MemoryDb } from '../core/db.js'
-import { indexTurns, parseExtractionResponse, reconcileCandidate } from '../core/ingest.js'
+import { MemoryEngine } from '../core/engine.js'
+import { indexTurns, parseClosedCommitmentIds, parseExtractionResponse, reconcileCandidate } from '../core/ingest.js'
 import { GLOBAL_SCOPE } from '../core/scope.js'
 import { redactSecrets } from '../core/tokenize.js'
 
@@ -131,4 +132,21 @@ test('parseExtractionResponse & reconcileCandidate persist relations as graph ed
   assert.equal(db2.listAllEdges().length, 1)
   db.close()
   db2.close()
+})
+
+test('parseClosedCommitmentIds & ingestExtractionReply automatically close completed open commitments', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-close-commit-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const engine = new MemoryEngine({ memoriesDir: dir, host: 'mac' })
+  const c = await engine.upsertCommitment({ scopeId: 'global', text: '把周报邮件发出去' })
+
+  const reply = JSON.stringify({
+    items: [],
+    closeCommitments: [c.id],
+  })
+  assert.deepEqual(parseClosedCommitmentIds(reply), [c.id])
+  const outcomes = await engine.ingestExtractionReply(reply, 'global', 'sess-close', new Map())
+  assert.equal(outcomes.length, 1)
+  assert.equal(engine.db.getCommitment(c.id)?.status, 'done')
+  engine.close()
 })

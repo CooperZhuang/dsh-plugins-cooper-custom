@@ -128,3 +128,31 @@ test('migrateLegacyStore imports markdown entries, persona, loops, and dense.db 
   assert.equal(second.skipped, true)
   db.close()
 })
+
+test('migrateLegacyStore maps loops.json state (expired/done/open) and openedAt accurately', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-loops-mig-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  await writeFile(join(dir, 'loops.json'), JSON.stringify({
+    version: 1,
+    loops: [
+      { id: 'loop-exp', text: '十月过期任务', state: 'expired', openedAt: 1793000000000 },
+      { id: 'loop-done', text: '已完成任务无 closedAt', state: 'done', openedAt: 1793100000000 },
+      { id: 'loop-open', text: '真实未完成任务', state: 'open', openedAt: 1793200000000 },
+    ],
+  }), 'utf8')
+
+  const db = new MemoryDb(dir)
+  const report = await migrateLegacyStore(db, dir, { host: 'mac-test', createBackup: false, indexSessions: false })
+  assert.equal(report.commitments, 3)
+
+  const cExp = db.getCommitment('loop-exp')
+  const cDone = db.getCommitment('loop-done')
+  const cOpen = db.getCommitment('loop-open')
+  assert.equal(cExp?.status, 'dropped')
+  assert.equal(cExp?.createdAt, 1793000000000)
+  assert.equal(cDone?.status, 'done')
+  assert.equal(cDone?.createdAt, 1793100000000)
+  assert.equal(cOpen?.status, 'open')
+  assert.equal(cOpen?.createdAt, 1793200000000)
+  db.close()
+})

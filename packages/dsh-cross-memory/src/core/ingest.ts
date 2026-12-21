@@ -195,12 +195,19 @@ export function buildExtractionPrompt(
   turns: readonly TurnInput[],
   knownEntities: readonly string[],
   recordScope: 'work' | 'both',
+  openCommitments?: readonly { readonly id: string; readonly text: string }[],
 ): string {
   const scopeNote = recordScope === 'work'
     ? 'Keep ONLY durable work/project/tooling/decision/pre-sales knowledge and explicit user preferences. Skip unrelated casual personal chatter unless the user explicitly asked to remember it.'
     : 'Keep durable work/project/tooling/decision facts AND meaningful user background/preferences/commitments.'
   const entitiesLine = knownEntities.length > 0
     ? `Known entities in this workspace (reuse exact names when updating an entity): ${knownEntities.slice(0, 60).join(', ')}`
+    : ''
+  const commitmentsBlock = openCommitments !== undefined && openCommitments.length > 0
+    ? [
+        'Open commitments (if the turns show any item is clearly finished or cancelled, include its id in "closeCommitments"): ',
+        ...openCommitments.slice(0, 12).map((c) => `- ${c.id}: ${c.text.slice(0, 120)}`),
+      ].join('\n')
     : ''
   const transcript = turns
     .map((t) => `[seq=${t.seq}] ${t.role.toUpperCase()}: ${redactSecrets(t.text).slice(0, 3000)}`)
@@ -209,12 +216,13 @@ export function buildExtractionPrompt(
     'Extract durable long-term memories from the conversation slice below as strict JSON.',
     scopeNote,
     entitiesLine,
+    commitmentsBlock,
     'Layers:',
     '- "fact": project architecture, tool quirk, bug root cause, decision + reason, server/port, config, or user fact.',
     '- "rule": recurring constraint or hard/soft user working rule ("always/never ...").',
     '- "commitment": an explicit user promise or follow-up action item not yet finished.',
     'Rules:',
-    '- Output ONLY valid JSON object: {"items":[...]} with at most 12 high-value items.',
+    '- Output ONLY valid JSON object: {"items":[...],"closeCommitments":["<optional_id>"]} with at most 12 high-value items.',
     '- Each item: {"layer":"fact|rule|commitment","scope":"global|project","entity":"short entity name","aliases":["alt name"],"relations":[{"target":"other entity","relation":"depends_on|uses|replaces|part_of|related"}],"kind":"fact|preference|knowledge|failure|procedure","title":"concise <=80 chars","body":"1-4 self-contained sentences","keys":["search terms bilingual"],"tags":["tag"],"appliesTo":"when it applies","enforcement":"hard|soft","dueAt":"ISO date optional","sourceSeq":number}.',
     '- Every item MUST stay faithful to the turns; reference `sourceSeq`. Resolve relative dates against today when possible.',
     '- If nothing durable was discussed, return {"items":[]}.',
@@ -338,6 +346,28 @@ export function parseExtractionResponse(raw: string, baseDate = new Date(), maxI
     })
   }
   return out
+}
+
+/** Extract `closeCommitments` IDs from an extraction JSON response safely. */
+export function parseClosedCommitmentIds(raw: string): string[] {
+  const stripped = raw
+    .replace(/<think>[\s\S]*?<\/think>/giu, '')
+    .replace(/```json\s*/giu, '')
+    .replace(/```/gu, '')
+    .trim()
+  try {
+    const firstBrace = stripped.indexOf('{')
+    const lastBrace = stripped.lastIndexOf('}')
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      const parsed = JSON.parse(stripped.slice(firstBrace, lastBrace + 1)) as { closeCommitments?: unknown }
+      if (Array.isArray(parsed.closeCommitments)) {
+        return [...new Set(parsed.closeCommitments.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim()))]
+      }
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return []
 }
 
 /**

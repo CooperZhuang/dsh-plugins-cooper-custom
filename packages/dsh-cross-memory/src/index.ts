@@ -128,6 +128,7 @@ export class MemoriesRuntime {
   private periodicTimer: ReturnType<typeof setTimeout> | undefined
   private warmTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
+  loggedWarmUnavailable = false
 
   constructor(ctx: Context, config: MemoriesConfig, readSettings: () => MemoriesSettings, log: MemoryLog) {
     this.ctx = ctx
@@ -170,7 +171,17 @@ export class MemoriesRuntime {
       if (!s.denseEnabled) return
       this.engine.dense = { enabled: s.denseEnabled, url: s.denseUrl, model: s.denseModel }
       void this.engine.warmVectors(24).then(({ embedded, skipped }) => {
-        if (embedded > 0) this.log.info('dsh-cross-memory: warmed %d fact vectors (%d already up to date)', embedded, skipped)
+        if (embedded > 0) {
+          this.loggedWarmUnavailable = false
+          this.log.info('dsh-cross-memory: warmed %d fact vectors (%d already up to date)', embedded, skipped)
+        } else if (!this.loggedWarmUnavailable) {
+          const c = this.engine.db.counts()
+          const missing = Math.max(0, c.activeFacts - c.vectors)
+          if (missing > 0) {
+            this.loggedWarmUnavailable = true
+            this.log.warn('dsh-cross-memory: vector warm skipped (%d active facts missing vectors; check Ollama at %s)', missing, s.denseUrl)
+          }
+        }
       }).catch(() => undefined)
     }, Math.max(0, delayMs))
     this.warmTimer.unref?.()
@@ -363,7 +374,13 @@ export class MemoriesRuntime {
     const delay = backgroundDelayMs(s)
     const timer = setTimeout(() => {
       this.extractTimers.delete(id)
-      void this.extractSession(agent, false).catch((err) => {
+      void this.extractSession(agent, false).then((summary) => {
+        if (summary === 'deferred (peakHours)' || summary === 'no model route available') {
+          this.log.info('dsh-cross-memory: idle extract skipped (%s) for %s', summary, id.slice(0, 12))
+        } else if (summary !== 'no new turns' && summary !== 'autoExtract disabled' && !summary.startsWith('extracted ')) {
+          this.log.debug('dsh-cross-memory: idle extract -> %s (%s)', summary, id.slice(0, 12))
+        }
+      }).catch((err) => {
         this.log.warn('dsh-cross-memory: idle extract failed: %s', err instanceof Error ? err.message : String(err))
       })
       void this.engine.checkDueCommitments({ enabled: s.noticesEnabled, quietHours: s.noticeQuietHours }).catch(() => undefined)
@@ -391,7 +408,13 @@ export class MemoriesRuntime {
     const timer = setTimeout(() => {
       const s = this.settings
       void this.engine.checkDueCommitments({ enabled: s.noticesEnabled, quietHours: s.noticeQuietHours }).catch(() => undefined)
-      void this.engine.warmVectors(24).catch(() => undefined)
+      void this.engine.warmVectors(24).then(({ embedded, skipped }) => {
+        if (embedded > 0) {
+          this.loggedWarmUnavailable = false
+          this.log.info('dsh-cross-memory: periodic warmed %d fact vectors (%d already up to date)', embedded, skipped)
+        }
+      }).catch(() => undefined)
+      this.engine.db.checkpointWal()
       this.startPeriodicMaintenance()
     }, Math.max(60_000, Math.round(mins * 60_000)))
     timer.unref?.()
@@ -743,6 +766,7 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   ctx.on('loader/volatile-update', () => {
     current = readTunables(config)
     activeRuntime.engine.dense = { enabled: current.denseEnabled, url: current.denseUrl, model: current.denseModel }
+    activeRuntime.loggedWarmUnavailable = false
     activeRuntime.engine.barkConfigPath = current.barkConfigPath
     activeRuntime.engine.barkGroup = current.barkGroup
     syncRegistrations()

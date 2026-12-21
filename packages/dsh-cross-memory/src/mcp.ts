@@ -202,6 +202,7 @@ function buildEngine(options: McpServerOptions): MemoryEngine {
     memoriesDir: options.memoriesDir,
     ...options.dshHome !== undefined ? { dshHome: options.dshHome } : {},
     dense: { enabled: options.denseEnabled, url: options.denseUrl, model: options.denseModel },
+    allowSchemaMigration: false,
   })
 }
 

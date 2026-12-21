@@ -201,6 +201,8 @@ function applyOneOp(db: MemoryDb, op: MemoryOp): void {
         nextCheckAt: typeof p['nextCheckAt'] === 'number' ? p['nextCheckAt'] : undefined,
         sourceSession: String(p['sourceSession'] ?? ''),
         sourceTurnId: typeof p['sourceTurnId'] === 'string' ? p['sourceTurnId'] : undefined,
+        notifiedAt: typeof p['notifiedAt'] === 'number' ? p['notifiedAt'] : 0,
+        notifiedCount: typeof p['notifiedCount'] === 'number' ? p['notifiedCount'] : 0,
         createdAt: typeof p['createdAt'] === 'number' ? p['createdAt'] : op.ts,
         updatedAt: typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts,
       })
@@ -214,6 +216,7 @@ function applyOneOp(db: MemoryDb, op: MemoryOp): void {
           ...existing,
           status: String(p['status'] ?? existing.status) as CommitmentStatus,
           notifiedAt: typeof p['notifiedAt'] === 'number' ? p['notifiedAt'] : existing.notifiedAt,
+          notifiedCount: typeof p['notifiedCount'] === 'number' ? Math.max(existing.notifiedCount, p['notifiedCount']) : existing.notifiedCount,
           updatedAt: op.ts,
         })
       }

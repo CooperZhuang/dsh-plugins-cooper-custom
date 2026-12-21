@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { sendBarkNotification } from '../core/bark.js'
-import { checkDueCommitmentsAndNotify, isQuietHours, transitionCommitment, upsertCommitment } from '../core/commitments.js'
+import { checkDueCommitmentsAndNotify, expireStaleCommitments, isQuietHours, transitionCommitment, upsertCommitment } from '../core/commitments.js'
 import { MemoryDb } from '../core/db.js'
 import { GLOBAL_SCOPE } from '../core/scope.js'
 
@@ -109,5 +109,52 @@ test('commitments transition cleanly and overdue items trigger one Bark summary 
   assert.equal((await transitionCommitment(db, dir, 'mac', c1.id.slice(0, 8), 'done'))?.status, 'done')
   assert.equal((await transitionCommitment(db, dir, 'mac', c2.id, 'dropped'))?.status, 'dropped')
   assert.equal(db.listCommitments({ statuses: ['open', 'waiting'] }).length, 0)
+  db.close()
+})
+
+test('commitments deduplicate fuzzy repeats, stop notifying after 3 attempts, and auto-expire stale items', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-commit-guard-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const cfgPath = join(dir, 'bark.json')
+  const { writeFile } = await import('node:fs/promises')
+  await writeFile(cfgPath, JSON.stringify({ server: 'https://api.day.app', key: 'k' }), 'utf8')
+
+  const db = new MemoryDb(dir)
+  db.upsertScope(GLOBAL_SCOPE)
+  const day = 86_400_000
+  const t0 = new Date(2026, 11, 1, 14, 0, 0).getTime()
+
+  // Fuzzy dedup merges near-duplicate open commitments into one row
+  const a = await upsertCommitment(db, dir, 'mac', { scopeId: 'global', text: '整理旭创两期开发项人天明细并约汪灏开会' }, t0)
+  const b = await upsertCommitment(db, dir, 'mac', { scopeId: 'global', text: '整理旭创两期开发项人天明细并找汪灏开会' }, t0 + 1000)
+  assert.equal(a.id, b.id)
+
+  // Overdue item stops notifying after 3 notifications and auto-drops after >14d overdue
+  const dueSoon = await upsertCommitment(db, dir, 'mac', { scopeId: 'global', text: '发周报邮件', dueAt: t0 }, t0 - day)
+  let sentCount = 0
+  const okFetch = (async () => {
+    sentCount += 1
+    return new Response(JSON.stringify({ code: 200 }), { status: 200 })
+  }) as typeof fetch
+
+  for (let i = 0; i < 5; i += 1) {
+    await checkDueCommitmentsAndNotify(db, dir, 'mac', {
+      enabled: true,
+      quietHours: '',
+      barkConfigPath: cfgPath,
+      now: t0 + i * 2 * day,
+      fetchImpl: okFetch,
+    })
+  }
+  assert.equal(sentCount, 3)
+  assert.equal(db.getCommitment(dueSoon.id)?.notifiedCount, 3)
+
+  // Advance >14d past dueAt -> auto-dropped by expireStaleCommitments; >30d untouched no-due also auto-dropped
+  const staleNoDue = await upsertCommitment(db, dir, 'mac', { scopeId: 'global', text: '远古无截止日期待办' }, t0)
+  const dropped = await expireStaleCommitments(db, dir, 'mac', t0 + 31 * day)
+  assert.ok(dropped.includes(dueSoon.id))
+  assert.ok(dropped.includes(staleNoDue.id))
+  assert.equal(db.getCommitment(dueSoon.id)?.status, 'dropped')
+  assert.equal(db.getCommitment(staleNoDue.id)?.status, 'dropped')
   db.close()
 })

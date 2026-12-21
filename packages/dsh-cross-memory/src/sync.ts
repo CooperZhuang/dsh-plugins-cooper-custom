@@ -13,6 +13,7 @@
  * @module dsh-cross-memory/sync
  */
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -105,6 +106,7 @@ export class MemorySync {
   private periodicTimer: ReturnType<typeof setTimeout> | undefined
   private running = false
   private disposed = false
+  private readonly ac = new AbortController()
 
   constructor(options: MemorySyncOptions) {
     this.options = options
@@ -113,6 +115,7 @@ export class MemorySync {
   private async git(args: readonly string[], network = false): Promise<string> {
     const { stdout } = await exec('git', ['-C', this.options.memoriesDir, ...args], {
       timeout: network ? this.options.networkTimeoutMs : this.options.gitTimeoutMs,
+      signal: this.ac.signal,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     })
     return stdout.trim()
@@ -197,8 +200,31 @@ export class MemorySync {
             }
           }
           if (stoppedBy === undefined && !this.disposed) {
-            await this.git(['push', '-u', 'origin', branch], true)
-            pushed = true
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              try {
+                await this.git(['push', '-u', 'origin', branch], true)
+                pushed = true
+                break
+              } catch (pushErr) {
+                const msg = pushErr instanceof Error ? pushErr.message : String(pushErr)
+                const rejected = /fetch first|non-fast-forward|\[rejected\]/iu.test(msg)
+                if (!rejected || attempt === 2 || this.disposed) throw pushErr
+                this.options.log.info('dsh-cross-memory: sync push collided, fetching and rebasing (attempt %d)', attempt + 1)
+                await this.git(['fetch', 'origin'], true)
+                const headBefore = await this.git(['rev-parse', 'HEAD']).catch(() => '')
+                try {
+                  await this.git(['rebase', `origin/${branch}`])
+                } catch (rebaseErr) {
+                  await this.git(['rebase', '--abort']).catch(() => undefined)
+                  throw rebaseErr
+                }
+                const headAfter = await this.git(['rev-parse', 'HEAD']).catch(() => '')
+                if (headAfter !== headBefore) {
+                  pulled = 1
+                  await this.options.onPulled?.()
+                }
+              }
+            }
           }
         } catch (error) {
           stoppedBy = error instanceof Error ? error.message : String(error)
@@ -237,12 +263,13 @@ export class MemorySync {
     this.stop()
     if (this.disposed) return
     const clocks = (this.options.clock ?? []).flatMap((spec) => parseClockTime(spec))
+    const jitterMs = clocks.length > 0 ? hostJitterMs(this.options.host) : 0
     const scheduleNext = (): void => {
       if (this.disposed) return
       let delayMs: number | undefined
       if (clocks.length > 0) {
         const nextAt = nextClockMs(clocks)
-        if (nextAt !== undefined) delayMs = Math.max(5_000, nextAt - Date.now())
+        if (nextAt !== undefined) delayMs = Math.max(5_000, nextAt - Date.now() + jitterMs)
       } else if (this.options.intervalMs > 0) {
         delayMs = Math.max(10_000, this.options.intervalMs)
       }
@@ -263,5 +290,12 @@ export class MemorySync {
   dispose(): void {
     this.disposed = true
     this.stop()
+    this.ac.abort()
   }
+}
+
+/** Deterministic per-host jitter (0..45s) so Mac & PC do not push at the exact same second. */
+export function hostJitterMs(host: string, maxMs = 45_000): number {
+  const hash = createHash('sha256').update(host || 'local').digest()
+  return hash.readUInt32BE(0) % Math.max(1, maxMs)
 }
