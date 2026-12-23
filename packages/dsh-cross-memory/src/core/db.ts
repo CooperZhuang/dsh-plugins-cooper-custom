@@ -419,6 +419,7 @@ export class MemoryDb {
     this.db.exec('PRAGMA foreign_keys = ON;')
     this.db.exec('PRAGMA busy_timeout = 5000;')
     this.db.exec('PRAGMA temp_store = MEMORY;')
+    this.db.exec('PRAGMA journal_size_limit = 16777216;')
     this.db.exec(SCHEMA_SQL)
     if (options?.allowSchemaMigration !== false) {
       this.migrateFtsIfNeeded()
@@ -427,10 +428,13 @@ export class MemoryDb {
     }
   }
 
-  /** Run a lightweight passive WAL checkpoint so long-lived hosts do not accumulate multi-MB WAL files. */
+  /** Run a passive WAL checkpoint and truncate the WAL file when no readers block it. */
   checkpointWal(): void {
     try {
-      this.db.exec('PRAGMA wal_checkpoint(PASSIVE);')
+      const passive = this.db.prepare('PRAGMA wal_checkpoint(PASSIVE);').get() as { busy?: number; log?: number } | undefined
+      if (passive !== undefined && Number(passive.busy ?? 1) === 0 && Number(passive.log ?? 0) > 0) {
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+      }
     } catch {
       // ignore if another process temporarily holds a snapshot lock
     }

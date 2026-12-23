@@ -44,11 +44,53 @@ export { Config, isCatchAllDirectory }
 const PLUGIN_VERSION = (() => {
   try {
     const req = createRequire(import.meta.url)
-    return String((req('../package.json') as { version?: unknown }).version ?? '1.0.2')
+    return String((req('../package.json') as { version?: unknown }).version ?? '1.0.4')
   } catch {
-    return '1.0.2'
+    return '1.0.4'
   }
 })()
+
+interface SessionRouteConfig {
+  readonly provider?: unknown
+  readonly model?: unknown
+  readonly reasoningEffort?: unknown
+}
+
+export interface ResolvedExtractRoute {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: NonNullable<GenerateOptions['reasoningEffort']>
+}
+
+/** Downgrade heavy thinking budgets for background JSON extraction. */
+export function downgradeReasoningEffort(
+  effort: string | undefined,
+): NonNullable<GenerateOptions['reasoningEffort']> | undefined {
+  const normalized = effort?.toLowerCase()
+  return normalized === 'high' || normalized === 'xhigh' || normalized === 'max'
+    ? ('low' as NonNullable<GenerateOptions['reasoningEffort']>)
+    : undefined
+}
+
+/** Resolve the provider/model route for background extraction, inheriting the session's `requestHeader`. */
+export function resolveExtractRoute(
+  session: Session,
+  settings: Pick<MemoriesSettings, 'extractProvider' | 'extractModel'>,
+): ResolvedExtractRoute | undefined {
+  const explicitProvider = settings.extractProvider.trim()
+  const explicitModel = settings.extractModel.trim()
+  if (explicitProvider.length > 0 && explicitModel.length > 0) {
+    return { provider: explicitProvider, model: explicitModel }
+  }
+  const reqHeader = (session as unknown as { requestHeader?: () => { config?: SessionRouteConfig } | undefined }).requestHeader?.()
+  const headerConfig = reqHeader?.config ?? (session.header as unknown as { config?: SessionRouteConfig }).config
+  const provider = typeof headerConfig?.provider === 'string' ? headerConfig.provider.trim() : ''
+  const model = typeof headerConfig?.model === 'string' ? headerConfig.model.trim() : ''
+  if (provider.length === 0 || model.length === 0) return undefined
+  const rawEffort = typeof headerConfig?.reasoningEffort === 'string' ? headerConfig.reasoningEffort : undefined
+  const reasoningEffort = downgradeReasoningEffort(rawEffort)
+  return reasoningEffort === undefined ? { provider, model } : { provider, model, reasoningEffort }
+}
 
 export function isSubagentSession(session: Session): boolean {
   const header = session.header as unknown as { parentSessionId?: unknown; agentType?: unknown }
@@ -125,6 +167,9 @@ export class MemoriesRuntime {
 
   private readonly sessionStates = new Map<string, SessionRuntimeState>()
   private readonly extractTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly idleAgents = new Map<string, Agent>()
+  private readonly extractingSessions = new Set<string>()
+  private readonly loggedPeakDefer = new Set<string>()
   private periodicTimer: ReturnType<typeof setTimeout> | undefined
   private warmTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
@@ -208,6 +253,8 @@ export class MemoriesRuntime {
 
   forgetSession(sessionId: string): void {
     this.sessionStates.delete(sessionId)
+    this.idleAgents.delete(sessionId)
+    this.loggedPeakDefer.delete(sessionId)
   }
 
   setSessionMode(session: Session, arg: string): string {
@@ -313,87 +360,149 @@ export class MemoriesRuntime {
     const s = this.settings
     if (!force && !s.autoExtract) return 'autoExtract disabled'
     if (!force && peakDelayMs(s.peakHours) > 0) return 'deferred (peakHours)'
+    if (this.extractingSessions.has(agent.session.id)) return 'already extracting'
 
     const llm = this.ctx.get('llm') as LlmRuntime | undefined
     if (llm === undefined) return 'no llm service'
 
-    const scope = await this.resolveSessionScope(agent.session)
-    await this.indexLiveSession(agent.session)
+    this.extractingSessions.add(agent.session.id)
+    try {
+      const scope = await this.resolveSessionScope(agent.session)
+      await this.indexLiveSession(agent.session)
 
-    const wm = this.engine.db.getWatermark(agent.session.id)
-    const afterSeq = wm?.lastExtractedSeq ?? 0
-    const allTurns = this.engine.db.listSessionTurns(agent.session.id, afterSeq + 1)
-    if (allTurns.length === 0) return 'no new turns'
+      const wm = this.engine.db.getWatermark(agent.session.id)
+      const afterSeq = wm?.lastExtractedSeq ?? 0
+      const allTurns = this.engine.db.listSessionTurns(agent.session.id, afterSeq + 1)
+      if (allTurns.length === 0) return 'no new turns'
 
-    const slice = allTurns.slice(0, s.extractWindowMessages)
-    const turnInputs: TurnInput[] = slice.map((t) => ({ seq: t.seq, role: t.role, text: t.text, ts: t.ts }))
-    const turnIdBySeq = new Map(slice.map((t) => [t.seq, t.id]))
-    const prompt = this.engine.buildExtractionPrompt(turnInputs, scope.scopeId, s.recordScope)
+      const slice: typeof allTurns = []
+      let inputChars = 0
+      for (const turn of allTurns) {
+        if (slice.length >= s.extractWindowMessages) break
+        if (slice.length > 0 && inputChars + turn.text.length > s.extractMaxInputChars) break
+        slice.push(turn)
+        inputChars += turn.text.length
+      }
+      const turnInputs: TurnInput[] = slice.map((t) => ({ seq: t.seq, role: t.role, text: t.text, ts: t.ts }))
+      const turnIdBySeq = new Map(slice.map((t) => [t.seq, t.id]))
+      const prompt = this.engine.buildExtractionPrompt(turnInputs, scope.scopeId, s.recordScope)
 
-    const provider = s.extractProvider || (agent.session.header as { config?: { provider?: string } }).config?.provider
-    const model = s.extractModel || (agent.session.header as { config?: { model?: string } }).config?.model
-    if (!provider || !model) return 'no model route available'
+      const route = resolveExtractRoute(agent.session, s)
+      if (route === undefined) return 'no model route available'
 
-    const genOptions: GenerateOptions = {
-      provider,
-      model,
-      messages: [createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: MEMORY_SOURCE_KIND, form: 'recall' } })],
-      maxTokens: s.extractMaxOutputTokens,
-      purpose: 'compaction',
-      sessionId: agent.session.id,
-      signal: AbortSignal.timeout(s.extractTimeoutMs),
+      const genOptions: GenerateOptions = {
+        provider: route.provider,
+        model: route.model,
+        messages: [createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: MEMORY_SOURCE_KIND, form: 'recall' } })],
+        maxTokens: s.extractMaxOutputTokens,
+        purpose: 'compaction',
+        sessionId: agent.session.id,
+        signal: AbortSignal.timeout(s.extractTimeoutMs),
+        ...route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort },
+      }
+      const assembler = new BlockAssembler()
+      for await (const ev of llm.stream(genOptions)) assembler.push(ev)
+      const replyText = assembler.blocks()
+        .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+        .map((block) => block.text)
+        .join('\n')
+
+      const outcomes = await this.engine.ingestExtractionReply(
+        replyText,
+        scope.scopeId,
+        agent.session.id,
+        turnIdBySeq,
+        undefined,
+        s.extractMaxMemories,
+      )
+      const maxSeq = slice[slice.length - 1]?.seq ?? afterSeq
+      this.engine.db.upsertWatermark({ sessionId: agent.session.id, lastExtractedSeq: maxSeq, scopeId: scope.scopeId })
+      if (outcomes.length > 0) this.notifyWrite()
+      const summary = `extracted ${outcomes.length} items from ${agent.session.id.slice(0, 12)}`
+      this.log.info('dsh-cross-memory: %s', summary)
+      return summary
+    } finally {
+      this.extractingSessions.delete(agent.session.id)
     }
-    const assembler = new BlockAssembler()
-    for await (const ev of llm.stream(genOptions)) assembler.push(ev)
-    const replyText = assembler.blocks()
-      .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
-      .map((block) => block.text)
-      .join('\n')
-
-    const outcomes = await this.engine.ingestExtractionReply(
-      replyText,
-      scope.scopeId,
-      agent.session.id,
-      turnIdBySeq,
-      undefined,
-      s.extractMaxMemories,
-    )
-    const maxSeq = slice[slice.length - 1]?.seq ?? afterSeq
-    this.engine.db.upsertWatermark({ sessionId: agent.session.id, lastExtractedSeq: maxSeq, scopeId: scope.scopeId })
-    if (outcomes.length > 0) this.notifyWrite()
-    const summary = `extracted ${outcomes.length} items from ${agent.session.id.slice(0, 12)}`
-    this.log.info('dsh-cross-memory: %s', summary)
-    return summary
   }
 
-  scheduleIdleWork(agent: Agent): void {
+  private armIdleExtractTimer(agent: Agent, delayMs: number, checkCommitments: boolean): void {
     const id = agent.session.id
-    this.cancelIdleWork(agent)
-    void this.indexLiveSession(agent.session).catch(() => undefined)
-    const s = this.settings
-    const delay = backgroundDelayMs(s)
+    const prev = this.extractTimers.get(id)
+    if (prev !== undefined) clearTimeout(prev)
     const timer = setTimeout(() => {
       this.extractTimers.delete(id)
+      const s = this.settings
       void this.extractSession(agent, false).then((summary) => {
-        if (summary === 'deferred (peakHours)' || summary === 'no model route available') {
+        if (summary === 'deferred (peakHours)') {
+          if (!this.loggedPeakDefer.has(id)) {
+            this.loggedPeakDefer.add(id)
+            this.log.info('dsh-cross-memory: idle extract skipped (%s) for %s', summary, id.slice(0, 12))
+          } else {
+            this.log.debug('dsh-cross-memory: idle extract re-deferred (%s) for %s', summary, id.slice(0, 12))
+          }
+          if (!this.disposed && this.idleAgents.has(id)) {
+            const nextDelay = Math.min(Math.max(peakDelayMs(this.settings.peakHours) + 15_000, 60_000), 3_600_000)
+            this.armIdleExtractTimer(agent, nextDelay, false)
+          }
+        } else if (summary === 'no model route available') {
           this.log.info('dsh-cross-memory: idle extract skipped (%s) for %s', summary, id.slice(0, 12))
-        } else if (summary !== 'no new turns' && summary !== 'autoExtract disabled' && !summary.startsWith('extracted ')) {
+        } else if (summary !== 'no new turns' && summary !== 'autoExtract disabled' && summary !== 'already extracting' && !summary.startsWith('extracted ')) {
           this.log.debug('dsh-cross-memory: idle extract -> %s (%s)', summary, id.slice(0, 12))
         }
       }).catch((err) => {
         this.log.warn('dsh-cross-memory: idle extract failed: %s', err instanceof Error ? err.message : String(err))
       })
-      void this.engine.checkDueCommitments({ enabled: s.noticesEnabled, quietHours: s.noticeQuietHours }).catch(() => undefined)
-    }, Math.min(delay, 3_600_000))
+      if (checkCommitments) {
+        void this.engine.checkDueCommitments({ enabled: s.noticesEnabled, quietHours: s.noticeQuietHours })
+          .then((res) => { if (res.sent || res.expiredCount > 0) this.notifyWrite() })
+          .catch(() => undefined)
+      }
+    }, Math.max(100, delayMs))
     timer.unref?.()
     this.extractTimers.set(id, timer)
   }
 
+  private async sweepBacklogSessions(s: MemoriesSettings): Promise<void> {
+    if (this.disposed || !s.autoExtract || peakDelayMs(s.peakHours) > 0) return
+    let processed = 0
+    for (const agent of this.idleAgents.values()) {
+      if (this.disposed || processed >= s.maxSessionsPerPass) break
+      const id = agent.session.id
+      if (this.extractTimers.has(id) || this.extractingSessions.has(id)) continue
+      const wm = this.engine.db.getWatermark(id)
+      if (wm === undefined || wm.lastIndexedSeq <= wm.lastExtractedSeq) continue
+      try {
+        const summary = await this.extractSession(agent, false)
+        if (summary === 'no model route available') {
+          this.log.info('dsh-cross-memory: idle extract skipped (%s) for %s', summary, id.slice(0, 12))
+        } else if (summary.startsWith('extracted ')) {
+          processed += 1
+        }
+      } catch (err) {
+        this.log.warn('dsh-cross-memory: periodic extract failed for %s: %s', id.slice(0, 12), err instanceof Error ? err.message : String(err))
+      }
+    }
+  }
+
+  scheduleIdleWork(agent: Agent): void {
+    const id = agent.session.id
+    this.cancelIdleWork(agent)
+    this.idleAgents.set(id, agent)
+    void this.indexLiveSession(agent.session).catch(() => undefined)
+    const s = this.settings
+    const delay = backgroundDelayMs(s)
+    this.armIdleExtractTimer(agent, Math.min(delay, 3_600_000), true)
+  }
+
   cancelIdleWork(agent: Agent): void {
-    const timer = this.extractTimers.get(agent.session.id)
+    const id = agent.session.id
+    this.idleAgents.delete(id)
+    this.loggedPeakDefer.delete(id)
+    const timer = this.extractTimers.get(id)
     if (timer !== undefined) {
       clearTimeout(timer)
-      this.extractTimers.delete(agent.session.id)
+      this.extractTimers.delete(id)
     }
   }
 
@@ -407,7 +516,10 @@ export class MemoriesRuntime {
     if (mins <= 0) return
     const timer = setTimeout(() => {
       const s = this.settings
-      void this.engine.checkDueCommitments({ enabled: s.noticesEnabled, quietHours: s.noticeQuietHours }).catch(() => undefined)
+      void this.engine.checkDueCommitments({ enabled: s.noticesEnabled, quietHours: s.noticeQuietHours })
+        .then((res) => { if (res.sent || res.expiredCount > 0) this.notifyWrite() })
+        .catch(() => undefined)
+      void this.sweepBacklogSessions(s).catch(() => undefined)
       void this.engine.warmVectors(24).then(({ embedded, skipped }) => {
         if (embedded > 0) {
           this.loggedWarmUnavailable = false
@@ -441,6 +553,8 @@ export class MemoriesRuntime {
     if (this.warmTimer !== undefined) clearTimeout(this.warmTimer)
     for (const timer of this.extractTimers.values()) clearTimeout(timer)
     this.extractTimers.clear()
+    this.idleAgents.clear()
+    this.loggedPeakDefer.clear()
     this.sync.stop()
     this.engine.close()
   }
@@ -544,6 +658,7 @@ async function handleCommand(runtime: MemoriesRuntime, invocation: CommandInvoca
         const parts = rest.slice(4).split('|').map((s) => s.trim())
         if (parts.length < 2 || !parts[0] || !parts[1]) return { kind: 'error', text: 'Usage: /memories rules add <title> | <body>' }
         const r = await runtime.engine.upsertRule({ title: parts[0], body: parts[1], source: 'user' })
+        runtime.notifyWrite()
         return { kind: 'success', text: `Saved rule ${r.id}: ${r.title}` }
       }
       const rules = runtime.engine.listRules(scopeIds, true)
@@ -587,16 +702,19 @@ async function handleCommand(runtime: MemoriesRuntime, invocation: CommandInvoca
     case 'restore': {
       if (!rest) return { kind: 'error', text: 'Usage: /memories restore <id>' }
       const ok = await runtime.engine.archiveFact(rest.trim(), false)
+      if (ok) runtime.notifyWrite()
       return ok ? { kind: 'success', text: `Restored ${rest.trim()}.` } : { kind: 'error', text: `Fact not found: ${rest.trim()}` }
     }
 
     case 'loops': {
       if (rest.startsWith('done ')) {
         const u = await runtime.engine.transitionCommitment(rest.slice(5).trim(), 'done')
+        if (u) runtime.notifyWrite()
         return u ? { kind: 'success', text: `Done: ${u.text}` } : { kind: 'error', text: 'Commitment not found.' }
       }
       if (rest.startsWith('drop ')) {
         const u = await runtime.engine.transitionCommitment(rest.slice(5).trim(), 'dropped')
+        if (u) runtime.notifyWrite()
         return u ? { kind: 'success', text: `Dropped: ${u.text}` } : { kind: 'error', text: 'Commitment not found.' }
       }
       const list = runtime.engine.listCommitments({ statuses: ['open', 'waiting'] })

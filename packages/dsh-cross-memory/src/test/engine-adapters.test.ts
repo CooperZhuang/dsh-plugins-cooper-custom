@@ -168,3 +168,97 @@ test('Cordis apply() injects prompt-cache-stable <rules> append-only and support
 
   await p.dispose?.()
 })
+
+test('extractSession resolves route from session.requestHeader(), downgrades reasoningEffort, re-arms peakHours, and notifies sync on due commitments', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-extract-route-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  const calls: Record<string, unknown>[] = []
+  const root = new Context()
+  root.provide('tools', { register: () => () => undefined })
+  root.provide('commands', { register: () => () => undefined })
+  root.provide('llm', {
+    async *stream(opts: Record<string, unknown>) {
+      calls.push(opts)
+      yield {
+        type: 'text-delta',
+        index: 0,
+        text: JSON.stringify({
+          memories: [{ scope: 'global', kind: 'fact', title: 'Route inheritance test', body: 'Resolved from requestHeader', sourceSeq: 1 }],
+        }),
+      }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  } as never)
+
+  const { MemoriesRuntime, downgradeReasoningEffort, resolveExtractRoute } = plugin
+  assert.equal(downgradeReasoningEffort('max'), 'low')
+  assert.equal(downgradeReasoningEffort('low'), undefined)
+
+  const { MEMORIES_SETTINGS_DEFAULTS: defaults } = await import('../config.js')
+  const { MemoryLog } = await import('../log.js')
+  let settings = {
+    ...defaults,
+    memoriesDir: dir,
+    dshHome: dir,
+    logFile: '',
+    denseEnabled: false,
+    autoExtract: true,
+    autoExtractIdleMs: 20,
+    minIdleHours: 0,
+    peakHours: '',
+    noticesEnabled: false,
+  }
+  const rt = new MemoriesRuntime(root, settings, () => settings, new MemoryLog({
+    info: () => undefined,
+    warn: () => undefined,
+    error: () => undefined,
+    debug: () => undefined,
+  }, () => false))
+  t.after(() => rt.dispose())
+
+  const evs = new Map<number, unknown>([
+    [1, { type: 'user/message', seq: 1, time: Date.now(), data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Remember this requestHeader route check' }] } }],
+    [2, { type: 'assistant/message', seq: 2, time: Date.now(), data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Noted.' }] } } }],
+  ])
+  const fakeAgent = {
+    session: {
+      id: 'sess-route-1',
+      header: { id: 'sess-route-1', version: 0, createdAt: Date.now(), isSeeded: false },
+      requestHeader: () => ({ config: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'max' } }),
+      surface: { nodes: [1, 2] },
+      eventAt: (seq: number) => evs.get(seq),
+    },
+  }
+
+  const route = resolveExtractRoute(fakeAgent.session as never, settings)
+  assert.deepEqual(route, { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'low' })
+
+  const out = await rt.extractSession(fakeAgent as never, false)
+  assert.match(out, /^extracted 1 items/u)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.['provider'], 'deepseek-account')
+  assert.equal(calls[0]?.['model'], 'deepseek-flash')
+  assert.equal(calls[0]?.['reasoningEffort'], 'low')
+  assert.equal(rt.engine.db.getWatermark('sess-route-1')?.lastExtractedSeq, 2)
+
+  // Verify peakHours re-arms timer and due/expired commitment check triggers notifyWrite()
+  let notifyCount = 0
+  const origNotify = rt.notifyWrite.bind(rt)
+  rt.notifyWrite = () => {
+    notifyCount += 1
+    origNotify()
+  }
+  await rt.engine.upsertCommitment({
+    scopeId: 'global',
+    text: 'Expired item for notifyWrite check',
+    status: 'open',
+    dueAt: Date.now() - 20 * 86_400_000,
+  })
+  settings = { ...settings, peakHours: '' }
+  rt.scheduleIdleWork(fakeAgent as never)
+  settings = { ...settings, peakHours: '* 00:00-23:59' }
+  await new Promise((r) => setTimeout(r, 220))
+  assert.ok(notifyCount >= 1, 'expired/notified commitments should invoke notifyWrite()')
+  assert.equal((rt as unknown as { extractTimers: Map<string, unknown> }).extractTimers.has('sess-route-1'), true, 'peakHours deferral should re-arm timer instead of dropping')
+})

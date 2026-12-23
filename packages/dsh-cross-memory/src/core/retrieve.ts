@@ -707,12 +707,23 @@ export async function autoRecallForTurn(
   const seen = options.alreadyRecalledIds ?? new Set<string>()
   const seenEpKeys = options.alreadyRecalledEpisodeKeys ?? new Set<string>()
 
+  const denseActive = hits.some((h) => h.channels.includes('dense'))
+  const hasProjectScope = scopeIds.some((s) => s !== 'global')
   const admitted: RetrievalHit[] = []
   for (const hit of hits) {
     if (seen.has(hit.fact.id)) continue
-    const passesLexical = hit.matchedStrongTerms >= minTerms && hit.bm25 >= minScore
+    const isGlobalScope = hit.fact.scopeId === 'global'
+    const isGlobalFallback = isGlobalScope && hasProjectScope
     const passesEntity = hit.entityMatch && hit.matchedStrongTerms >= 1
-    const passesDense = hit.cosine >= 0.58
+    const passesDense = hit.cosine >= (isGlobalFallback ? 0.72 : 0.66)
+    const passesLexical = !denseActive
+      ? hit.matchedStrongTerms >= minTerms && hit.bm25 >= minScore
+      : (
+          (hit.matchedStrongTerms >= minTerms && hit.bm25 >= minScore && hit.cosine >= (isGlobalFallback ? 0.56 : 0.50))
+          || (isGlobalScope
+            ? (hit.matchedStrongTerms >= 3 && hit.bm25 >= 24)
+            : (hit.matchedStrongTerms >= Math.max(minTerms, 2) && hit.bm25 >= Math.max(minScore * 4, 18)))
+        )
     if (passesLexical || passesEntity || passesDense) {
       admitted.push(hit)
       if (admitted.length >= maxFacts * 2) break

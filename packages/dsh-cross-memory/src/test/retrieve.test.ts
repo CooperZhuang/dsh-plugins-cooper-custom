@@ -199,3 +199,59 @@ test('embedTexts circuit-breaker cooldown skips repeated fetches after failure',
     globalThis.fetch = origFetch
   }
 })
+
+test('autoRecallForTurn gates generic lexical noise when dense vectors are active', async () => {
+  const db = new MemoryDb(':memory:')
+  db.upsertScope(GLOBAL_SCOPE)
+  db.upsertScope({ scopeId: 'proj:p1', kind: 'project', canonicalOrigin: 'https://example.com/p1', displayName: 'p1', rootPath: '/tmp/p1', legacySlug: 'p1', updatedAt: 1 })
+
+  const noise = db.upsertFact({
+    scopeId: 'global',
+    title: 'modern-web-guidance 情况',
+    body: '只在三种情况下换，其余的尽可能覆盖。',
+    keys: ['modern-web-guidance', '情况'],
+  })
+  const goodGlobal = db.upsertFact({
+    scopeId: 'global',
+    title: '邮件草稿风格规范',
+    body: '生成回复邮件草稿放在邮箱草稿箱。',
+    keys: ['邮件', '草稿', '回复'],
+  })
+  const goodProject = db.upsertFact({
+    scopeId: 'proj:p1',
+    title: 'Mubea 规格型号对账规则',
+    body: '规格型号与 PO 行按三候选匹配。',
+    keys: ['规格型号', '对账'],
+  })
+
+  // Vectors: noise is orthogonal (cosine=0), goodGlobal & goodProject align with query vector [1,0]
+  db.upsertVector('fact', noise.id, 'test-emb', 'hn', new Float32Array([0, 1]))
+  db.upsertVector('fact', goodGlobal.id, 'test-emb', 'hg', new Float32Array([0.85, 0.52]))
+  db.upsertVector('fact', goodProject.id, 'test-emb', 'hp', new Float32Array([0.92, 0.39]))
+
+  // Dense active: noise with cosine=0 and moderate lexical match is suppressed, while high-cosine hits pass
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response(JSON.stringify({ embeddings: [[1, 0]] }), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })) as unknown as typeof fetch
+
+  try {
+    const filtered = await autoRecallForTurn(db, '其余的尽可能真，覆盖各种情况', ['proj:p1', 'global'], {
+      dense: { enabled: true, url: 'http://127.0.0.1:19998', model: 'test-emb' },
+    })
+    assert.equal(filtered.recalledFactIds.includes(noise.id), false)
+    assert.equal(filtered.recalledFactIds.includes(goodProject.id), true)
+    assert.equal(filtered.recalledFactIds.includes(goodGlobal.id), true)
+  } finally {
+    resetDenseCooldown()
+    globalThis.fetch = origFetch
+  }
+
+  // Dense disabled: lexical-only fallback still works
+  const offline = await autoRecallForTurn(db, 'modern-web-guidance 情况', ['proj:p1', 'global'], {
+    dense: { enabled: false, url: 'http://127.0.0.1:1', model: 'test-emb' },
+  })
+  assert.equal(offline.recalledFactIds.includes(noise.id), true)
+  db.close()
+})

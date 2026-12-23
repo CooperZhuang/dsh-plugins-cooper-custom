@@ -132,3 +132,24 @@ test('MemoryDb with allowSchemaMigration=false leaves legacy FTS5 untouched for 
   assert.match(factsSql, /fact_id UNINDEXED/u)
   safeDb.close()
 })
+
+test('MemoryDb checkpointWal truncates WAL file and sets journal_size_limit', async (t) => {
+  const { statSync } = await import('node:fs')
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-wal-trunc-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const db = new MemoryDb(dir)
+  db.upsertScope(GLOBAL_SCOPE)
+
+  const limitRow = db.db.prepare('PRAGMA journal_size_limit;').get() as { journal_size_limit?: number } | undefined
+  assert.equal(Number(limitRow?.journal_size_limit ?? 0), 16_777_216)
+
+  for (let i = 0; i < 40; i += 1) {
+    db.upsertFact({ scopeId: 'global', title: `WAL item ${i}`, body: 'X'.repeat(512) })
+  }
+  const walPath = `${db.path}-wal`
+  assert.ok(statSync(walPath).size > 0)
+
+  db.checkpointWal()
+  assert.equal(statSync(walPath).size, 0)
+  db.close()
+})
