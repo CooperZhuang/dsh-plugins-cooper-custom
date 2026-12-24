@@ -60,23 +60,31 @@ function writeSession(home, project, id, options = {}) {
   }
 }
 
-/** 在沙箱里写一份工作区注册表。 */
+/** 在沙箱里写一份工作区注册表（DSH 0.4 的 workspace 存储域版本 3）。 */
 function writeWorkspace(home, workspaces, archived = []) {
   const dir = join(home, 'storages')
   mkdirSync(dir, { recursive: true })
+  const now = new Date().toISOString()
   const tables = {}
+  const environments = {}
   for (const [id, spec] of Object.entries(workspaces)) {
+    const environmentId = `env-${id}`
     tables[id] = {
-      path: spec.path,
+      defaultEnvironmentId: environmentId,
       title: spec.title,
       sessionIds: spec.sessionIds,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: now,
+      updatedAt: now,
+    }
+    environments[environmentId] = {
+      resources: [{ kind: 'dir', path: spec.path }],
+      createdAt: now,
+      updatedAt: now,
     }
   }
   writeFileSync(
     join(dir, 'workspace.json'),
-    JSON.stringify({ unit: { name: 'workspace', version: 2 }, global: { initialized: true, workspaceIds: Object.keys(workspaces), archivedSessionIds: archived }, tables: { workspaces: tables } }),
+    JSON.stringify({ unit: { name: 'workspace', version: 3 }, global: { initialized: true, workspaceIds: Object.keys(workspaces), archivedSessionIds: archived }, tables: { workspaces: tables, environments } }),
   )
 }
 

@@ -137,8 +137,8 @@ function fakeReq({ url, method = 'GET', payload, host = '127.0.0.1:3080', remote
 /** 造一套最小的持久化/注册表桩，root 指向临时目录。 */
 function stubs(root, fromCwd, toCwd, sessionId) {
   const workspaces = [
-    { id: 'ws-from', title: 'from-ws', path: fromCwd, sessionIds: [sessionId], record: { sessionIds: [sessionId] } },
-    { id: 'ws-to', title: 'to-ws', path: toCwd, sessionIds: [], record: { sessionIds: [] } },
+    { id: 'ws-from', title: 'from-ws', defaultEnvironmentId: 'env-ws-from', sessionIds: [sessionId], record: { sessionIds: [sessionId] } },
+    { id: 'ws-to', title: 'to-ws', defaultEnvironmentId: 'env-ws-to', sessionIds: [], record: { sessionIds: [] } },
   ]
   for (const workspace of workspaces) {
     workspace.attachSession = async (id) => {
@@ -171,6 +171,9 @@ function stubs(root, fromCwd, toCwd, sessionId) {
   const registry = {
     archivedSessionIds: [],
     headers: new Map([[sessionId, { id: sessionId, cwd: fromCwd }]]),
+    environments: {
+      mainDirectory: (id) => (id === 'env-ws-from' ? fromCwd : id === 'env-ws-to' ? toCwd : undefined),
+    },
     list: () => workspaces,
     get: (id) => workspaces.find((workspace) => workspace.id === id),
   }
@@ -265,14 +268,21 @@ test('workspace_create：登记幂等，且拒绝相对路径 / 不存在的路�
   writeFileSync(filePath, 'x')
   try {
     // 注册表桩：`resolveByPath` 只认「已登记的路径」，`create` 会真的记住新目录。
-    const created = [{ id: 'ws-existing', title: 'existing', path: existing, sessionIds: [] }]
+    const directories = new Map()
+    const makeWorkspace = (id, title, path) => {
+      const workspace = { id, title, defaultEnvironmentId: `env-${id}`, sessionIds: [] }
+      directories.set(workspace.defaultEnvironmentId, path)
+      return workspace
+    }
+    const created = [makeWorkspace('ws-existing', 'existing', existing)]
     const registry = {
       archivedSessionIds: [],
       headers: new Map(),
+      environments: { mainDirectory: (id) => directories.get(id) },
       list: () => created,
-      resolveByPath: async (value) => created.find((workspace) => workspace.path === value),
+      resolveByPath: async (value) => created.find((workspace) => directories.get(workspace.defaultEnvironmentId) === value),
       create: async (value, title) => {
-        const workspace = { id: `ws-${created.length + 1}`, title: title ?? 'fresh', path: value, sessionIds: [] }
+        const workspace = makeWorkspace(`ws-${created.length + 1}`, title ?? 'fresh', value)
         created.push(workspace)
         return workspace
       },
@@ -465,7 +475,7 @@ test('路由：move 在 cwd 已一致时只补注册表成员（归位 Ungrouped
       {
         id: 'ws-same',
         title: 'same-ws',
-        path: cwd,
+        defaultEnvironmentId: 'env-ws-same',
         sessionIds: [],
         record: { sessionIds: [] },
         attachSession: async (id) => {
@@ -492,7 +502,13 @@ test('路由：move 在 cwd 已一致时只补注册表成员（归位 Ungrouped
         }
       },
     }
-    const registry = { archivedSessionIds: [], headers: new Map(), list: () => workspaces, get: (id) => workspaces.find((workspace) => workspace.id === id) }
+    const registry = {
+      archivedSessionIds: [],
+      headers: new Map(),
+      environments: { mainDirectory: (id) => (id === 'env-ws-same' ? cwd : undefined) },
+      list: () => workspaces,
+      get: (id) => workspaces.find((workspace) => workspace.id === id),
+    }
     const { ctx, state } = stubCtx({ persistence, registry })
     apply(ctx, {})
     const res = fakeRes()

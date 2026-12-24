@@ -10,7 +10,8 @@
  * ## 三个容易踩的坑（都是实测结论，不是推测）
  *
  * 1. **`workspace.sessionIds` 是「按会话头索引过滤过的视图」**，不是完整记账：
- *    DSH 每次读取都用 `realpath(header.cwd) === workspace.path` 过滤一遍。完整记账在
+ *    DSH 0.4 起成员归属不再看目录（`Workspace.path` 已移除，主目录改读
+ *    `workspace.defaultEnvironmentId` 对应的环境）。完整记账在
  *    `workspace.record.sessionIds`（见 {@link accountedSessionIds}）。
  *    会话目录一删，`sessionIds` 就再也查不到这条会话——所以「摘登记表」必须早于「删文件」。
  * 2. **「挂着」≠「正在跑」**：会话在创建 agent 时被 enter，只在 agent dispose 时才 detach，
@@ -60,11 +61,17 @@ export interface WorkspaceRecord {
   sessionIds?: unknown
 }
 
+/** `ctx.workspaceRegistry.environments` 里本模块用到的部分（DSH 0.4 起）。 */
+export interface WorkspaceEnvironmentsLike {
+  /** 读一个环境的主目录；环境不存在时抛错。 */
+  mainDirectory: (environmentId: unknown) => unknown
+}
+
 /** 工作区实体（`ctx.workspaceRegistry.list()` 的元素）。 */
 export interface WorkspaceEntity {
   id?: unknown
   title?: unknown
-  path?: unknown
+  defaultEnvironmentId?: unknown
   sessionIds: unknown[]
   record?: WorkspaceRecord
   attachSession(sessionId: string): Promise<unknown>
@@ -76,6 +83,7 @@ export interface WorkspaceRegistryLike {
   list: () => WorkspaceEntity[]
   archivedSessionIds?: unknown
   headers?: Map<string, Record<string, unknown>> | undefined
+  environments?: WorkspaceEnvironmentsLike | undefined
   unarchiveSession(sessionId: string): Promise<unknown>
   unpinSession(sessionId: string): Promise<unknown>
   /**
@@ -197,19 +205,45 @@ export function workspaceOwningSession<T extends { record?: WorkspaceRecord }>(
 }
 
 /**
+ * 工作区默认环境的主目录（DSH 0.4 起 `Workspace.path` 被移除）。
+ * @param registry - `ctx.workspaceRegistry`（可为 undefined）。
+ * @param workspace - 工作区实体。
+ * @returns 主目录；拿不到环境或读取抛错时为 `undefined`。
+ */
+export function workspaceDirectory(
+  registry: { environments?: WorkspaceEnvironmentsLike | undefined } | undefined,
+  workspace: { defaultEnvironmentId?: unknown } | undefined,
+): string | undefined {
+  const environmentId = workspace?.defaultEnvironmentId
+  if (environmentId === undefined || environmentId === null) return undefined
+  if (typeof registry?.environments?.mainDirectory !== 'function') return undefined
+  try {
+    const directory = registry.environments.mainDirectory(environmentId)
+    return typeof directory === 'string' && directory.length > 0 ? directory : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
  * 按 id → path → title 的顺序找一个工作区（后两者不区分大小写）。
  * @param workspaces - 工作区实体数组（通常是 `registry.list()`）。
  * @param key - id、绝对路径或标题；空值一律不匹配。
+ * @param registry - `ctx.workspaceRegistry`，用来把默认环境解析成主目录。
  * @returns 工作区实体，或 `undefined`。
  */
-export function findWorkspace<T extends { id?: unknown; path?: unknown; title?: unknown }>(
+export function findWorkspace<T extends { id?: unknown; defaultEnvironmentId?: unknown; title?: unknown }>(
   workspaces: readonly T[],
   key: unknown,
+  registry?: { environments?: WorkspaceEnvironmentsLike | undefined },
 ): T | undefined {
   if (typeof key !== 'string' || key.length === 0) return undefined
   for (const workspace of workspaces) if (String(workspace.id) === key) return workspace
   const lowered = key.toLowerCase()
-  for (const workspace of workspaces) if (String(workspace.path).toLowerCase() === lowered) return workspace
+  for (const workspace of workspaces) {
+    const directory = workspaceDirectory(registry, workspace)
+    if (directory !== undefined && directory.toLowerCase() === lowered) return workspace
+  }
   for (const workspace of workspaces) if (String(workspace.title).toLowerCase() === lowered) return workspace
   return undefined
 }

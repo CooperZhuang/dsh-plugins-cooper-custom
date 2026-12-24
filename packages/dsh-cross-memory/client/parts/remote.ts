@@ -20,8 +20,8 @@
 const REMOTE_PACKAGE = 'dsh-cross-memory'
 /** Wire namespace, and the service key the gateway installs it under. */
 const REMOTE_NAMESPACE = 'memories'
-/** Full Cordis key of the namespace service. */
-const REMOTE_SERVICE_KEY = `remote.${REMOTE_NAMESPACE}`
+/** Full Cordis key of the namespace service (DSH 0.4 uses `:` for associated keys). */
+const REMOTE_SERVICE_KEY = `remote:${REMOTE_NAMESPACE}`
 
 /** Build the browser-side codec for one shape. */
 function clientCodec(shape) {

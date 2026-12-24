@@ -42,6 +42,7 @@ import {
   redirectSessionWriters,
   residentSessionIds,
   sessionWriteHandles,
+  workspaceDirectory,
   workspaceOwningSession,
 } from './store/registry.js'
 import type { PersistenceLike, SessionWriteHandle, WorkspaceEntity, WorkspaceRegistryLike } from './store/registry.js'
@@ -290,7 +291,7 @@ function createMover(ctx: MoveContext, config: SessionOpsConfig, log: LogFn): Mo
   const runningOf = (id: string) => agentSessionStatus(ctx.get('agents'), id)
   const writersOf = () => sessionWriteHandles(persistence)
   const ownerOf = (sessionId: string) => workspaceOwningSession(registry.list(), sessionId)
-  const resolveWorkspace = (key: unknown) => findWorkspace(registry.list(), key)
+  const resolveWorkspace = (key: unknown) => findWorkspace(registry.list(), key, registry)
 
   /** 全量快照：工作区身份 + 每条会话的 cwd/归属/驻留状态。 */
   async function list(): Promise<ListSnapshot> {
@@ -323,7 +324,7 @@ function createMover(ctx: MoveContext, config: SessionOpsConfig, log: LogFn): Mo
     const workspaces = registry.list().map((workspace) => ({
       id: String(workspace.id),
       title: String(workspace.title),
-      path: String(workspace.path),
+      path: workspaceDirectory(registry, workspace) ?? '',
       visible: workspace.sessionIds.length,
       accounted: accountedSessionIds(workspace)?.length ?? 0,
     }))
@@ -419,7 +420,10 @@ function createMover(ctx: MoveContext, config: SessionOpsConfig, log: LogFn): Mo
     }
     const target = resolveWorkspace(request.targetWorkspace)
     if (target === undefined) throw new Error(`unknown target workspace: ${String(request.targetWorkspace)}`)
-    const targetPath = String(target.path)
+    const targetPath = workspaceDirectory(registry, target)
+    if (targetPath === undefined) {
+      throw new Error(`workspace ${String(target.id)} has no readable default environment directory`)
+    }
     const fromPath = String(header.cwd)
 
     const running = runningOf(sessionId)
@@ -747,14 +751,15 @@ export interface WorkspaceRow {
 
 /**
  * 工作区实体的对外投影。
+ * @param registry - `ctx.workspaceRegistry`，用来解析默认环境的主目录。
  * @param workspace - 注册表实体。
  * @returns 纯数据行。
  */
-function workspaceRow(workspace: WorkspaceEntity): WorkspaceRow {
+function workspaceRow(registry: WorkspaceRegistryLike, workspace: WorkspaceEntity): WorkspaceRow {
   return {
     id: String(workspace.id),
     title: String(workspace.title),
-    path: String(workspace.path),
+    path: workspaceDirectory(registry, workspace) ?? '',
     sessions: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.length : 0,
   }
 }
@@ -794,7 +799,7 @@ export async function createOrResolveWorkspace(
   if (typeof registry.resolveByPath === 'function') {
     const existing = await registry.resolveByPath(absolute)
     if (existing !== undefined && existing !== null) {
-      return { created: false, workspace: workspaceRow(existing) }
+      return { created: false, workspace: workspaceRow(registry, existing) }
     }
   }
   const title =
@@ -803,7 +808,7 @@ export async function createOrResolveWorkspace(
       : undefined
   const workspace =
     title === undefined ? await registry.create(absolute) : await registry.create(absolute, title)
-  return { created: true, workspace: workspaceRow(workspace) }
+  return { created: true, workspace: workspaceRow(registry, workspace) }
 }
 
 /** `workspace_create` 的输入 schema（真 JSON Schema，同 `session_move`）。 */
@@ -1098,9 +1103,14 @@ function createForkMembershipRepairer(ctx: RepairContext, log: LogFn): ForkMembe
         log('warn', `membership: fork child ${sessionId} carries no header cwd; not attaching`)
         return
       }
-      const [sessionPath, workspacePath] = await Promise.all([canonical(cwd), canonical(String(owner.path))])
-      if (sessionPath === undefined || workspacePath === undefined || sessionPath !== workspacePath) {
-        log('warn', `membership: fork child ${sessionId} cwd '${cwd}' does not resolve to workspace '${String(owner.path)}'; not attaching`)
+      const workspacePath = workspaceDirectory(registry, owner)
+      if (workspacePath === undefined) {
+        log('warn', `membership: workspace ${String(owner.id)} has no readable default environment directory; not attaching`)
+        return
+      }
+      const [sessionPath, canonicalWorkspacePath] = await Promise.all([canonical(cwd), canonical(workspacePath)])
+      if (sessionPath === undefined || canonicalWorkspacePath === undefined || sessionPath !== canonicalWorkspacePath) {
+        log('warn', `membership: fork child ${sessionId} cwd '${cwd}' does not resolve to workspace '${workspacePath}'; not attaching`)
         return
       }
       await owner.attachSession(sessionId)

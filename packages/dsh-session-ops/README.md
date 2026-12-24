@@ -111,7 +111,7 @@ writes back to the profile's `cordis.patch.yml`; no restart needed.
 ## Compatibility
 
 - Node.js `>=24`
-- DSH `^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1`
+- DSH `^0.4.0-alpha.1`
 
 The session context menu needs the kernel's `@deepseek-ai/dsh-client-ui-context-menu` service
 (0.2.2+); without it only those two menu entries are missing — tabs, tools and HTTP endpoints keep

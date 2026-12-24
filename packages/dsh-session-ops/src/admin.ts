@@ -106,7 +106,15 @@ export function isInside(root: string, candidate: string): boolean {
 
 /** `storages/workspace.json` 里本模块用到的部分（宿主私有格式）。 */
 interface WorkspaceJson {
-  tables?: { workspaces?: Record<string, { path?: unknown; title?: unknown; sessionIds?: unknown }> }
+  tables?: {
+    workspaces?: Record<string, {
+      path?: unknown
+      title?: unknown
+      sessionIds?: unknown
+      defaultEnvironmentId?: unknown
+    }>
+    environments?: Record<string, { resources?: unknown }>
+  }
   global?: { archivedSessionIds?: unknown }
 }
 
@@ -136,12 +144,21 @@ function readWorkspace(home: string): WorkspaceIndex {
     const byId = new Map<unknown, WorkspaceRow>()
     const accounted = new Set<unknown>()
     const workspaces: WorkspaceRow[] = []
+    const environments = parsed?.tables?.environments ?? {}
     for (const [workspaceId, workspace] of Object.entries(parsed?.tables?.workspaces ?? {})) {
       const sessionIds = Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []
       // 注意：workspace.json 里的工作区对象自身不带 id，它只存在于外层键上，
       // 所以这里必须重新组装一份带 workspaceId 的视图再进索引——直接存原始对象
       // 会让所有工作区守卫静默失效（owner.workspaceId === undefined）。
-      const view: WorkspaceRow = { workspaceId, path: workspace.path, title: workspace.title, sessionIds }
+      // 0.4 的 workspace 存储域是版本 3：目录从默认环境的第一个资源读，
+      // 旧版本记录里的 `path` 只作为降级兜底。
+      const environmentId = typeof workspace.defaultEnvironmentId === 'string' ? workspace.defaultEnvironmentId : undefined
+      const resources = environmentId === undefined ? undefined : environments[environmentId]?.resources
+      const primary = Array.isArray(resources) ? resources[0] as { kind?: unknown; path?: unknown } | undefined : undefined
+      const path = primary?.kind === 'dir' && typeof primary.path === 'string'
+        ? primary.path
+        : workspace.path
+      const view: WorkspaceRow = { workspaceId, path, title: workspace.title, sessionIds }
       for (const id of sessionIds) {
         accounted.add(id)
         byId.set(id, view)

@@ -7,9 +7,9 @@
  * That turns one borderline sample into a failed turn: the work stops, the
  * streamed reply is removed, and the user has to type `继续` to get going.
  *
- * This plugin owns that failure on `agent/request-error` — the open-step
- * extension point the loop offers a failed model request — and does two
- * things, in this order:
+ * This plugin owns that failure on `agent/request-finish` — the waterfall
+ * event the loop dispatches after every model-request attempt — checks the
+ * finish reason, and does two things, in this order:
  *
  *   1. **Retry the same step.** A refusal is not deterministic: the same
  *      conversation can pass on the next sample. Retries are cheap (the
@@ -155,7 +155,7 @@ export function delay(ms, signal) {
  * session. Subagents can safely retry the same step, but must never receive an
  * interactive user-role continuation prompt via `agent.followup()`.
  *
- * @param agent - the agent from `agent/request-error`.
+ * @param agent - the agent from `agent/request-finish`.
  * @returns true when the agent is a subagent.
  */
 export function isSubagent(agent) {
@@ -209,8 +209,10 @@ export function apply(ctx, config) {
     }
   }
 
-  const disposeError = ctx.on('agent/request-error', async (payload, next) => {
-    const failure = payload?.failure
+  const disposeFinish = ctx.on('agent/request-finish', async (payload, next) => {
+    const reason = payload?.reason
+    if (!reason || (reason.kind !== 'error' && reason.kind !== 'aborted')) return next()
+    const failure = reason.failure
     if (!failure || failure.code !== resolved.code) return next()
     const { agent, turn, step, signal, retryPolicy } = payload
     const session = sessionKeyOf(agent)
@@ -274,7 +276,7 @@ export function apply(ctx, config) {
 
   log('info', `mounted pid=${process.pid} failureCode=${resolved.code} retries=${resolved.maxRetries} continuations=${resolved.maxAutoContinuations}`)
   return () => {
-    disposeError?.()
+    disposeFinish?.()
     disposeDisposed?.()
   }
 }

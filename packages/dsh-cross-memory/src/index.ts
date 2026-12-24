@@ -44,9 +44,9 @@ export { Config, isCatchAllDirectory }
 const PLUGIN_VERSION = (() => {
   try {
     const req = createRequire(import.meta.url)
-    return String((req('../package.json') as { version?: unknown }).version ?? '1.0.4')
+    return String((req('../package.json') as { version?: unknown }).version ?? '1.0.5')
   } catch {
-    return '1.0.4'
+    return '1.0.5'
   }
 })()
 

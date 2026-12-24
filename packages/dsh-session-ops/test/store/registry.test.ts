@@ -19,6 +19,7 @@ import {
   residentSessionIds,
   runningSessionIds,
   sessionWriteHandles,
+  workspaceDirectory,
   workspaceOwningSession,
 } from '../../lib/store/registry.js'
 
@@ -77,19 +78,40 @@ test('workspaceOwningSession 按完整记账找归属', () => {
   assert.equal(workspaceOwningSession([{ id: 'ws-3', sessionIds: ['session-1'] }], 'session-1'), undefined)
 })
 
-test('findWorkspace 按 id → path → title 找，后两者不区分大小写', () => {
+test('workspaceDirectory：从默认环境读主目录，拿不到就是 undefined', () => {
+  const registry = {
+    environments: {
+      mainDirectory: (id: unknown) => {
+        if (id === 'env-1') return '/work'
+        throw new Error('unknown environment')
+      },
+    },
+  }
+  assert.equal(workspaceDirectory(registry, { defaultEnvironmentId: 'env-1' }), '/work')
+  assert.equal(workspaceDirectory(registry, { defaultEnvironmentId: 'env-missing' }), undefined)
+  assert.equal(workspaceDirectory(undefined, { defaultEnvironmentId: 'env-1' }), undefined)
+  assert.equal(workspaceDirectory(registry, {}), undefined)
+  assert.equal(workspaceDirectory({ environments: { mainDirectory: () => undefined } }, { defaultEnvironmentId: 'env-1' }), undefined)
+})
+
+test('findWorkspace 按 id → 默认环境主目录 → title 找，后两者不区分大小写', () => {
   const list = [
-    { id: 'ws-1', path: 'C:\\Work', title: '示例工作区' },
-    { id: 'ws-2', path: 'C:\\Other', title: 'Second' },
+    { id: 'ws-1', defaultEnvironmentId: 'env-1', title: '示例工作区' },
+    { id: 'ws-2', defaultEnvironmentId: 'env-2', title: 'Second' },
   ]
-  assert.equal(findWorkspace(list, 'ws-1').id, 'ws-1')
-  assert.equal(findWorkspace(list, 'c:\\work').id, 'ws-1')
-  assert.equal(findWorkspace(list, 'second').id, 'ws-2')
-  assert.equal(findWorkspace(list, 'nope'), undefined)
-  assert.equal(findWorkspace(list, ''), undefined)
-  assert.equal(findWorkspace(list, undefined), undefined)
+  const registry = {
+    environments: {
+      mainDirectory: (id: unknown) => (id === 'env-1' ? 'C:\\Work' : id === 'env-2' ? 'C:\\Other' : undefined),
+    },
+  }
+  assert.equal(findWorkspace(list, 'ws-1', registry).id, 'ws-1')
+  assert.equal(findWorkspace(list, 'c:\\work', registry).id, 'ws-1')
+  assert.equal(findWorkspace(list, 'second', registry).id, 'ws-2')
+  assert.equal(findWorkspace(list, 'nope', registry), undefined)
+  assert.equal(findWorkspace(list, '', registry), undefined)
+  assert.equal(findWorkspace(list, undefined, registry), undefined)
   // id 是精确匹配（不做大小写折叠）
-  assert.equal(findWorkspace(list, 'WS-1'), undefined)
+  assert.equal(findWorkspace(list, 'WS-1', registry), undefined)
 })
 
 test('releaseSessionEverywhere：成员表 + 归档集合 + 置顶集合，幂等', async () => {

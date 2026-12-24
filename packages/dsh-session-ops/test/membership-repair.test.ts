@@ -39,7 +39,7 @@ function host({ workspacePath, attachThrows = false, withAttach = true, headers 
   const workspace = {
     id: 'ws-1',
     title: 'ws',
-    path: workspacePath,
+    defaultEnvironmentId: 'env-1',
     record: { sessionIds: [] },
     sessionIds: [],
   }
@@ -50,7 +50,7 @@ function host({ workspacePath, attachThrows = false, withAttach = true, headers 
       workspace.record.sessionIds.push(sessionId)
     }
   }
-  const registry = { list: () => [workspace] }
+  const registry = { list: () => [workspace], environments: { mainDirectory: () => workspacePath } }
   const listeners = []
   const lines = []
   const ctx = {
@@ -309,4 +309,3 @@ test('启动扫描：list 抛错只记日志', async () => {
     d.cleanup()
   }
 })
-

@@ -20,7 +20,7 @@ Windows 上自动使用 `tool-pwsh`，macOS 上使用 `tool-bash`。
 发布到 npm 后在 DSH 插件页安装，或：
 
 ```sh
-dsh plugin --profile desktop add dsh-calendar-preset@0.1.0
+dsh plugin --profile desktop add dsh-calendar-preset@0.1.1
 ```
 
 还没发 npm 时从本仓库直接链接（DSH 桌面端 profile 用 `pnpm`）：
@@ -36,7 +36,7 @@ pnpm --dir ~/.dsh/profiles/desktop add --ignore-scripts \
 
 ## 依赖
 
-- DSH `0.3.0-rc.1` 及以上（`@deepseek-ai/dsh-tool-pwsh`、`tool-web` 的 fetch 配置与 persona 的 `complete`）。
+- DSH `^0.4.0-alpha.1`（`@deepseek-ai/dsh-tool-pwsh`、`tool-web` 的 fetch 配置与 persona 的 `complete`）。
 - 已安装 `calendar-event` skill 及其凭据；本包不含凭据，也不复制脚本。
 
 ## 实测

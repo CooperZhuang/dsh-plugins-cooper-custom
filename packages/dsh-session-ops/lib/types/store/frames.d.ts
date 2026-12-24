@@ -16,10 +16,9 @@
  * ## 为什么头部这么要紧
  *
  * header 承载 `cwd` / `origin` / `parentSession` / `isSeeded`：
- *   - 「会话属于哪个工作区」在 DSH 里**只**由 `header.cwd` 决定
- *     （`WorkspaceEntity.sessionIds` 每次读取都用 `realpath(header.cwd) === workspace.path`
- *     过滤），加上 `assertStoredIdentity` 要求物理路径等于
- *     `logPath(root, header.cwd, id)`，所以搬迁 == 改 cwd + 挪目录；
+ *   - `assertStoredIdentity` 要求物理路径等于 `logPath(root, header.cwd, id)`，
+ *     所以搬迁 == 改 cwd + 挪目录（DSH 0.4 起工作区成员归属不再由 cwd 决定，
+ *     而是工作区自己的 `sessionIds` 记账）；
  *   - 「是不是子代理会话」只能从 `origin` 拿，projcache 里没有。
  *
  * 于是本模块同时提供两种读法，**语义不同、不要互相替换**：

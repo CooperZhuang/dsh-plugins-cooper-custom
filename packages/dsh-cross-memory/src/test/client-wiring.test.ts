@@ -78,11 +78,13 @@ async function mount(): Promise<{
   inject: string[]
   scope: { getSnapshot: () => unknown; subscribe: () => () => void; set: (field: string, value: unknown) => Promise<void>; unset: (field: string) => Promise<void> }
   packageName: string
+  reads: string[]
 }> {
   const { createPlugin, packageName } = await loadFactory()
   const registrations: Registration[] = []
   const injected: string[] = []
   const writes: unknown[] = []
+  const reads: string[] = []
 
   const scope = {
     getSnapshot: () => ({ status: 'ready', value: {}, user: {}, revision: 3, writable: true }),
@@ -108,9 +110,17 @@ async function mount(): Promise<{
 
   const ctx = {
     configForms: { get: () => scope },
-    // `mountMemoriesRemote` reads the gateway through `get`; there is none here,
-    // which is the documented degradation (the card still renders).
-    get: (key: string) => (key === 'locale' ? { getLocale: () => ({ active: 'zh' }) } : undefined),
+    effect(fn: () => unknown) {
+      fn()
+      return () => {}
+    },
+    get: (key: string) => {
+      reads.push(key)
+      if (key === 'locale') return { getLocale: () => ({ active: 'zh' }) }
+      if (key === 'remote') return { $mount: async () => () => {} }
+      if (key === 'remote:memories') return {}
+      return undefined
+    },
     logger: { warn: () => {} },
     slots: {
       inject(name: string, callback: () => unknown) {
@@ -126,11 +136,11 @@ async function mount(): Promise<{
   }
 
   await plugin.apply(ctx)
-  return { registrations, injected, inject: plugin.inject, scope, packageName }
+  return { registrations, injected, inject: plugin.inject, scope, packageName, reads }
 }
 
 test('the browser half registers the Memories page and the Plugins-page config card', async () => {
-  const { registrations, injected, inject, scope, packageName } = await mount()
+  const { registrations, injected, inject, scope, packageName, reads } = await mount()
 
   // The card reads `ctx.configForms`, so the plugin has to declare it.
   assert.deepEqual(inject, ['slots', 'configForms'])
@@ -164,4 +174,6 @@ test('the browser half registers the Memories page and the Plugins-page config c
 
   assert.deepEqual(injected, ['settings.section', 'plugins.bundle.config'])
   assert.equal(typeof card.component, 'function')
+  assert.ok(reads.includes('remote:memories'), 'DSH 0.4 associated service keys use a colon')
+  assert.ok(!reads.includes('remote.memories'), 'the dotted key is only a temporary compatibility shim')
 })

@@ -2,7 +2,7 @@
 
 DeepSeek can end a stream with `stop_reason: "refusal"`. DSH reports that as `CONTENT_REFUSED`, the model's partial reply is dropped, and the turn fails with `DeepSeek refused to answer under its content safety review`. A refusal is not deterministic: the same conversation can pass on the next sample, so one borderline sample costs the whole turn and the user has to type `继续`.
 
-This plugin handles that one failure on `agent/request-error`, the extension point the agent loop offers a failed model request, and does two things in order.
+This plugin handles that one failure on `agent/request-finish`, the waterfall event the agent loop dispatches after every model-request attempt. It checks the finish reason first (only `error` and `aborted` continue), then does two things in order.
 
 1. **Retry the same step.** Up to `maxRetries` times with exponential backoff. The retry re-runs the same request, which is prefix-cached and invisible: if the next sample passes, nothing else happens.
 2. **Queue one continuation.** When every retry is refused, the plugin queues a user-role message through `Agent.followup()` and leaves the failure terminal. The turn still ends with its error, and the queued message then opens the next turn by itself, telling the model that a content review blocked the reply and to continue with a different phrasing.

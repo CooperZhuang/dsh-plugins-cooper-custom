@@ -40,7 +40,7 @@ dsh plugin --profile desktop add /path/to/packages/dsh-workspace-sort
 ## 内核要求
 
 - 配置即时生效需要 DSH **0.2.2-rc.3+**：该版本起 Host 的 `.volatile()` Config 字段会同步给浏览器半边，`apply(ctx, config)` 收到 `SyncedConfig` 引用；插件页的 `plugins.bundle.config` 槽位也要求同一条版本线。
-- 更老的内核（`engines.dsh` 仍允许的 0.2.1）：配置退回内置默认值，改配置要重启宿主；`ctx.uiSession` 不存在时插件退化为纯活动排序，不显示等待徽标。
+- 当前声明 `engines.dsh: ^0.4.0-alpha.1`。
 
 ## 配置
 
@@ -78,7 +78,7 @@ dsh plugin --profile desktop add /path/to/packages/dsh-workspace-sort
 - 置顶存在本机 `prefs.json`，不随 DSH 跨机同步。
 - 「按工作区」（非树形）分组下，容器空行会浮在它最活跃的子项目上方；不想要就把 `aggregate` 设成 `false`（这一项同时决定子会话「等你输入」会不会抬起容器）。
 - 「等你输入」只认 `approval` / `plan-review` / `question` 三种 kind，与内核侧栏的可见等待标记一致；其他 kind 不排前。
-- 依赖客户端服务的内部形状（`ctx.workspaces.list`、`ctx.sessions.list.byId` 的 `updatedAt` / `running` / `blank`、`ctx.uiSession.pendingInteractions`）。DSH 改这些时插件要跟着改，`engines.dsh` 只声明到 0.2.x 就是这个意思。
+- 依赖客户端服务的内部形状（`ctx.workspaces.list`、`ctx.sessions.list.byId` 的 `updatedAt` / `running` / `blank`、`ctx.uiSession.pendingInteractions`）。DSH 改这些时插件要跟着改，`engines.dsh` 钉在 `^0.4.0-alpha.1` 就是这个意思。
 - 顺序写进宿主，是全局行为，不是某个窗口的视图偏好。
 
 ## 开发

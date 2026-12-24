@@ -2,7 +2,7 @@
 
 DeepSeek 会以 `stop_reason: "refusal"` 结束流，DSH 把它报成 `CONTENT_REFUSED`，已经流出来的半截回复被撤回，整轮以「DeepSeek refused to answer under its content safety review」失败。拒答不是确定性的：同一段上下文下一次采样就可能过。于是抽到一次坏样本就赔掉整轮，还得你手打一句「继续」。
 
-本插件只接管这一个失败码，挂在 agent loop 给失败的模型请求准备的扩展点 `agent/request-error` 上，按顺序做两件事。
+本插件只接管这一个失败码，挂在 agent loop 每次模型请求尝试结束后派发的 `agent/request-finish` 上，先检查结束原因（只有 `error` / `aborted` 才继续），再按顺序做两件事。
 
 1. **重试同一步。** 最多 `maxRetries` 次，指数退避。重试发的是同一个请求（前缀缓存基本命中），对用户不可见；下一样本过了就什么都没发生。
 2. **排一条续跑消息。** 重试全被拒时，通过 `Agent.followup()` 排一条 user 角色消息，然后让失败保持终态：这一轮照样以错误结束，排下的消息紧接着自己开下一轮，告诉模型「回复被内容审查拦了，换个说法继续」。

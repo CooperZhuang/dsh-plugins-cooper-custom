@@ -42,7 +42,7 @@ function harness(config) {
     agent,
     dispose,
     get handler() {
-      return listeners.get('agent/request-error')
+      return listeners.get('agent/request-finish')
     },
     emitDisposed(target) {
       return listeners.get('agent/disposed')?.({ agent: target })
@@ -50,14 +50,18 @@ function harness(config) {
   }
 }
 
-/** Payload shape the loop hands `agent/request-error`. */
+/** Payload shape the loop hands `agent/request-finish`. */
 function payload(agent, overrides = {}) {
   return {
     agent,
     turn: 1,
     step: 1,
-    provider: 'deepseek-account',
-    failure: { message: 'DeepSeek refused to answer under its content safety review', code: 'CONTENT_REFUSED' },
+    attemptId: 'attempt-1',
+    config: { provider: 'deepseek-account' },
+    reason: {
+      kind: 'error',
+      failure: { message: 'DeepSeek refused to answer under its content safety review', code: 'CONTENT_REFUSED' }
+    },
     signal: new AbortController().signal,
     ...overrides
   }
@@ -73,7 +77,24 @@ void test('an unrelated failure code delegates untouched', async () => {
   const mounted = harness({ initialDelayMs: 0 })
   let delegated = 0
   const result = await mounted.handler(
-    payload(mounted.agent, { failure: { message: 'rate limited', code: 'RATE_LIMIT' } }),
+    payload(mounted.agent, {
+      reason: { kind: 'error', failure: { message: 'rate limited', code: 'RATE_LIMIT' } }
+    }),
+    async () => {
+      delegated += 1
+      return undefined
+    }
+  )
+  assert.equal(result, undefined)
+  assert.equal(delegated, 1)
+  assert.deepEqual(mounted.followups, [])
+})
+
+void test('a successful request finish delegates without a retry', async () => {
+  const mounted = harness({ initialDelayMs: 0, maxRetries: 2 })
+  let delegated = 0
+  const result = await mounted.handler(
+    payload(mounted.agent, { reason: { kind: 'stop' } }),
     async () => {
       delegated += 1
       return undefined

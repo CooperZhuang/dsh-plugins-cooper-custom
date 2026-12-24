@@ -4,7 +4,7 @@
 
 插件代码（宿主半边、浏览器半边、测试、构建与评测脚本）默认是 TypeScript：宿主 `src/` 经 `tsc` 编译到 `lib/`，浏览器半边在 `client/`，测试是 `test/*.test.ts`，构建脚本是 `scripts/*.mts`。只有 `lib/` 下的运行产物是 JavaScript；`dsh-open-in-dsh` 另有 PowerShell / shell / VBScript 写的系统菜单安装器。
 
-例外：`@cooper-zhuang/dsh-workspace-sort`（目录 `packages/dsh-workspace-sort`）是手写 JavaScript + 15 行拼装脚本（`scripts/build-client.mjs`），没有 `tsc` 步骤。它只做一件事（按活动重排工作区顺序），不引内核包、不装依赖，读起来比编译产物短。`dsh-refusal-guard` 同理是手写 JavaScript：只挂一个 `agent/request-error` 监听器，没有类型与构建步骤，也就不需要 `tsc`。
+例外：`@cooper-zhuang/dsh-workspace-sort`（目录 `packages/dsh-workspace-sort`）是手写 JavaScript + 15 行拼装脚本（`scripts/build-client.mjs`），没有 `tsc` 步骤。它只做一件事（按活动重排工作区顺序），不引内核包、不装依赖，读起来比编译产物短。`dsh-refusal-guard` 同理是手写 JavaScript：只挂一个 `agent/request-finish` 监听器，没有类型与构建步骤，也就不需要 `tsc`。
 
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](#许可证)
 
@@ -32,7 +32,7 @@ dsh plugin --profile desktop add dsh-cross-memory
 
 ## 环境要求
 
-- **DSH**：0.3.0-rc.1 为当前基线；无作用域包 `engines.dsh` 声明为 `^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1 || ^0.3.0-rc.1`（`@cooper-zhuang/dsh-workspace-sort` 为 `^0.2.1-0 || ^0.2.2-0 || ^0.2.3-0 || ^0.3.0-rc.1`）。
+- **DSH**：0.4.0-alpha.1 为当前基线；各包 `engines.dsh` 声明为 `^0.4.0-alpha.1`。
 - **Node.js**：`>=24`（与 DSH 宿主自带运行时一致；插件不另装内核包，`@deepseek-ai/*` 由宿主提供）。
 - **pnpm**：从源码安装或本地调试时需要（DSH 插件管理器会调用 profile 自己的 pnpm）。
 - 单包额外依赖：

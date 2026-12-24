@@ -74,7 +74,7 @@ DSH 0.2.2-rc.3 起，会话标题栏的「会话面板」里会出现本插件�
 ## 兼容区间
 
 - Node.js `>=24`
-- DSH `^0.2.1-rc.2 || ^0.2.2-alpha.2 || ^0.2.3-alpha.1`
+- DSH `^0.4.0-alpha.1`
 
 会话右键菜单需要内核提供 `@deepseek-ai/dsh-client-ui-context-menu`（0.2.2+）。没有这个服务时只少两个菜单项，页签、工具与 HTTP 入口照旧。搬迁时携带 `session.lock`、启动期 fork 子会话补记账，同样以 0.2.2+ 的持久化实现为准。会话面板的「会话日志」小节需要 0.2.2-rc.3+（该槽由 `@deepseek-ai/dsh-client-ui-session-panel` 声明）；更早的内核上注册挂起、不报错。
 
