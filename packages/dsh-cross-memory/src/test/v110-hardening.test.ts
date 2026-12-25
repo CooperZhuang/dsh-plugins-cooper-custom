@@ -351,3 +351,30 @@ test('tokenize, time parsing, extraction detailed parser, and skills single-pass
   const drafts = await listDrafts(dir)
   assert.equal(drafts[0]?.description, 'Run C:\\new\\tool\\test.exe cleanly')
 })
+
+test('contentless_delete FTS5 updates and deletes tolerate 64-bit shadow rowids across facts and turns', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v111-fts-bigints-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const db = new MemoryDb(dir)
+  db.upsertScope(GLOBAL_SCOPE)
+
+  const facts: string[] = []
+  for (let i = 0; i < 40; i += 1) {
+    const f = db.upsertFact({
+      scopeId: 'global',
+      title: `Shadow FTS fact ${i}`,
+      body: `Detailed body token_${i} for contentless delete testing.`,
+      keys: [`token_${i}`],
+    })
+    facts.push(f.id)
+  }
+  const target = db.getFact(facts[10]!)!
+  const updated = db.upsertFact({ ...target, title: 'Updated shadow FTS fact', body: 'Updated contentless body.', updatedAt: Date.now() })
+  assert.equal(updated.title, 'Updated shadow FTS fact')
+  assert.equal(db.deleteFact(facts[20]!), true)
+
+  const turn = db.upsertTurn({ sessionId: 'sess-fts', scopeId: 'global', seq: 1, role: 'user', text: 'Initial turn prose', ts: 1000 })
+  const turn2 = db.upsertTurn({ id: turn.id, sessionId: 'sess-fts', scopeId: 'global', seq: 1, role: 'user', text: 'Edited turn prose', ts: 1001 })
+  assert.equal(turn2.text, 'Edited turn prose')
+  db.close()
+})

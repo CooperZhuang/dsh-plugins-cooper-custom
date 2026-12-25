@@ -421,6 +421,23 @@ export class MemoryDb {
       mkdirSync(dirname(this.path), { recursive: true })
     }
     this.db = new DatabaseSync(this.path)
+    // Contentless FTS5 DELETE sets connection-wide last_insert_rowid to 64-bit internal shadow IDs
+    // (> Number.MAX_SAFE_INTEGER), causing node:sqlite stmt.run() to throw ERR_OUT_OF_RANGE unless readBigInts is enabled.
+    const origPrepare = this.db.prepare.bind(this.db)
+    this.db.prepare = ((sql: string) => {
+      const stmt = origPrepare(sql)
+      const origRun = stmt.run.bind(stmt)
+      stmt.run = ((...args: Parameters<typeof origRun>) => {
+        stmt.setReadBigInts(true)
+        try {
+          const res = origRun(...args)
+          return { ...res, changes: Number(res.changes) }
+        } finally {
+          stmt.setReadBigInts(false)
+        }
+      }) as typeof stmt.run
+      return stmt
+    }) as typeof this.db.prepare
     this.db.exec('PRAGMA journal_mode = WAL;')
     this.db.exec('PRAGMA synchronous = NORMAL;')
     this.db.exec('PRAGMA foreign_keys = ON;')
