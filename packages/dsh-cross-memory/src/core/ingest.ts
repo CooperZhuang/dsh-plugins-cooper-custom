@@ -60,6 +60,7 @@ export function resolveRelativeTimes(text: string, base: Date): string {
 import type { FactRow, MemoryDb, MemoryKind, RuleEnforcement } from './db.js'
 import { upsertCommitment } from './commitments.js'
 import { appendOp } from './oplog.js'
+import { retrieveFacts } from './retrieve.js'
 import { redactSecrets, tokenJaccard } from './tokenize.js'
 import { ulid } from './ulid.js'
 
@@ -167,23 +168,22 @@ export async function indexSessionLogFile(
   } catch {
     return { indexed: 0 }
   }
-  const existing = db.listWatermarks().find((w) => w.sessionId === filePath)
-  void existing
 
   const buffer = await readFile(filePath)
   const decoded = await decodeSessionLogAsync(buffer)
   const parsed: BackfillLog | undefined = parseSessionLog(decoded, filePath, infoMtime)
   if (parsed === undefined || parsed.messages.length === 0) return { indexed: 0 }
 
+  const lastMessageSeq = parsed.messages[parsed.messages.length - 1]?.seq ?? 0
   const wm = db.getWatermark(parsed.sessionId)
-  if (wm !== undefined && wm.lastIndexedSeq >= parsed.maxSeq && parsed.maxSeq > 0) {
+  if (wm !== undefined && wm.lastIndexedSeq >= lastMessageSeq && lastMessageSeq > 0) {
     return { sessionId: parsed.sessionId, indexed: 0 }
   }
 
   const scopeId = await resolveScopeId(parsed.cwd)
   const turns: TurnInput[] = parsed.messages
     .filter((m) => wm === undefined || m.seq > wm.lastIndexedSeq)
-    .map((m) => ({ seq: m.seq, role: m.role, text: m.text, ts: parsed.modifiedAt }))
+    .map((m) => ({ seq: m.seq, role: m.role, text: m.text, ts: m.ts ?? parsed.modifiedAt }))
   if (turns.length === 0) return { sessionId: parsed.sessionId, indexed: 0 }
 
   const res = indexTurns(db, parsed.sessionId, scopeId, turns, filePath, parsed.modifiedAt)
@@ -196,12 +196,19 @@ export function buildExtractionPrompt(
   knownEntities: readonly string[],
   recordScope: 'work' | 'both',
   openCommitments?: readonly { readonly id: string; readonly text: string }[],
+  existingRuleTitles?: readonly string[],
 ): string {
   const scopeNote = recordScope === 'work'
     ? 'Keep ONLY durable work/project/tooling/decision/pre-sales knowledge and explicit user preferences. Skip unrelated casual personal chatter unless the user explicitly asked to remember it.'
     : 'Keep durable work/project/tooling/decision facts AND meaningful user background/preferences/commitments.'
   const entitiesLine = knownEntities.length > 0
     ? `Known entities in this workspace (reuse exact names when updating an entity): ${knownEntities.slice(0, 60).join(', ')}`
+    : ''
+  const rulesBlock = existingRuleTitles !== undefined && existingRuleTitles.length > 0
+    ? [
+        'Existing active L1 rules (do NOT duplicate; emit a rule only if genuinely new or updating an existing policy):',
+        ...existingRuleTitles.slice(0, 50).map((t) => `- ${t}`),
+      ].join('\n')
     : ''
   const commitmentsBlock = openCommitments !== undefined && openCommitments.length > 0
     ? [
@@ -216,6 +223,7 @@ export function buildExtractionPrompt(
     'Extract durable long-term memories from the conversation slice below as strict JSON.',
     scopeNote,
     entitiesLine,
+    rulesBlock,
     commitmentsBlock,
     'Layers:',
     '- "fact": project architecture, tool quirk, bug root cause, decision + reason, server/port, config, or user fact.',
@@ -233,7 +241,8 @@ export function buildExtractionPrompt(
 
 /** Repair truncated JSON array inside `{"items":[...]}` when hitting max_tokens. */
 function salvageJsonItems(text: string): Record<string, unknown>[] {
-  const start = text.indexOf('[')
+  const keyMatch = /"(?:items|memories)"\s*:\s*\[/u.exec(text)
+  const start = keyMatch !== null ? keyMatch.index + keyMatch[0].length - 1 : text.indexOf('[')
   if (start < 0) return []
   const items: Record<string, unknown>[] = []
   let depth = 0
@@ -268,8 +277,14 @@ function salvageJsonItems(text: string): Record<string, unknown>[] {
   return items
 }
 
-/** Parse LLM extraction JSON into validated {@link ExtractedCandidate} records. */
-export function parseExtractionResponse(raw: string, baseDate = new Date(), maxItems = 12): ExtractedCandidate[] {
+export interface ParsedExtractionResponse {
+  readonly ok: boolean
+  readonly items: ExtractedCandidate[]
+  readonly closeCommitments: string[]
+}
+
+/** Parse LLM extraction JSON and report whether the reply was structurally valid. */
+export function parseExtractionResponseDetailed(raw: string, baseDate = new Date(), maxItems = 12): ParsedExtractionResponse {
   const stripped = raw
     .replace(/<think>[\s\S]*?<\/think>/giu, '')
     .replace(/```json\s*/giu, '')
@@ -277,13 +292,21 @@ export function parseExtractionResponse(raw: string, baseDate = new Date(), maxI
     .trim()
 
   let rawItems: Record<string, unknown>[] = []
+  let closeCommitments: string[] = []
+  let ok = false
   try {
     const firstBrace = stripped.indexOf('{')
     const lastBrace = stripped.lastIndexOf('}')
     if (firstBrace >= 0 && lastBrace > firstBrace) {
-      const parsed = JSON.parse(stripped.slice(firstBrace, lastBrace + 1)) as { items?: unknown; memories?: unknown }
-      const list = Array.isArray(parsed.items) ? parsed.items : Array.isArray(parsed.memories) ? parsed.memories : []
-      rawItems = list.filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null)
+      const parsed = JSON.parse(stripped.slice(firstBrace, lastBrace + 1)) as { items?: unknown; memories?: unknown; closeCommitments?: unknown }
+      const list = Array.isArray(parsed.items) ? parsed.items : Array.isArray(parsed.memories) ? parsed.memories : undefined
+      if (list !== undefined) {
+        ok = true
+        rawItems = list.filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null)
+      }
+      if (Array.isArray(parsed.closeCommitments)) {
+        closeCommitments = [...new Set(parsed.closeCommitments.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim()))]
+      }
     }
   } catch {
     rawItems = salvageJsonItems(stripped)
@@ -311,20 +334,26 @@ export function parseExtractionResponse(raw: string, baseDate = new Date(), maxI
       ? dueParsed
       : undefined
     const sourceSeq = typeof item['sourceSeq'] === 'number' && Number.isFinite(item['sourceSeq']) ? Math.trunc(item['sourceSeq']) : undefined
-    const entity = typeof item['entity'] === 'string' && item['entity'].trim().length > 0 ? item['entity'].trim() : undefined
-    const aliases = Array.isArray(item['aliases']) ? item['aliases'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : undefined
+    const entity = typeof item['entity'] === 'string' && item['entity'].trim().length > 0 ? redactSecrets(item['entity'].trim()) : undefined
+    const aliases = Array.isArray(item['aliases'])
+      ? item['aliases'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => redactSecrets(x.trim())).filter(Boolean)
+      : undefined
     const rawRels = Array.isArray(item['relations']) ? item['relations'] : []
     const relations: ExtractedRelation[] = []
     for (const rel of rawRels) {
       if (relations.length >= 5) break
       if (typeof rel !== 'object' || rel === null) continue
       const r = rel as Record<string, unknown>
-      const target = typeof r['target'] === 'string' ? r['target'].trim() : ''
+      const target = typeof r['target'] === 'string' ? redactSecrets(r['target'].trim()) : ''
       const relation = typeof r['relation'] === 'string' ? r['relation'].trim().toLowerCase().slice(0, 32) : 'related'
       if (target.length > 0) relations.push({ target, relation: relation.length > 0 ? relation : 'related' })
     }
-    const keys = Array.isArray(item['keys']) ? item['keys'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : undefined
-    const tags = Array.isArray(item['tags']) ? item['tags'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : undefined
+    const keys = Array.isArray(item['keys'])
+      ? item['keys'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => redactSecrets(x.trim())).filter(Boolean)
+      : undefined
+    const tags = Array.isArray(item['tags'])
+      ? item['tags'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => redactSecrets(x.trim())).filter(Boolean)
+      : undefined
     const appliesTo = typeof item['appliesTo'] === 'string' && item['appliesTo'].trim().length > 0 ? redactSecrets(item['appliesTo'].trim()) : undefined
 
     out.push({
@@ -334,10 +363,10 @@ export function parseExtractionResponse(raw: string, baseDate = new Date(), maxI
       title: effectiveTitle,
       body,
       ...entity !== undefined ? { entity } : {},
-      ...aliases !== undefined ? { aliases } : {},
+      ...aliases !== undefined && aliases.length > 0 ? { aliases } : {},
       ...relations.length > 0 ? { relations } : {},
-      ...keys !== undefined ? { keys } : {},
-      ...tags !== undefined ? { tags } : {},
+      ...keys !== undefined && keys.length > 0 ? { keys } : {},
+      ...tags !== undefined && tags.length > 0 ? { tags } : {},
       ...appliesTo !== undefined ? { appliesTo } : {},
       ...item['enforcement'] === 'hard' || item['enforcement'] === 'soft' ? { enforcement: item['enforcement'] } : {},
       ...dueAt !== undefined ? { dueAt } : {},
@@ -345,7 +374,12 @@ export function parseExtractionResponse(raw: string, baseDate = new Date(), maxI
       ...item['durability'] === 'snapshot' ? { durability: 'snapshot' as const } : {},
     })
   }
-  return out
+  return { ok, items: out, closeCommitments }
+}
+
+/** Parse LLM extraction JSON into validated {@link ExtractedCandidate} records. */
+export function parseExtractionResponse(raw: string, baseDate = new Date(), maxItems = 12): ExtractedCandidate[] {
+  return parseExtractionResponseDetailed(raw, baseDate, maxItems).items
 }
 
 /** Extract `closeCommitments` IDs from an extraction JSON response safely. */
@@ -384,6 +418,7 @@ export async function reconcileCandidate(
   sourceTurnId?: string,
   llmReconciler?: EntityReconciler,
   now = Date.now(),
+  sourceTurnTs?: number,
 ): Promise<ReconcileOutcome> {
   if (candidate.layer === 'commitment') {
     const row = await upsertCommitment(db, memoriesDir, host, {
@@ -398,10 +433,27 @@ export async function reconcileCandidate(
 
   if (candidate.layer === 'rule') {
     const titleNorm = normalizeEntityName(candidate.title)
-    const existing = db.listRules([targetScopeId, 'global'], false).find(
-      (r) => normalizeEntityName(r.title) === titleNorm || tokenJaccard(`${r.title} ${r.body}`, `${candidate.title} ${candidate.body}`) >= 0.8,
-    )
+    const activeRules = db.listRules([targetScopeId, 'global'], true)
+    let existing: ReturnType<typeof db.listRules>[number] | undefined
+    let bestScore = 0
+    for (const r of activeRules) {
+      const rNorm = normalizeEntityName(r.title)
+      if (rNorm === titleNorm) {
+        existing = r
+        break
+      }
+      const contained = titleNorm.length >= 8 && rNorm.length >= 8 && (rNorm.includes(titleNorm) || titleNorm.includes(rNorm))
+      const sim = tokenJaccard(`${r.title} ${r.body}`, `${candidate.title} ${candidate.body}`)
+      const score = contained ? Math.max(sim, 0.75) : sim
+      if (score >= 0.48 && score > bestScore) {
+        bestScore = score
+        existing = r
+      }
+    }
     if (existing !== undefined && existing.locked) {
+      return { layer: 'rule', action: 'noop', id: existing.id }
+    }
+    if (existing !== undefined && normalizeEntityName(existing.body) === normalizeEntityName(candidate.body) && normalizeEntityName(existing.title) === titleNorm) {
       return { layer: 'rule', action: 'noop', id: existing.id }
     }
     const id = existing?.id ?? ulid(now)
@@ -413,8 +465,8 @@ export async function reconcileCandidate(
       priority: existing?.priority ?? (candidate.enforcement === 'hard' ? 80 : 50),
       enforcement: candidate.enforcement ?? existing?.enforcement ?? 'soft',
       active: true,
-      source: 'extract',
-      locked: false,
+      source: existing?.source === 'user' ? 'user' : 'extract',
+      locked: existing?.locked ?? false,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     })
@@ -441,30 +493,50 @@ export async function reconcileCandidate(
     }, now, db)
   }
 
-  const scopedFacts = entityId !== undefined
-    ? db.listFacts({ scopeIds: [targetScopeId], entityId, includeHistory: false, includeArchived: false, limit: 20 })
-    : db.listFacts({ scopeIds: [targetScopeId], includeHistory: false, includeArchived: false, limit: 40 })
-
   const candidateText = `${candidate.title}\n${candidate.body}`
+  const poolMap = new Map<string, FactRow>()
+  if (entityId !== undefined) {
+    for (const f of db.listFacts({ scopeIds: [targetScopeId], entityId, includeHistory: false, includeArchived: false, limit: 20 })) {
+      poolMap.set(f.id, f)
+    }
+  }
+  const ftsHits = await retrieveFacts(db, candidateText, { scopeIds: [targetScopeId], includeHistory: false, includeArchived: false, limit: 20 })
+  for (const h of ftsHits) poolMap.set(h.fact.id, h.fact)
+  if (poolMap.size < 10) {
+    for (const f of db.listFacts({ scopeIds: [targetScopeId], includeHistory: false, includeArchived: false, limit: 20 })) {
+      poolMap.set(f.id, f)
+    }
+  }
+  const scopedFacts = [...poolMap.values()]
+
   const titleNorm = normalizeEntityName(candidate.title)
-  let decision: ReconcileDecision = { action: 'add' }
+  const bodyNorm = normalizeEntityName(candidate.body)
+  let bestNoop: { readonly fact: FactRow; readonly sim: number } | undefined
+  let bestSupersede: { readonly fact: FactRow; readonly sim: number } | undefined
   const ambiguous: FactRow[] = []
 
   for (const existing of scopedFacts) {
     const exTitleNorm = normalizeEntityName(existing.title)
     const sim = tokenJaccard(`${existing.title}\n${existing.body}`, candidateText)
-    if (sim >= 0.85 || (exTitleNorm === titleNorm && normalizeEntityName(existing.body) === normalizeEntityName(candidate.body))) {
-      decision = { action: 'noop', targetId: existing.id }
-      break
+    if (sim >= 0.85 || (exTitleNorm === titleNorm && normalizeEntityName(existing.body) === bodyNorm)) {
+      if (bestNoop === undefined || sim > bestNoop.sim) bestNoop = { fact: existing, sim }
+      continue
     }
     if (exTitleNorm === titleNorm || sim >= 0.55) {
-      decision = { action: 'supersede', targetId: existing.id }
-      break
+      const rank = exTitleNorm === titleNorm ? Math.max(sim, 0.75) : sim
+      if (bestSupersede === undefined || rank > bestSupersede.sim) bestSupersede = { fact: existing, sim: rank }
+      continue
     }
     if (sim >= 0.25 || (entityId !== undefined && existing.entityId === entityId)) {
       ambiguous.push(existing)
     }
   }
+
+  let decision: ReconcileDecision = bestNoop !== undefined
+    ? { action: 'noop', targetId: bestNoop.fact.id }
+    : bestSupersede !== undefined
+      ? { action: 'supersede', targetId: bestSupersede.fact.id }
+      : { action: 'add' }
 
   if (decision.action === 'add' && ambiguous.length > 0 && llmReconciler !== undefined) {
     try {
@@ -478,6 +550,16 @@ export async function reconcileCandidate(
     return { layer: 'fact', action: 'noop', id: decision.targetId }
   }
 
+  const supersededPrev = decision.action === 'supersede' ? poolMap.get(decision.targetId) : undefined
+  const mergedKeys = supersededPrev !== undefined
+    ? [...new Set([...supersededPrev.keys, ...(candidate.keys ?? [])])]
+    : (candidate.keys ?? [])
+  const mergedTags = supersededPrev !== undefined
+    ? [...new Set([...supersededPrev.tags, ...(candidate.tags ?? [])])]
+    : (candidate.tags ?? [])
+  const mergedAppliesTo = (candidate.appliesTo ?? '').length > 0 ? candidate.appliesTo! : (supersededPrev?.appliesTo ?? '')
+  const validFrom = candidate.durability === 'snapshot' ? (sourceTurnTs ?? now) : (sourceTurnTs ?? now)
+
   const newId = ulid(now)
   const fact = db.transaction(() => {
     if (decision.action === 'supersede') {
@@ -486,18 +568,20 @@ export async function reconcileCandidate(
     return db.upsertFact({
       id: newId,
       scopeId: targetScopeId,
-      entityId,
+      entityId: entityId ?? supersededPrev?.entityId,
       kind: candidate.kind,
       title: candidate.title,
       body: candidate.body,
-      keys: candidate.keys ?? [],
-      tags: candidate.tags ?? [],
-      appliesTo: candidate.appliesTo ?? '',
+      keys: mergedKeys,
+      tags: mergedTags,
+      appliesTo: mergedAppliesTo,
       confidence: 0.85,
       source: 'extract',
       sourceSession,
       sourceTurnId,
-      validFrom: now,
+      validFrom,
+      pinned: supersededPrev?.pinned ?? false,
+      permanent: supersededPrev?.permanent ?? false,
       createdAt: now,
       updatedAt: now,
     })

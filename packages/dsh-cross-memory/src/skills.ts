@@ -174,11 +174,8 @@ function descriptionOf(text: string): string {
     if (line.slice(0, separator).trim().toLowerCase() !== 'description') continue
     const raw = line.slice(separator + 1).trim()
     if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
-      return raw.slice(1, -1)
-        .replace(/\\n/gu, '\n')
-        .replace(/\\t/gu, '\t')
-        .replace(/\\"/gu, '"')
-        .replace(/\\\\/gu, '\\')
+      return raw.slice(1, -1).replace(/\\([nt"\\])/gu, (_, ch: string) =>
+        ch === 'n' ? '\n' : ch === 't' ? '\t' : ch)
     }
     return raw
   }
@@ -224,7 +221,9 @@ export async function promote(memoriesDir: string, dshHome: string, name: string
     }
   }
   await mkdir(dirname(target), { recursive: true })
-  await writeFile(target, text, 'utf8')
+  const temp = `${target}.${process.pid}.${Date.now()}.tmp`
+  await writeFile(temp, text, 'utf8')
+  await rename(temp, target)
   return target
 }
 

@@ -145,7 +145,8 @@ test('Cordis apply() injects prompt-cache-stable <rules> append-only and support
   assert.equal(stepDecision.messages[0], existingMsg)
   assert.equal(stepDecision.messages.length, 2)
 
-  // Step 1 on a new session emits both <rules> and <recall>, and tool-loop steps with same user seq do not repeat recall
+  // Step 1 on a new session reads decision.messages pre-commit and emits both <rules> and <recall>; tool-loop steps with same message id do not repeat recall
+  const queryMsg = { id: 'user-msg-query', role: 'user' as const, content: [{ type: 'text' as const, text: 'Test Rule Fact Hello v1' }], source: { kind: 'user' as const } }
   const eventMap = new Map<number, unknown>([
     [1, { type: 'user/message', seq: 1, time: Date.now(), data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Test Rule Fact Hello v1' }] } }],
   ])
@@ -157,13 +158,13 @@ test('Cordis apply() injects prompt-cache-stable <rules> append-only and support
       eventAt: (seq: number) => eventMap.get(seq),
     },
   }
-  const s1 = await root.serial('agent/pre-step' as never, { agent: liveAgent } as never, async () => ({ kind: 'continue', messages: [existingMsg] })) as { messages: { content: { text: string }[] }[] }
+  const s1 = await root.serial('agent/pre-step' as never, { agent: liveAgent } as never, async () => ({ kind: 'continue', messages: [queryMsg] })) as { messages: { content: { text: string }[] }[] }
   assert.equal(s1.messages.length, 3, 'step 1 should emit both <rules> and <recall>')
   assert.match(s1.messages[1]?.content[0]?.text ?? '', /<rules>/u)
   assert.match(s1.messages[2]?.content[0]?.text ?? '', /Test Rule Fact/u)
 
-  // Subsequent tool-call step on same user seq=1 skips duplicate recall
-  const s2 = await root.serial('agent/pre-step' as never, { agent: liveAgent } as never, async () => ({ kind: 'continue', messages: [existingMsg] })) as { messages: unknown[] }
+  // Subsequent tool-call step on same user message skips duplicate recall
+  const s2 = await root.serial('agent/pre-step' as never, { agent: liveAgent } as never, async () => ({ kind: 'continue', messages: [queryMsg] })) as { messages: unknown[] }
   assert.equal(s2.messages.length, 1)
 
   await p.dispose?.()

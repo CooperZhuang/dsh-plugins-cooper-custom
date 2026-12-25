@@ -183,14 +183,15 @@ export function peakDelayMs(spec: string, now = new Date()): number {
   const current = covering(windows, now)
   if (current.length === 0) return 0
   const minutes = minuteOf(now)
-  let soonest = Number.POSITIVE_INFINITY
+  let latest = 0
   for (const window of current) {
     // Minutes from `now` to this window's end, crossing midnight when needed.
     const remaining = window.to > minutes ? window.to - minutes : 1440 - minutes + window.to
-    soonest = Math.min(soonest, remaining)
+    latest = Math.max(latest, remaining)
   }
-  if (!Number.isFinite(soonest)) return 0
-  return soonest * 60_000 + 1_000
+  if (latest <= 0) return 0
+  const subMinuteMs = now.getSeconds() * 1_000 + now.getMilliseconds()
+  return Math.max(1_000, latest * 60_000 - subMinuteMs + 1_000)
 }
 
 /**

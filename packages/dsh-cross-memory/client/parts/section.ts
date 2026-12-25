@@ -165,7 +165,11 @@ function createMemoriesSection(React, Card) {
 
     const loadOverview = React.useCallback(async () => {
       if (!api) return
-      try { setOverview(await api.overview()) } catch (e) { setError(errorText(e)) }
+      try {
+        const next = await api.overview()
+        setOverview(next)
+        setProject((prev) => (prev === '' && Array.isArray(next?.projects) && next.projects.length > 0 ? next.projects[0].slug : prev))
+      } catch (e) { setError(errorText(e)) }
     }, [api])
 
     const loadEntries = React.useCallback(async () => {
@@ -281,8 +285,9 @@ function createMemoriesSection(React, Card) {
       staged.length > 0 ? h('section', { key: 'drafts', className: 'dshm-card' }, staged.map((d) =>
         h('div', { key: d.name, className: 'dshm-entry-head' }, [
           h('span', { key: 'n', className: 'dshm-entry-title' }, d.name),
-          h('button', { key: 'p', type: 'button', className: 'dshm-btn dshm-btn-primary', onClick: () => api.promoteSkill({ name: d.name }).then(loadOverview) }, copy.promote),
-          h('button', { key: 'x', type: 'button', className: 'dshm-btn', onClick: () => api.discardSkill({ name: d.name }).then(loadOverview) }, copy.discard),
+          d.promoted === true ? h('span', { key: 'badge', className: 'dshm-badge dshm-badge-global' }, copy.promoted) : null,
+          h('button', { key: 'p', type: 'button', className: 'dshm-btn dshm-btn-primary', disabled: d.promoted === true, onClick: () => api.promoteSkill({ name: d.name }).then(loadOverview).catch((e) => setError(errorText(e))) }, copy.promote),
+          h('button', { key: 'x', type: 'button', className: 'dshm-btn', onClick: () => api.discardSkill({ name: d.name }).then(loadOverview).catch((e) => setError(errorText(e))) }, copy.discard),
         ]))) : null,
     ])
 
@@ -295,7 +300,11 @@ function createMemoriesSection(React, Card) {
         ]),
         h('button', {
           key: 'psave', type: 'button', className: 'dshm-btn dshm-btn-primary', disabled: !api,
-          onClick: async () => { await api.savePersona({ text: personaDraft, locked: personaLocked }); setNotice(copy.personaSaved) },
+          onClick: async () => {
+            if (!api) return
+            try { await api.savePersona({ text: personaDraft, locked: personaLocked }); setNotice(copy.personaSaved); setError(null) }
+            catch (e) { setError(errorText(e)) }
+          },
         }, copy.personaSave),
       ]),
       h('form', {
@@ -303,9 +312,11 @@ function createMemoriesSection(React, Card) {
         onSubmit: async (e) => {
           e.preventDefault()
           if (!api || !ruleDraft.title.trim() || !ruleDraft.body.trim()) return
-          await api.saveRule(ruleDraft)
-          setRuleDraft({ title: '', body: '', enforcement: ruleDraft.enforcement })
-          await loadRulesAndPersona()
+          try {
+            await api.saveRule(ruleDraft)
+            setRuleDraft({ title: '', body: '', enforcement: ruleDraft.enforcement })
+            await loadRulesAndPersona()
+          } catch (e2) { setError(errorText(e2)) }
         },
       }, [
         h('div', { key: 'rr', className: 'dshm-form-row' }, [
@@ -328,7 +339,7 @@ function createMemoriesSection(React, Card) {
           ]),
           h('p', { key: 'b', className: 'dshm-body' }, r.body),
           h('div', { key: 'a', className: 'dshm-actions' }, [
-            h('button', { key: 'd', type: 'button', className: 'dshm-btn', onClick: () => api.removeRule({ id: r.id }).then(loadRulesAndPersona) }, copy.forget),
+            h('button', { key: 'd', type: 'button', className: 'dshm-btn', onClick: () => api.removeRule({ id: r.id }).then(loadRulesAndPersona).catch((e) => setError(errorText(e))) }, copy.forget),
           ]),
         ]))),
     ])
@@ -343,8 +354,8 @@ function createMemoriesSection(React, Card) {
               h('span', { key: 's', className: `dshm-badge${c.status === 'open' ? ' dshm-badge-global' : ''}` }, c.status),
             ]),
             h('div', { key: 'a', className: 'dshm-actions' }, [
-              c.status !== 'done' ? h('button', { key: 'done', type: 'button', className: 'dshm-btn dshm-btn-primary', onClick: () => api.setCommitmentStatus({ id: c.id, status: 'done' }).then(loadCommitments) }, copy.done) : null,
-              c.status !== 'dropped' ? h('button', { key: 'drop', type: 'button', className: 'dshm-btn', onClick: () => api.setCommitmentStatus({ id: c.id, status: 'dropped' }).then(loadCommitments) }, copy.drop) : null,
+              c.status !== 'done' ? h('button', { key: 'done', type: 'button', className: 'dshm-btn dshm-btn-primary', onClick: () => api.setCommitmentStatus({ id: c.id, status: 'done' }).then(loadCommitments).catch((e) => setError(errorText(e))) }, copy.done) : null,
+              c.status !== 'dropped' ? h('button', { key: 'drop', type: 'button', className: 'dshm-btn', onClick: () => api.setCommitmentStatus({ id: c.id, status: 'dropped' }).then(loadCommitments).catch((e) => setError(errorText(e))) }, copy.drop) : null,
             ]),
           ]))),
     ])

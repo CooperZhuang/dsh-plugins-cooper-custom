@@ -16,7 +16,7 @@
  */
 import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { resolve } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
@@ -24,6 +24,24 @@ import type { MemoriesRuntime } from './index.js'
 import type { CommitmentStatus, FactRow } from './core/db.js'
 import { renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
 import { redactSecrets } from './core/tokenize.js'
+import { isWithin } from './workspace.js'
+
+function formatLocalDate(ts: number): string {
+  const d = new Date(ts)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function parseTimestamp(raw: string, fieldName: string): number {
+  const trimmed = raw.trim()
+  const ms = /^-?\d+(\.\d+)?$/u.test(trimmed) ? Number(trimmed) : Date.parse(trimmed)
+  if (!Number.isFinite(ms)) {
+    throw new Error(`dsh-cross-memory: ${fieldName} must be an ISO date or epoch ms`)
+  }
+  return ms
+}
 
 const SCOPES = ['global', 'project'] as const
 const KINDS = ['fact', 'preference', 'knowledge', 'failure', 'procedure'] as const
@@ -110,6 +128,7 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
       status: { type: 'string', enum: ['open', 'waiting', 'done', 'dropped'], description: 'commitment status.' },
       dueAt: { type: 'string', description: 'ISO date or epoch ms for commitment deadline.' },
       includeHistory: { type: 'boolean', description: 'search: include superseded historical facts.' },
+      forget: { type: 'boolean', description: 'rule: set true with id to delete a rule.' },
       query: { type: 'string', description: 'search/timeline/episodes query.' },
       id: { type: 'string', description: 'Target record id.' },
       evidenceSession: { type: 'string', description: 'Session id for L3 evidence lookup.' },
@@ -143,10 +162,7 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
           const body = args.body?.trim()
           if (!title) throw new Error('dsh-cross-memory: write requires non-empty title')
           if (!body) throw new Error('dsh-cross-memory: write requires non-empty body')
-          const asOf = args.asOf === undefined ? undefined : Date.parse(args.asOf)
-          if (args.asOf !== undefined && !Number.isFinite(asOf)) {
-            throw new Error('dsh-cross-memory: asOf must be an ISO date or epoch ms')
-          }
+          const asOf = args.asOf === undefined ? undefined : parseTimestamp(args.asOf, 'asOf')
           const res = await runtime.engine.writeFact({
             scope: args.scope,
             title,
@@ -195,8 +211,9 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
               results: [],
             }
           }
+          const safeQuery = redactSecrets(query)
           for (const hit of hits) {
-            runtime.engine.recordFeedback('fact', hit.fact.id, 'used', session.id, query)
+            runtime.engine.recordFeedback('fact', hit.fact.id, 'used', session.id, safeQuery)
           }
           return {
             ok: true,
@@ -232,11 +249,13 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
           const targetId = args.id?.trim()
           let targetSession = args.evidenceSession?.trim()
           const lines: string[] = []
+          let targetFact: FactRow | undefined
           if (targetId) {
             const fact = runtime.engine.readFact(targetId)
             if (fact === undefined) {
               return { ok: false, action: args.action, message: `No memory with id ${JSON.stringify(targetId)}.`, results: [] }
             }
+            targetFact = fact
             lines.push(`Fact ${JSON.stringify(fact.title)} (id=${fact.id}):`)
             if (fact.sourceTurnId !== undefined) {
               const turn = runtime.engine.db.getTurn(fact.sourceTurnId)
@@ -250,17 +269,31 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
             if (!targetSession && fact.sourceSession.length > 0) targetSession = fact.sourceSession
           }
           if (!targetSession) throw new Error('dsh-cross-memory: evidence requires id or evidenceSession')
+          if (!/^[A-Za-z0-9._-]+$/u.test(targetSession)) {
+            throw new Error('dsh-cross-memory: invalid evidenceSession id')
+          }
 
           const turns = runtime.engine.db.listSessionTurns(targetSession)
           if (turns.length > 0) {
-            const slice = turns.slice(0, 12).map((t) => `[seq=${t.seq}] ${t.role.toUpperCase()}: ${t.text}`)
-            return { ok: true, action: args.action, message: [`Session ${targetSession}:`, ...slice].join('\n'), results: [] }
+            const slice = turns.slice(-12).map((t) => `[seq=${t.seq}] ${t.role.toUpperCase()}: ${t.text}`)
+            return {
+              ok: true,
+              action: args.action,
+              message: [...lines, `Session ${targetSession}:`, ...slice].join('\n'),
+              results: targetFact ? [toResult(targetFact)] : [],
+            }
           }
-          const legacyNotePath = join(runtime.engine.memoriesDir, 'sessions', `${targetSession}.md`)
-          if (existsSync(legacyNotePath)) {
+          const sessionsDir = resolve(runtime.engine.memoriesDir, 'sessions')
+          const legacyNotePath = resolve(sessionsDir, `${targetSession}.md`)
+          if (isWithin(sessionsDir, legacyNotePath) && existsSync(legacyNotePath)) {
             const raw = await readFile(legacyNotePath, 'utf8')
             const body = raw.replace(/^---[\s\S]*?---\s*/u, '').trim()
-            return { ok: true, action: args.action, message: `Session ${targetSession}\n\n${body}`, results: [] }
+            return {
+              ok: true,
+              action: args.action,
+              message: [...lines, `Session ${targetSession}\n\n${body}`].join('\n'),
+              results: targetFact ? [toResult(targetFact)] : [],
+            }
           }
           return {
             ok: true,
@@ -278,8 +311,8 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
             return { ok: true, action: args.action, message: `No timeline records found for ${JSON.stringify(target)}.`, results: [] }
           }
           const formatted = chain.map((f) => {
-            const from = new Date(f.validFrom).toISOString().slice(0, 10)
-            const to = f.validTo !== undefined ? new Date(f.validTo).toISOString().slice(0, 10) : 'present'
+            const from = formatLocalDate(f.validFrom)
+            const to = f.validTo !== undefined ? formatLocalDate(f.validTo) : 'present'
             return `- [${from} -> ${to}] ${f.title} (id=${f.id}): ${f.body}`
           })
           return {
@@ -301,14 +334,22 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
           if (episodes.length === 0) {
             return { ok: true, action: args.action, message: `No past conversation episodes matched ${JSON.stringify(query)}.`, results: [] }
           }
-          const msg = episodes.map((ep, i) => `(${i + 1}) session=${ep.sessionId} @seq ${ep.anchorSeq} (${new Date(ep.ts).toISOString().slice(0, 10)}):\n${ep.text}`).join('\n\n')
+          const msg = episodes.map((ep, i) => `(${i + 1}) session=${ep.sessionId} @seq ${ep.anchorSeq} (${formatLocalDate(ep.ts)}):\n${ep.text}`).join('\n\n')
           return { ok: true, action: args.action, message: msg, results: [] }
         }
 
         case 'rule': {
           if (args.id !== undefined && args.title === undefined && args.body === undefined) {
+            if (args.forget !== true) {
+              return {
+                ok: false,
+                action: args.action,
+                message: 'Pass forget=true with id to delete a rule, or provide both title and body to update it.',
+                results: [],
+              }
+            }
             const ok = await runtime.engine.deleteRule(args.id.trim())
-            runtime.notifyWrite()
+            if (ok) runtime.notifyWrite()
             return { ok, action: args.action, message: ok ? `Deleted rule ${args.id}.` : `Rule not found: ${args.id}`, results: [] }
           }
           if (args.title && args.body) {
@@ -329,22 +370,39 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
         }
 
         case 'commitment': {
-          if (args.id && args.status) {
-            const updated = await runtime.engine.transitionCommitment(args.id, args.status as CommitmentStatus)
+          const dueMs = args.dueAt !== undefined && args.dueAt.trim().length > 0
+            ? parseTimestamp(args.dueAt, 'dueAt')
+            : undefined
+          const rawId = args.id?.trim() ?? ''
+          const rawText = (args.body ?? args.title ?? '').trim()
+          if (rawId.length > 0 && (rawText.length > 0 || dueMs !== undefined)) {
+            const existing = runtime.engine.db.getCommitment(rawId)
+            if (existing === undefined) {
+              return { ok: false, action: args.action, message: `Commitment not found: ${args.id}`, results: [] }
+            }
+            const row = await runtime.engine.upsertCommitment({
+              ...existing,
+              text: rawText.length > 0 ? redactSecrets(rawText) : existing.text,
+              ...args.status ? { status: args.status as CommitmentStatus } : {},
+              ...dueMs !== undefined ? { dueAt: dueMs } : {},
+            })
+            runtime.notifyWrite()
+            return { ok: true, action: args.action, message: `Updated commitment ${row.id} (${row.status}).`, results: [] }
+          }
+          if (rawId.length > 0 && args.status) {
+            const updated = await runtime.engine.transitionCommitment(rawId, args.status as CommitmentStatus)
             if (updated === undefined) {
               return { ok: false, action: args.action, message: `Commitment not found: ${args.id}`, results: [] }
             }
             runtime.notifyWrite()
             return { ok: true, action: args.action, message: `Updated commitment ${updated.id} -> ${updated.status}.`, results: [] }
           }
-          const text = (args.body ?? args.title ?? '').trim()
-          if (text.length > 0) {
-            const dueMs = args.dueAt ? Date.parse(args.dueAt) : undefined
+          if (rawText.length > 0) {
             const row = await runtime.engine.upsertCommitment({
               scopeId: args.scope === 'project' ? scopeIdentity.scopeId : 'global',
-              text: redactSecrets(text),
+              text: redactSecrets(rawText),
               ...args.status ? { status: args.status as CommitmentStatus } : {},
-              ...dueMs !== undefined && Number.isFinite(dueMs) ? { dueAt: dueMs } : {},
+              ...dueMs !== undefined ? { dueAt: dueMs } : {},
               sourceSession: session.id,
             })
             runtime.notifyWrite()

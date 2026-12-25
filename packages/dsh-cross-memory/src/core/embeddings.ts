@@ -29,6 +29,7 @@ export interface DenseOptions {
   readonly model: string
   readonly timeoutMs?: number
   readonly retries?: number
+  readonly cooldownBucket?: 'query' | 'warm'
 }
 
 export interface VectorSearchHit {
@@ -172,12 +173,12 @@ export async function startLocalOllama(
 /** Call Ollama `/api/embed` and return unit-normalized Float32Arrays. Returns `[]` on error (with circuit-breaker cooldown). */
 export async function embedTexts(
   texts: readonly string[],
-  options: Pick<DenseOptions, 'url' | 'model' | 'timeoutMs' | 'retries'>,
+  options: Pick<DenseOptions, 'url' | 'model' | 'timeoutMs' | 'retries'> & { readonly cooldownBucket?: 'query' | 'warm' },
   signal?: AbortSignal,
 ): Promise<Float32Array[]> {
   if (texts.length === 0) return []
   const baseUrl = options.url.replace(/\/+$/u, '')
-  const key = `${baseUrl}|${options.model}`
+  const key = `${options.cooldownBucket ?? 'query'}|${baseUrl}|${options.model}`
   if (Date.now() < (denseCooldownUntil.get(key) ?? 0)) return []
 
   const endpoint = `${baseUrl}/api/embed`
@@ -200,8 +201,16 @@ export async function embedTexts(
         denseCooldownUntil.set(key, Date.now() + DENSE_COOLDOWN_MS)
         return []
       }
+      const vecs: Float32Array[] = []
+      for (const row of payload.embeddings) {
+        if (!Array.isArray(row) || row.length === 0 || !row.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+          denseCooldownUntil.set(key, Date.now() + DENSE_COOLDOWN_MS)
+          return []
+        }
+        vecs.push(normalizeVector(Float32Array.from(row)))
+      }
       denseCooldownUntil.delete(key)
-      return payload.embeddings.map((row) => normalizeVector(Float32Array.from(row as number[])))
+      return vecs
     } catch {
       if (attempt + 1 < maxAttempts) await new Promise((r) => setTimeout(r, 150))
     }
@@ -217,16 +226,16 @@ export function factEmbedText(fact: Pick<FactRow, 'title' | 'keys' | 'tags' | 'a
     .join('\n')
 }
 
-/** Per-DB in-memory vector cache invalidated cleanly by `db.revision`. */
+/** Per-DB in-memory vector cache invalidated cleanly by `db.cacheVersion()`. */
 interface CachedVectorIndex {
-  readonly revision: number
+  readonly version: string
   readonly model: string
   readonly rows: readonly { readonly targetId: string; readonly vec: Float32Array }[]
 }
 
 const vectorCache = new WeakMap<MemoryDb, CachedVectorIndex>()
 
-/** Scan cached vectors in `memory.db` and return top-K matches by cosine similarity. */
+/** Scan cached vectors in `memory.db` and return top-K matches by dot product (unit-normalized). */
 export function vectorSearch(
   db: MemoryDb,
   targetType: 'fact' | 'rule' | 'turn',
@@ -235,25 +244,30 @@ export function vectorSearch(
   allowedIds?: ReadonlySet<string>,
   limit = 40,
 ): VectorSearchHit[] {
+  const normalizedQuery = normalizeVector(queryVec)
   let rows: readonly { readonly targetId: string; readonly vec: Float32Array }[]
   if (targetType === 'fact') {
+    const version = db.cacheVersion()
     const cached = vectorCache.get(db)
-    if (cached !== undefined && cached.revision === db.revision && cached.model === model) {
+    if (cached !== undefined && cached.version === version && cached.model === model) {
       rows = cached.rows
     } else {
-      const loaded = db.listVectors('fact', model).map((r) => ({ targetId: r.targetId, vec: r.vec }))
-      vectorCache.set(db, { revision: db.revision, model, rows: loaded })
+      const loaded = db.listVectors('fact', model).map((r) => ({ targetId: r.targetId, vec: normalizeVector(r.vec) }))
+      vectorCache.set(db, { version, model, rows: loaded })
       rows = loaded
     }
   } else {
-    rows = db.listVectors(targetType, model)
+    rows = db.listVectors(targetType, model).map((r) => ({ targetId: r.targetId, vec: normalizeVector(r.vec) }))
   }
 
   const hits: VectorSearchHit[] = []
   for (const row of rows) {
     if (allowedIds !== undefined && !allowedIds.has(row.targetId)) continue
-    if (row.vec.length !== queryVec.length) continue
-    const similarity = cosineSimilarity(queryVec, row.vec)
+    if (row.vec.length !== normalizedQuery.length) continue
+    let similarity = 0
+    for (let i = 0; i < normalizedQuery.length; i += 1) {
+      similarity += normalizedQuery[i]! * row.vec[i]!
+    }
     if (similarity > 0) hits.push({ targetId: row.targetId, similarity })
   }
   hits.sort((a, b) => b.similarity - a.similarity)
@@ -268,6 +282,7 @@ export async function warmFactVectors(
   signal?: AbortSignal,
 ): Promise<{ readonly embedded: number; readonly skipped: number }> {
   if (!options.enabled) return { embedded: 0, skipped: 0 }
+  db.purgeDeadFactVectors(options.model)
   const existing = new Map(db.listVectors('fact', options.model).map((v) => [v.targetId, v.contentHash]))
   const facts = db.listFacts({ includeHistory: false, includeArchived: false, limit: 10_000 })
   const todo: { readonly fact: FactRow; readonly hash: string; readonly text: string }[] = []
@@ -286,7 +301,11 @@ export async function warmFactVectors(
   for (let offset = 0; offset < todo.length; offset += batchSize) {
     if (signal?.aborted) break
     const chunk = todo.slice(offset, offset + batchSize)
-    const vecs = await embedTexts(chunk.map((item) => item.text), { ...options, timeoutMs: Math.max(options.timeoutMs ?? 0, 15_000) }, signal)
+    const vecs = await embedTexts(
+      chunk.map((item) => item.text),
+      { ...options, cooldownBucket: 'warm', timeoutMs: Math.max(options.timeoutMs ?? 0, 15_000) },
+      signal,
+    )
     if (vecs.length !== chunk.length) break
     db.transaction(() => {
       for (let index = 0; index < chunk.length; index += 1) {

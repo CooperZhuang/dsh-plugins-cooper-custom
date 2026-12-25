@@ -327,6 +327,13 @@ CREATE TABLE IF NOT EXISTS sync_cursors (
   last_offset INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS tombstones (
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  deleted_at INTEGER NOT NULL,
+  PRIMARY KEY (target_type, target_id)
+);
 `
 
 /** Parse JSON array of strings safely. */
@@ -424,7 +431,7 @@ export class MemoryDb {
     if (options?.allowSchemaMigration !== false) {
       this.migrateFtsIfNeeded()
       this.migrateCommitmentsIfNeeded()
-      this.db.exec('PRAGMA user_version = 2;')
+      this.db.exec('PRAGMA user_version = 3;')
     }
   }
 
@@ -519,9 +526,21 @@ export class MemoryDb {
     }
   }
 
-  /** Monotonically increments on every mutation so readers can invalidate lightweight caches cleanly. */
+  /** Monotonically increments on content mutations so readers can invalidate lightweight caches cleanly. */
   get revision(): number {
     return this.revisionCounter
+  }
+
+  /** Cross-process cache version combining in-process content revision and SQLite `PRAGMA data_version`. */
+  cacheVersion(): string {
+    let dataVersion = 0
+    try {
+      const row = this.db.prepare('PRAGMA data_version;').get() as { data_version?: number } | undefined
+      dataVersion = Number(row?.data_version ?? 0)
+    } catch {
+      dataVersion = 0
+    }
+    return `${this.revisionCounter}:${dataVersion}`
   }
 
   close(): void {
@@ -536,7 +555,6 @@ export class MemoryDb {
     try {
       const result = fn()
       this.db.exec('COMMIT')
-      this.revisionCounter += 1
       return result
     } catch (error) {
       try {
@@ -560,6 +578,12 @@ export class MemoryDb {
   getMeta(key: string): string | undefined {
     const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: string } | undefined
     return row?.value
+  }
+
+  getMetaWithTs(key: string): { readonly value: string; readonly updatedAt: number } | undefined {
+    const row = this.db.prepare('SELECT value, updated_at FROM meta WHERE key = ?').get(key) as { value?: string; updated_at?: number } | undefined
+    if (row?.value === undefined) return undefined
+    return { value: row.value, updatedAt: Number(row.updated_at ?? 0) }
   }
 
   setMeta(key: string, value: string, now = Date.now()): void {
@@ -658,6 +682,9 @@ export class MemoryDb {
       const originHit = projects.find((s) => {
         const existingNorm = s.canonicalOrigin.length > 0 ? (normalizeGitUrl(s.canonicalOrigin) ?? s.canonicalOrigin.trim()) : ''
         return existingNorm === normOrigin
+      }) ?? projects.find((s) => {
+        const existingNorm = s.canonicalOrigin.length > 0 ? (normalizeGitUrl(s.canonicalOrigin) ?? s.canonicalOrigin.trim()) : ''
+        return existingNorm.length > 0 && existingNorm.toLowerCase() === normOrigin.toLowerCase()
       })
       if (originHit !== undefined) return originHit
     }
@@ -762,12 +789,42 @@ export class MemoryDb {
   }
 
   deleteRule(id: string): boolean {
-    const result = this.db.prepare('DELETE FROM rules WHERE id = ?').run(id)
-    if (result.changes > 0) this.revisionCounter += 1
-    return Number(result.changes) > 0
+    return this.transaction(() => {
+      const result = this.db.prepare('DELETE FROM rules WHERE id = ?').run(id)
+      if (Number(result.changes) > 0) {
+        this.db.prepare("DELETE FROM vectors WHERE target_type = 'rule' AND target_id = ?").run(id)
+        this.db.prepare("DELETE FROM feedback WHERE target_type = 'rule' AND target_id = ?").run(id)
+        this.revisionCounter += 1
+        return true
+      }
+      return false
+    })
   }
 
   /* ----------------------------------------------------------- L2 Entities --- */
+
+  getEntityById(id: string): EntityRow | undefined {
+    const row = this.db.prepare('SELECT * FROM entities WHERE id = ?').get(id) as Record<string, unknown> | undefined
+    if (row === undefined) return undefined
+    return {
+      id: String(row['id']),
+      scopeId: String(row['scope_id']),
+      name: String(row['name']),
+      nameNorm: String(row['name_norm']),
+      kind: String(row['kind'] ?? 'concept'),
+      summary: String(row['summary'] ?? ''),
+      createdAt: Number(row['created_at'] ?? 0),
+      updatedAt: Number(row['updated_at'] ?? 0),
+    }
+  }
+
+  hasEntity(id: string): boolean {
+    return this.db.prepare('SELECT 1 FROM entities WHERE id = ?').get(id) !== undefined
+  }
+
+  hasFact(id: string): boolean {
+    return this.db.prepare('SELECT 1 FROM facts WHERE id = ?').get(id) !== undefined
+  }
 
   ensureEntity(input: {
     readonly id?: string
@@ -781,14 +838,18 @@ export class MemoryDb {
     const now = input.now ?? Date.now()
     const name = input.name.trim()
     const nameNorm = normalizeEntityName(name)
-    const existing = this.db.prepare('SELECT * FROM entities WHERE scope_id = ? AND name_norm = ?').get(input.scopeId, nameNorm) as Record<string, unknown> | undefined
+    const byId = input.id !== undefined ? this.db.prepare('SELECT * FROM entities WHERE id = ?').get(input.id) as Record<string, unknown> | undefined : undefined
+    const byName = byId === undefined
+      ? this.db.prepare('SELECT * FROM entities WHERE scope_id = ? AND name_norm = ?').get(input.scopeId, nameNorm) as Record<string, unknown> | undefined
+      : undefined
+    const existing = byId ?? byName
     const entityId = existing !== undefined ? String(existing['id']) : (input.id ?? ulid(now))
     if (existing === undefined) {
       this.db.prepare(`
         INSERT INTO entities(id, scope_id, name, name_norm, kind, summary, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(entityId, input.scopeId, name, nameNorm, input.kind ?? 'concept', input.summary ?? '', now, now)
-    } else if ((input.summary ?? '').length > 0) {
+    } else if ((input.summary ?? '').length > 0 && now >= Number(existing['updated_at'] ?? 0)) {
       this.db.prepare('UPDATE entities SET summary = ?, updated_at = ? WHERE id = ?').run(input.summary!, now, entityId)
     }
     const aliasStmt = this.db.prepare(`
@@ -956,6 +1017,7 @@ export class MemoryDb {
         input.lastUsedAt ?? 0,
       )
       this.syncFactFts(id, input.title, keys, tags, appliesTo, input.body)
+      this.revisionCounter += 1
       return this.getFact(id)!
     })
   }
@@ -990,12 +1052,16 @@ export class MemoryDb {
       UPDATE facts SET valid_to = COALESCE(valid_to, ?), superseded_by = ?, updated_at = ?
       WHERE id = ?
     `).run(at, newFactId, at, oldFactId)
+    this.db.prepare("DELETE FROM vectors WHERE target_type = 'fact' AND target_id = ?").run(oldFactId)
     this.revisionCounter += 1
   }
 
   archiveFact(factId: string, archived = true, at = Date.now()): boolean {
     const res = this.db.prepare('UPDATE facts SET archived = ?, updated_at = ? WHERE id = ?').run(archived ? 1 : 0, at, factId)
-    if (res.changes > 0) this.revisionCounter += 1
+    if (Number(res.changes) > 0) {
+      if (archived) this.db.prepare("DELETE FROM vectors WHERE target_type = 'fact' AND target_id = ?").run(factId)
+      this.revisionCounter += 1
+    }
     return Number(res.changes) > 0
   }
 
@@ -1015,9 +1081,42 @@ export class MemoryDb {
       }
       this.db.prepare('DELETE FROM facts_fts WHERE rowid = ?').run(resolvedRowid!)
       this.db.prepare("DELETE FROM vectors WHERE target_type = 'fact' AND target_id = ?").run(resolvedId)
+      this.db.prepare("DELETE FROM feedback WHERE target_type = 'fact' AND target_id = ?").run(resolvedId)
       const res = this.db.prepare('DELETE FROM facts WHERE id = ?').run(resolvedId)
-      return Number(res.changes) > 0
+      if (Number(res.changes) > 0) {
+        this.revisionCounter += 1
+        return true
+      }
+      return false
     })
+  }
+
+  countFactsByScope(): Map<string, number> {
+    const rows = this.db.prepare('SELECT scope_id, COUNT(*) AS c FROM facts WHERE valid_to IS NULL AND archived = 0 GROUP BY scope_id').all() as { scope_id: string; c: number }[]
+    return new Map(rows.map((r) => [r.scope_id, Number(r.c ?? 0)]))
+  }
+
+  listActiveFactIds(options?: {
+    readonly scopeIds?: readonly string[]
+    readonly includeHistory?: boolean
+    readonly includeArchived?: boolean
+    readonly kind?: MemoryKind
+  }): Set<string> {
+    const clauses: string[] = []
+    const params: SQLInputValue[] = []
+    if (options?.includeHistory !== true) clauses.push('valid_to IS NULL')
+    if (options?.includeArchived !== true) clauses.push('archived = 0')
+    if (options?.scopeIds !== undefined && options.scopeIds.length > 0) {
+      clauses.push(`scope_id IN (${options.scopeIds.map(() => '?').join(',')})`)
+      params.push(...options.scopeIds)
+    }
+    if (options?.kind !== undefined) {
+      clauses.push('kind = ?')
+      params.push(options.kind)
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    const rows = this.db.prepare(`SELECT id FROM facts ${where}`).all(...params) as { id: string }[]
+    return new Set(rows.map((r) => r.id))
   }
 
   listFacts(options?: {
@@ -1104,6 +1203,21 @@ export class MemoryDb {
       SELECT DISTINCT from_entity_id AS eid FROM edges WHERE valid_to IS NULL AND to_entity_id IN (${placeholders})
     `).all(...entityIds, ...entityIds) as { eid: string }[]
     return rows.map((r) => r.eid)
+  }
+
+  getEdge(id: string): EdgeRow | undefined {
+    const row = this.db.prepare('SELECT * FROM edges WHERE id = ?').get(id) as Record<string, unknown> | undefined
+    if (row === undefined) return undefined
+    return {
+      id: String(row['id']),
+      fromEntityId: String(row['from_entity_id']),
+      relation: String(row['relation']),
+      toEntityId: String(row['to_entity_id']),
+      factId: typeof row['fact_id'] === 'string' && row['fact_id'].length > 0 ? row['fact_id'] : undefined,
+      validFrom: Number(row['valid_from'] ?? 0),
+      validTo: typeof row['valid_to'] === 'number' ? row['valid_to'] : undefined,
+      createdAt: Number(row['created_at'] ?? 0),
+    }
   }
 
   listAllEdges(): EdgeRow[] {
@@ -1222,6 +1336,33 @@ export class MemoryDb {
     }))
   }
 
+  countMissingFactVectors(model: string): number {
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS c
+      FROM facts f
+      LEFT JOIN vectors v ON v.target_type = 'fact' AND v.target_id = f.id AND v.model = ?
+      WHERE f.valid_to IS NULL AND f.archived = 0 AND v.target_id IS NULL
+    `).get(model) as { c?: number } | undefined
+    return Number(row?.c ?? 0)
+  }
+
+  purgeDeadFactVectors(activeModel?: string): number {
+    return this.transaction(() => {
+      const deadRes = this.db.prepare(`
+        DELETE FROM vectors
+        WHERE target_type = 'fact'
+          AND target_id NOT IN (SELECT id FROM facts WHERE valid_to IS NULL AND archived = 0)
+      `).run()
+      let total = Number(deadRes.changes ?? 0)
+      if (activeModel !== undefined && activeModel.length > 0) {
+        const staleModelRes = this.db.prepare("DELETE FROM vectors WHERE target_type = 'fact' AND model != ?").run(activeModel)
+        total += Number(staleModelRes.changes ?? 0)
+      }
+      if (total > 0) this.revisionCounter += 1
+      return total
+    })
+  }
+
   /* ---------------------------------------------------------- L4 Commitments --- */
 
   upsertCommitment(input: {
@@ -1336,7 +1477,6 @@ export class MemoryDb {
         this.db.prepare('UPDATE rules SET uses = uses + 1, last_used_at = ? WHERE id = ?').run(now, targetId)
       }
     }
-    this.revisionCounter += 1
   }
 
   getWatermark(sessionId: string): WatermarkRow | undefined {
@@ -1379,7 +1519,56 @@ export class MemoryDb {
       patch.scopeId ?? existing?.scopeId ?? 'global',
       now,
     )
+  }
+
+  listBacklogWatermarks(options: { readonly minIdleMs: number; readonly maxAgeMs: number; readonly now?: number; readonly limit?: number }): WatermarkRow[] {
+    const now = options.now ?? Date.now()
+    const maxActivityAt = now - Math.max(0, options.minIdleMs)
+    const minActivityAt = options.maxAgeMs > 0 ? now - options.maxAgeMs : 0
+    const limit = Math.max(1, Math.trunc(options.limit ?? 32))
+    const rows = this.db.prepare(`
+      SELECT * FROM session_watermarks
+      WHERE session_id LIKE 'session-%'
+        AND last_indexed_seq > last_extracted_seq
+        AND CAST(last_activity_at AS REAL) > 0
+        AND CAST(last_activity_at AS REAL) <= ?
+        AND (? <= 0 OR CAST(last_activity_at AS REAL) >= ?)
+      ORDER BY CAST(last_activity_at AS REAL) DESC
+      LIMIT ?
+    `).all(maxActivityAt, minActivityAt, minActivityAt, limit) as Record<string, unknown>[]
+    return rows.map((row) => ({
+      sessionId: String(row['session_id']),
+      lastIndexedSeq: Number(row['last_indexed_seq'] ?? 0),
+      lastExtractedSeq: Number(row['last_extracted_seq'] ?? 0),
+      lastActivityAt: Number(row['last_activity_at'] ?? 0),
+      scopeId: String(row['scope_id'] ?? 'global'),
+      updatedAt: Number(row['updated_at'] ?? 0),
+    }))
+  }
+
+  getSyncCursor(hostFile: string): number {
+    const row = this.db.prepare('SELECT last_offset FROM sync_cursors WHERE host_file = ?').get(hostFile) as { last_offset?: number } | undefined
+    return Number(row?.last_offset ?? 0)
+  }
+
+  setSyncCursor(hostFile: string, lastOffset: number, now = Date.now()): void {
+    this.db.prepare(`
+      INSERT INTO sync_cursors(host_file, last_offset, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(host_file) DO UPDATE SET last_offset = excluded.last_offset, updated_at = excluded.updated_at
+    `).run(hostFile, Math.max(0, Math.trunc(lastOffset)), now)
+  }
+
+  recordTombstone(targetType: 'fact' | 'rule', targetId: string, deletedAt = Date.now()): void {
+    this.db.prepare(`
+      INSERT INTO tombstones(target_type, target_id, deleted_at) VALUES (?, ?, ?)
+      ON CONFLICT(target_type, target_id) DO UPDATE SET deleted_at = MAX(tombstones.deleted_at, excluded.deleted_at)
+    `).run(targetType, targetId, deletedAt)
     this.revisionCounter += 1
+  }
+
+  getTombstone(targetType: 'fact' | 'rule', targetId: string): number | undefined {
+    const row = this.db.prepare('SELECT deleted_at FROM tombstones WHERE target_type = ? AND target_id = ?').get(targetType, targetId) as { deleted_at?: number } | undefined
+    return row?.deleted_at === undefined ? undefined : Number(row.deleted_at)
   }
 
   listWatermarks(): WatermarkRow[] {

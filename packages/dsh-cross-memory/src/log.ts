@@ -114,8 +114,12 @@ export function createFileSink(path: string, maxBytes = LOG_MAX_BYTES, onWriteEr
       try {
         const size = statSync(path, { throwIfNoEntry: false })?.size ?? 0
         if (size >= maxBytes) {
-          rmSync(`${path}.1`, { force: true })
-          renameSync(path, `${path}.1`)
+          try {
+            renameSync(path, `${path}.1`)
+          } catch {
+            rmSync(`${path}.1`, { force: true })
+            renameSync(path, `${path}.1`)
+          }
         }
         appendFileSync(path, `${line}\n`, 'utf8')
       } catch (error) {

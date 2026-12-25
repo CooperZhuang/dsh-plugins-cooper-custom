@@ -28,8 +28,30 @@ import { buildFtsQuery, queryTerms, tokenize } from './tokenize.js'
 const RRF_K = 40
 const DEFAULT_EVIDENCE_MAX_DF = 0.15
 
-const TEMPORAL_QUERY_PATTERN = /以前|之前|历史|演变|变化|最早|改过|什么时候改|曾经|原来|原先|当时|timeline|history|previously|used to|changed from/iu
-const BARE_ACK_PATTERN = /^(?:好|好的|好吧|行|行吧|嗯|嗯嗯|收到|明白|了解|可以|没问题|继续|继续吧|附件|看附件|ok|okay|yes|yep|sure|thanks|thx|go ahead|continue|done)[!！.。?？]*$/iu
+const TEMPORAL_QUERY_PATTERN = /以前|曾经|最早|什么时候改|改过|历史版本|演变|timeline|previously|used to|changed from/iu
+const BARE_ACK_PATTERN = /^(?:好|好的|好吧|行|行吧|嗯|嗯嗯|收到|明白|了解|可以|没问题|继续|继续吧|附件|看附件|谢谢|感谢|辛苦了|不用了|算了|等等|先这样|没了|你好|对的|是的|不是|不行|开始吧|动手吧|提交吧|确认|同意|知道了|ok|okay|yes|yep|sure|thanks|thank you|thx|got it|sounds good|lgtm|no|cancel|stop|hi|hello|proceed|do it|go ahead|continue|done|commit|push)[!！.。?？]*$/iu
+
+function formatLocalDate(ms: number): string {
+  const d = new Date(ms)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+function sliceUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  const target = Math.max(1, maxBytes - 3)
+  let out = ''
+  let used = 0
+  for (const ch of text) {
+    const cost = Buffer.byteLength(ch, 'utf8')
+    if (used + cost > target) break
+    out += ch
+    used += cost
+  }
+  return `${out}…`
+}
 
 export interface RetrieveOptions {
   readonly scopeIds?: readonly string[]
@@ -74,12 +96,12 @@ export function isTemporalQuery(query: string): boolean {
 /** Filter out trivial acknowledgements and ultra-short turns before auto-recall. */
 export function isSubstantiveTurn(text: string, minChars = 6): boolean {
   const trimmed = text.trim()
-  if (trimmed.length === 0) return false
+  if (trimmed.length === 0 || trimmed.startsWith('/')) return false
   if (BARE_ACK_PATTERN.test(trimmed)) return false
   const hasCjk = /[\p{Script=Han}]/u.test(trimmed)
   const effectiveMin = hasCjk ? Math.min(minChars, 4) : minChars
   if (trimmed.length < effectiveMin) return false
-  return queryTerms(trimmed, 4).length > 0
+  return queryTerms(trimmed, 4, false).length > 0
 }
 
 /** Build strong-field token set for one fact. */
@@ -90,7 +112,7 @@ function strongFieldTerms(fact: FactRow): Set<string> {
 
 /** Compute hub-discounted strong-field term matches and DF stats. */
 interface DfCache {
-  readonly revision: number
+  readonly version: string
   readonly docCount: number
   readonly df: ReadonlyMap<string, number>
   readonly allDf: ReadonlyMap<string, number>
@@ -100,8 +122,9 @@ interface DfCache {
 const dfCacheMap = new WeakMap<MemoryDb, DfCache>()
 
 function getScopeDf(db: MemoryDb): DfCache {
+  const version = db.cacheVersion()
   const cached = dfCacheMap.get(db)
-  if (cached !== undefined && cached.revision === db.revision) return cached
+  if (cached !== undefined && cached.version === version) return cached
   const rows = db.db.prepare('SELECT title, keys_json, tags_json, applies_to, body FROM facts WHERE valid_to IS NULL AND archived = 0').all() as {
     title: string
     keys_json: string
@@ -121,7 +144,7 @@ function getScopeDf(db: MemoryDb): DfCache {
   }
   const docCount = Math.max(1, rows.length)
   const built: DfCache = {
-    revision: db.revision,
+    version,
     docCount,
     df,
     allDf,
@@ -221,18 +244,22 @@ function runFtsSearch(
     params.push(...kinds)
   }
   params.push(limit)
-  const rows = db.db.prepare(`
-    SELECT f.*, bm25(facts_fts, 4.0, 3.0, 1.0) AS raw_bm25
-    FROM facts_fts
-    JOIN facts f ON f.rowid = facts_fts.rowid
-    WHERE ${clauses.join(' AND ')}
-    ORDER BY raw_bm25 ASC
-    LIMIT ?
-  `).all(...params) as (Record<string, unknown> & { raw_bm25: number })[]
-  return rows.map((row) => ({
-    fact: rowToFact(row),
-    bm25Score: Math.max(0, -Number(row.raw_bm25 ?? 0)),
-  }))
+  try {
+    const rows = db.db.prepare(`
+      SELECT f.*, bm25(facts_fts, 4.0, 3.0, 1.0) AS raw_bm25
+      FROM facts_fts
+      JOIN facts f ON f.rowid = facts_fts.rowid
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY raw_bm25 ASC
+      LIMIT ?
+    `).all(...params) as (Record<string, unknown> & { raw_bm25: number })[]
+    return rows.map((row) => ({
+      fact: rowToFact(row),
+      bm25Score: Math.max(0, -Number(row.raw_bm25 ?? 0)),
+    }))
+  } catch {
+    return []
+  }
 }
 
 /** Find matching entities via exact alias substring/token hits, plus 1-hop graph neighbors. */
@@ -265,11 +292,12 @@ export async function retrieveFacts(
 ): Promise<RetrievalHit[]> {
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 8), 1), 100)
   const poolLimit = Math.max(limit * 4, 40)
-  const includeHistory = options.includeHistory ?? isTemporalQuery(query)
-  const includeArchived = options.includeArchived ?? false
-  const evidenceMaxDf = options.evidenceMaxDf ?? DEFAULT_EVIDENCE_MAX_DF
   const now = options.now ?? Date.now()
   const trimmed = query.trim()
+  const timeRange = trimmed.length > 0 ? parseTimeRange(trimmed, now) : undefined
+  const includeHistory = options.includeHistory ?? (isTemporalQuery(query) || (timeRange !== undefined && timeRange.end <= now))
+  const includeArchived = options.includeArchived ?? false
+  const evidenceMaxDf = options.evidenceMaxDf ?? DEFAULT_EVIDENCE_MAX_DF
 
   // Empty query -> browse mode ordered cleanly by pinned/updatedAt
   if (trimmed.length === 0) {
@@ -304,7 +332,6 @@ export async function retrieveFacts(
   }
 
   const compiled = buildFtsQuery(trimmed)
-  const timeRange = parseTimeRange(trimmed, now)
   const dfInfo = getScopeDf(db)
 
   // Channel A: FTS5 prefilter -> exact Okapi BM25 ranking (k1=1.2, b=0.75 with title/keys 2x)
@@ -362,20 +389,21 @@ export async function retrieveFacts(
     queryVec = vecs[0]
   }
   if (queryVec !== undefined && options.dense !== undefined) {
-    const allowedFacts = db.listFacts({
+    const allowedIds = db.listActiveFactIds({
       ...options.scopeIds !== undefined ? { scopeIds: options.scopeIds } : {},
       includeHistory,
       includeArchived,
-      limit: 10_000,
+      ...options.kinds !== undefined && options.kinds.length === 1 ? { kind: options.kinds[0] } : {},
     })
-    const allowedMap = new Map<string, FactRow>()
-    for (const f of allowedFacts) {
-      if (options.kinds !== undefined && options.kinds.length > 0 && !options.kinds.includes(f.kind)) continue
-      allowedMap.set(f.id, f)
-      factCache.set(f.id, f)
-    }
-    const vecHits = vectorSearch(db, 'fact', queryVec, options.dense.model, new Set(allowedMap.keys()), poolLimit)
+    const vecHits = vectorSearch(db, 'fact', queryVec, options.dense.model, allowedIds, poolLimit)
     for (const vh of vecHits) {
+      let fact = factCache.get(vh.targetId)
+      if (fact === undefined) {
+        fact = db.getFact(vh.targetId)
+        if (fact === undefined) continue
+        if (options.kinds !== undefined && options.kinds.length > 0 && !options.kinds.includes(fact.kind)) continue
+        factCache.set(vh.targetId, fact)
+      }
       cosineById.set(vh.targetId, vh.similarity)
       denseRankIds.push(vh.targetId)
     }
@@ -479,13 +507,18 @@ export function retrieveEpisodes(
     readonly excludeSessionId?: string
     readonly limit?: number
     readonly maxChars?: number
+    readonly maxBytes?: number
+    readonly minMatchedTerms?: number
+    readonly minBm25?: number
   } = {},
 ): EpisodeExcerpt[] {
-  const compiled = buildFtsQuery(query, 12)
+  const compiled = buildFtsQuery(query, 12, false)
   const expr = compiled.ftsOr
-  if (expr === undefined) return []
+  if (expr === undefined || compiled.terms.length === 0) return []
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 4), 1), 12)
+  const maxBytes = options.maxBytes !== undefined ? Math.max(200, Math.trunc(options.maxBytes)) : undefined
   const maxChars = Math.max(200, Math.trunc(options.maxChars ?? 1600))
+  const requiredTerms = options.minMatchedTerms ?? (compiled.terms.length >= 2 ? 2 : 1)
 
   const clauses: string[] = ['turns_fts MATCH ?']
   const params: SQLInputValue[] = [expr]
@@ -497,28 +530,47 @@ export function retrieveEpisodes(
     clauses.push('t.session_id != ?')
     params.push(options.excludeSessionId)
   }
-  params.push(limit * 4)
+  params.push(limit * 6)
 
-  const anchors = db.db.prepare(`
-    SELECT t.*, bm25(turns_fts) AS raw_bm25
-    FROM turns_fts
-    JOIN turns t ON t.rowid = turns_fts.rowid
-    WHERE ${clauses.join(' AND ')}
-    ORDER BY raw_bm25 ASC
-    LIMIT ?
-  `).all(...params) as (Record<string, unknown> & { raw_bm25: number })[]
+  let anchors: (Record<string, unknown> & { raw_bm25: number })[]
+  try {
+    anchors = db.db.prepare(`
+      SELECT t.*, bm25(turns_fts) AS raw_bm25
+      FROM turns_fts
+      JOIN turns t ON t.rowid = turns_fts.rowid
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY raw_bm25 ASC
+      LIMIT ?
+    `).all(...params) as (Record<string, unknown> & { raw_bm25: number })[]
+  } catch {
+    return []
+  }
+
+  const totalTurns = Number((db.db.prepare('SELECT COUNT(*) AS c FROM turns').get() as { c?: number } | undefined)?.c ?? 0)
+  const minBm25 = options.minBm25 ?? (totalTurns >= 20 ? 3.0 : 0)
 
   const seenSessions = new Set<string>()
   const excerpts: EpisodeExcerpt[] = []
   for (const row of anchors) {
+    const score = Math.max(0, -Number(row.raw_bm25 ?? 0))
+    if (score < minBm25) continue
     const sessionId = String(row['session_id'])
     const seq = Number(row['seq'])
     if (seenSessions.has(`${sessionId}:${Math.floor(seq / 6)}`)) continue
-    seenSessions.add(`${sessionId}:${Math.floor(seq / 6)}`)
 
     const neighbors: TurnRow[] = db.listSessionTurns(sessionId, Math.max(0, seq - 1), seq + 1)
     let text = neighbors.map((t) => `${t.role === 'user' ? 'USER' : 'ASSISTANT'}: ${t.text}`).join('\n')
-    if (text.length > maxChars) {
+    const tokenSet = new Set(tokenize(text))
+    let matchedCount = 0
+    for (const term of compiled.terms) {
+      if (tokenSet.has(term)) matchedCount += 1
+    }
+    if (matchedCount < requiredTerms) continue
+
+    seenSessions.add(`${sessionId}:${Math.floor(seq / 6)}`)
+    if (maxBytes !== undefined) {
+      text = sliceUtf8Bytes(text, maxBytes)
+    } else if (text.length > maxChars) {
       text = `${text.slice(0, maxChars - 1)}…`
     }
     excerpts.push({
@@ -527,7 +579,7 @@ export function retrieveEpisodes(
       anchorSeq: seq,
       ts: Number(row['ts'] ?? 0),
       text,
-      score: Math.max(0, -Number(row.raw_bm25 ?? 0)),
+      score,
       turnIds: neighbors.map((t) => t.id),
     })
     if (excerpts.length >= limit) break
@@ -554,13 +606,16 @@ export function suggestVocabulary(db: MemoryDb, scopeIds?: readonly string[], li
 /* ----------------------------------------------------- Minimal Push Rendering --- */
 
 /** Pack lines cleanly within UTF-8 byte budget without slicing a line mid-sentence. */
-function packWithinBytes(lines: readonly string[], maxBytes: number): string[] {
+function packWithinBytes(lines: readonly string[], maxBytes: number, stopOnOverflow = false): string[] {
   if (maxBytes <= 0) return []
   const packed: string[] = []
   let used = 0
   for (const line of lines) {
     const cost = Buffer.byteLength(line) + (packed.length === 0 ? 0 : 1)
-    if (used + cost > maxBytes) continue
+    if (used + cost > maxBytes) {
+      if (stopOnOverflow) break
+      continue
+    }
     packed.push(line)
     used += cost
   }
@@ -570,8 +625,8 @@ function packWithinBytes(lines: readonly string[], maxBytes: number): string[] {
 /**
  * Render prompt-cache-stable `<rules>` + `<open-commitments>` block for session start.
  *
- * Zero mutable counters (`uses`, `lastUsedAt`, timestamps) are rendered inside
- * `<rules>`, keeping the LLM prefix cache identical across turns.
+ * Reserves budget for `hard` L1 rules before fitting persona prose so a long
+ * persona never starves hard constraints, and preserves persona order (`stopOnOverflow`).
  */
 export function renderSessionContext(
   db: MemoryDb,
@@ -590,47 +645,57 @@ export function renderSessionContext(
   const includedRuleIds: string[] = []
 
   if (rulesBudget > 0) {
-    const personaRaw = personaBudget > 0 ? (db.getMeta('persona_text') ?? '').trim() : ''
-    const personaLines = personaRaw.length > 0
-      ? packWithinBytes(personaRaw.split('\n'), personaBudget)
-      : []
-
     const activeRules: RuleRow[] = db.listRules(scopeIds, true)
-    const ruleLines = activeRules.map((r) => `- [${r.enforcement}] ${r.title}: ${r.body}`)
+    const hardRules = activeRules.filter((r) => r.enforcement === 'hard')
+    const softRules = activeRules.filter((r) => r.enforcement !== 'hard')
+    const formatRule = (r: RuleRow) => `- [${r.enforcement}] ${r.title}: ${r.body}`
 
     const sections: string[] = ['<rules>']
-    let remaining = rulesBudget - Buffer.byteLength('<rules>\n</rules>\nUse `memory` tool to search facts (`action="search"`) or raw sessions (`action="episodes"`).')
-    if (personaLines.length > 0 && remaining > 128) {
+    const footer = 'Use `memory` tool (`action="search"` / `"episodes"` / `"timeline"`) for facts and past sessions.'
+    let remaining = rulesBudget - Buffer.byteLength(`<rules>\n${footer}\n</rules>`) - 16
+
+    // Reserve up to half the rulesBudget for hard rules first so persona cannot starve them.
+    const hardCap = Math.max(0, Math.floor(remaining * 0.5))
+    const hardLines: string[] = []
+    let hardUsed = 0
+    for (const r of hardRules) {
+      const line = formatRule(r)
+      const cost = Buffer.byteLength(line) + 1
+      if (hardUsed + cost > hardCap) continue
+      hardLines.push(line)
+      includedRuleIds.push(r.id)
+      hardUsed += cost
+    }
+    remaining = Math.max(0, remaining - (hardLines.length > 0 ? hardUsed + 10 : 0))
+
+    const personaRaw = personaBudget > 0 ? (db.getMeta('persona_text') ?? '').trim() : ''
+    const personaAllowance = Math.min(personaBudget, Math.max(0, remaining - 24))
+    const personaLines = personaRaw.length > 0 && personaAllowance > 128
+      ? packWithinBytes(personaRaw.split('\n'), personaAllowance, true)
+      : []
+    if (personaLines.length > 0) {
       const pBlock = ['## Persona', ...personaLines].join('\n')
-      const pBytes = Buffer.byteLength(pBlock)
-      if (pBytes <= remaining) {
-        sections.push(pBlock)
-        remaining -= pBytes + 1
-      } else {
-        const fitted = packWithinBytes(personaLines, Math.max(0, remaining - 20))
-        if (fitted.length > 0) {
-          sections.push('## Persona', ...fitted)
-          remaining -= Buffer.byteLength(fitted.join('\n')) + 20
-        }
-      }
+      sections.push(pBlock)
+      remaining = Math.max(0, remaining - Buffer.byteLength(pBlock) - 1)
     }
-    if (ruleLines.length > 0 && remaining > 80) {
-      const fittedRules: string[] = []
-      let used = 0
-      for (let i = 0; i < activeRules.length; i += 1) {
-        const r = activeRules[i]!
-        const line = ruleLines[i]!
+
+    const softLines: string[] = []
+    let softUsed = 0
+    if (remaining > 40) {
+      for (const r of softRules) {
+        const line = formatRule(r)
         const cost = Buffer.byteLength(line) + 1
-        if (used + cost > remaining - 20) continue
-        fittedRules.push(line)
+        if (softUsed + cost > remaining - 12) continue
+        softLines.push(line)
         includedRuleIds.push(r.id)
-        used += cost
-      }
-      if (fittedRules.length > 0) {
-        sections.push('## Rules', ...fittedRules)
+        softUsed += cost
       }
     }
-    sections.push('Use `memory` tool (`action="search"` / `"episodes"` / `"timeline"`) for facts and past sessions.', '</rules>')
+    const allRuleLines = [...hardLines, ...softLines]
+    if (allRuleLines.length > 0) {
+      sections.push('## Rules', ...allRuleLines)
+    }
+    sections.push(footer, '</rules>')
     if (personaLines.length > 0 || includedRuleIds.length > 0) {
       rulesBlock = sections.join('\n')
     }
@@ -641,7 +706,7 @@ export function renderSessionContext(
     const openList: CommitmentRow[] = db.listCommitments({ scopeIds, statuses: ['open', 'waiting'] })
     if (openList.length > 0) {
       const lines = openList.slice(0, 10).map((c) => {
-        const due = c.dueAt !== undefined ? ` (due ${new Date(c.dueAt).toISOString().slice(0, 10)})` : ''
+        const due = c.dueAt !== undefined ? ` (due ${formatLocalDate(c.dueAt)})` : ''
         return `- [${c.status}] ${c.text}${due} (id=${c.id})`
       })
       const packed = packWithinBytes(lines, Math.max(0, commitmentsBudget - 48))
@@ -740,7 +805,7 @@ export async function autoRecallForTurn(
   for (const hit of admitted) {
     if (recalledFactIds.length >= maxFacts) break
     const dateTag = hit.fact.validTo !== undefined
-      ? ` [historical ${new Date(hit.fact.validFrom).toISOString().slice(0, 10)}..${new Date(hit.fact.validTo).toISOString().slice(0, 10)}]`
+      ? ` [historical ${formatLocalDate(hit.fact.validFrom)}..${formatLocalDate(hit.fact.validTo)}]`
       : ''
     const line = `- **${hit.fact.title}**${dateTag} (${hit.fact.kind}, id=${hit.fact.id}): ${hit.fact.body}`
     const cost = Buffer.byteLength(line) + 1
@@ -752,16 +817,23 @@ export async function autoRecallForTurn(
   }
 
   const wantedExcerpts = options.ragExcerpts ?? 3
-  const rawEpisodes = options.ragRecall === true
+  const epCap = options.ragBytes ?? 3600
+  const perExcerptBytes = Math.max(240, Math.floor(epCap / Math.max(1, wantedExcerpts)) - 60)
+  const qTerms = queryTerms(turnText, 12, false)
+  const hasIdentifierTerm = qTerms.some((t) => /^[a-z0-9_./:-]{4,}$/u.test(t))
+  const allowZeroFactEpisodes = factLines.length > 0
+    || isTemporalQuery(turnText)
+    || hasIdentifierTerm
+  const rawEpisodes = options.ragRecall === true && allowZeroFactEpisodes
     ? retrieveEpisodes(db, turnText, {
         scopeIds,
         ...options.excludeSessionId !== undefined ? { excludeSessionId: options.excludeSessionId } : {},
         limit: Math.min(12, Math.max(wantedExcerpts * 2, wantedExcerpts + seenEpKeys.size)),
-        maxChars: Math.min(1800, Math.floor((options.ragBytes ?? 3600) / Math.max(1, wantedExcerpts))),
+        maxBytes: perExcerptBytes,
+        minMatchedTerms: factLines.length === 0 ? Math.min(qTerms.length, hasIdentifierTerm ? 2 : 3) : 1,
       })
     : []
 
-  const epCap = options.ragBytes ?? 3600
   let epUsed = 0
   const epLines: string[] = []
   const includedEpisodes: EpisodeExcerpt[] = []
@@ -801,8 +873,8 @@ export async function autoRecallForTurn(
 /** Human-readable formatting helpers for tool/MCP/CLI results. */
 export function renderFactDetail(fact: FactRow): string {
   const validity = fact.validTo !== undefined
-    ? `valid: ${new Date(fact.validFrom).toISOString().slice(0, 10)} -> ${new Date(fact.validTo).toISOString().slice(0, 10)}${fact.supersededBy ? ` (superseded by ${fact.supersededBy})` : ''}`
-    : `valid since: ${new Date(fact.validFrom).toISOString().slice(0, 10)}`
+    ? `valid: ${formatLocalDate(fact.validFrom)} -> ${formatLocalDate(fact.validTo)}${fact.supersededBy ? ` (superseded by ${fact.supersededBy})` : ''}`
+    : `valid since: ${formatLocalDate(fact.validFrom)}`
   const meta = [
     `id: ${fact.id}`,
     `scope: ${fact.scopeId}`,
@@ -820,5 +892,5 @@ export function renderFactDetail(fact: FactRow): string {
 export function renderRetrievalHit(hit: RetrievalHit, index: number): string {
   const f = hit.fact
   const hist = f.validTo !== undefined ? ' [superseded]' : ''
-  return `${index + 1}. [${f.scopeId}] ${f.title}${hist} (id=${f.id}, updated=${new Date(f.updatedAt).toISOString().slice(0, 10)}, via=${hit.channels.join('+')})\n   ${f.body}`
+  return `${index + 1}. [${f.scopeId}] ${f.title}${hist} (id=${f.id}, updated=${formatLocalDate(f.updatedAt)}, via=${hit.channels.join('+')})\n   ${f.body}`
 }

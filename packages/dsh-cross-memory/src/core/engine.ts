@@ -15,7 +15,7 @@ import type { CommitmentRow, CommitmentStatus, FactRow, FeedbackSignal, MemoryKi
 import { checkDueCommitmentsAndNotify, transitionCommitment, upsertCommitment } from './commitments.js'
 import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, warmFactVectors } from './embeddings.js'
 import type { DenseOptions } from './embeddings.js'
-import { buildExtractionPrompt, indexSessionLogFile, indexTurns, linkExistingEntitiesAndEdges, parseClosedCommitmentIds, parseExtractionResponse, reconcileCandidate } from './ingest.js'
+import { buildExtractionPrompt, indexSessionLogFile, indexTurns, linkExistingEntitiesAndEdges, parseClosedCommitmentIds, parseExtractionResponseDetailed, reconcileCandidate } from './ingest.js'
 import type { EntityReconciler, ExtractedCandidate, ReconcileOutcome, TurnInput } from './ingest.js'
 import { hasLegacyData, migrateLegacyStore } from './migrate.js'
 import type { MigrationReport } from './migrate.js'
@@ -33,6 +33,7 @@ export interface MemoryEngineOptions {
   readonly dshHome?: string
   readonly host?: string
   readonly projectRootMarkers?: readonly string[]
+  readonly projectRootOverrides?: readonly (readonly [string, string])[]
   readonly dense?: DenseOptions
   readonly barkConfigPath?: string
   readonly barkGroup?: string
@@ -66,17 +67,20 @@ export class MemoryEngine {
   readonly dshHome: string
   readonly host: string
   readonly projectRootMarkers: readonly string[]
+  readonly projectRootOverrides: readonly (readonly [string, string])[]
   readonly db: MemoryDb
   dense: DenseOptions
   barkConfigPath: string
   barkGroup: string
   private warming = false
+  private readonly syncedScopeIds = new Set<string>()
 
   constructor(options: MemoryEngineOptions) {
     this.memoriesDir = resolve(options.memoriesDir)
     this.dshHome = resolve(options.dshHome ?? join(homedir(), '.dsh'))
     this.host = options.host ?? hostname()
     this.projectRootMarkers = options.projectRootMarkers ?? ['.git']
+    this.projectRootOverrides = options.projectRootOverrides ?? []
     this.dense = options.dense ?? { enabled: false, url: DEFAULT_DENSE_URL, model: DEFAULT_DENSE_MODEL }
     this.barkConfigPath = options.barkConfigPath ?? ''
     this.barkGroup = options.barkGroup ?? 'dsh-memory'
@@ -112,7 +116,7 @@ export class MemoryEngine {
   }
 
   async resolveScope(cwd?: string): Promise<ScopeIdentity> {
-    const identity = await resolveScopeIdentity(cwd, this.dshHome, this.projectRootMarkers)
+    const identity = await resolveScopeIdentity(cwd, this.dshHome, this.projectRootMarkers, this.projectRootOverrides)
     const direct = this.db.getScope(identity.scopeId)
     if (direct !== undefined) {
       if (direct.rootPath !== identity.rootPath || (direct.canonicalOrigin === '' && identity.canonicalOrigin !== '')) {
@@ -156,6 +160,21 @@ export class MemoryEngine {
     return identity
   }
 
+  private async ensureScopeSynced(scopeId: string, identity?: ScopeIdentity, now = Date.now()): Promise<void> {
+    if (scopeId === 'global' || this.syncedScopeIds.has(scopeId)) return
+    const row = this.db.getScope(scopeId) ?? identity
+    if (row === undefined || row.kind !== 'project') return
+    this.syncedScopeIds.add(scopeId)
+    await appendOp(this.memoriesDir, this.host, 'scope.upsert', {
+      scopeId: row.scopeId,
+      kind: row.kind,
+      canonicalOrigin: row.canonicalOrigin,
+      displayName: row.displayName,
+      rootPath: '',
+      legacySlug: row.legacySlug,
+      updatedAt: 'updatedAt' in row && typeof row.updatedAt === 'number' && row.updatedAt > 0 ? row.updatedAt : now,
+    }, now, this.db)
+  }
   async replayOplogs(): Promise<ReplayStats> {
     return await replayOplogs(this.db, this.memoriesDir)
   }
@@ -215,7 +234,10 @@ export class MemoryEngine {
 
   async deleteRule(id: string, now = Date.now()): Promise<boolean> {
     const ok = this.db.deleteRule(id)
-    if (ok) await appendOp(this.memoriesDir, this.host, 'rule.delete', { id }, now, this.db)
+    if (ok) {
+      this.db.recordTombstone('rule', id, now)
+      await appendOp(this.memoriesDir, this.host, 'rule.delete', { id }, now, this.db)
+    }
     return ok
   }
 
@@ -229,19 +251,21 @@ export class MemoryEngine {
     const body = redactSecrets(input.body).trim()
     const appliesTo = input.appliesTo !== undefined ? redactSecrets(input.appliesTo).trim() : ''
     const keys = (input.keys ?? []).map((k) => redactSecrets(k).trim()).filter(Boolean)
-    const tags = (input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)
+    const tags = (input.tags ?? []).map((t) => redactSecrets(t).trim().toLowerCase()).filter(Boolean)
+    const aliases = (input.aliases ?? []).map((a) => redactSecrets(a).trim()).filter(Boolean)
 
     if (effectiveScopeId !== 'global' && this.db.getScope(effectiveScopeId) === undefined && scopeIdentity.scopeId === effectiveScopeId) {
       this.db.upsertScope(scopeIdentity)
-      await appendOp(this.memoriesDir, this.host, 'scope.upsert', { ...scopeIdentity }, now, this.db)
     }
+    await this.ensureScopeSynced(effectiveScopeId, scopeIdentity, now)
 
     let entityId: string | undefined
     if (input.entity !== undefined && input.entity.trim().length > 0) {
+      const entityName = redactSecrets(input.entity.trim())
       const entity = this.db.ensureEntity({
         scopeId: effectiveScopeId,
-        name: input.entity.trim(),
-        aliases: [...(input.aliases ?? []), ...keys.slice(0, 6)],
+        name: entityName,
+        aliases: [...aliases, ...keys.slice(0, 6)],
         now,
       })
       entityId = entity.id
@@ -250,7 +274,7 @@ export class MemoryEngine {
         scopeId: entity.scopeId,
         name: entity.name,
         kind: entity.kind,
-        aliases: [...(input.aliases ?? []), ...keys.slice(0, 6)],
+        aliases: [...aliases, ...keys.slice(0, 6)],
       }, now, this.db)
     }
 
@@ -260,9 +284,11 @@ export class MemoryEngine {
     const exactTitleMatch = existing.find((f) => normalizeEntityName(f.title) === titleNorm)
     const nearDup = exactTitleMatch ?? existing.find((f) => tokenJaccard(`${f.title}\n${f.body}`, `${title}\n${body}`) >= 0.78)
 
-    if (nearDup !== undefined && normalizeEntityName(nearDup.body) === normalizeEntityName(body) && nearDup.title === title) {
+    if (nearDup !== undefined && normalizeEntityName(nearDup.body) === normalizeEntityName(body) && normalizeEntityName(nearDup.title) === titleNorm) {
       const updated = this.db.upsertFact({
         ...nearDup,
+        entityId: entityId ?? nearDup.entityId,
+        kind: input.kind ?? nearDup.kind,
         keys: keys.length > 0 ? [...new Set([...nearDup.keys, ...keys])] : nearDup.keys,
         tags: tags.length > 0 ? [...new Set([...nearDup.tags, ...tags])] : nearDup.tags,
         appliesTo: appliesTo.length > 0 ? appliesTo : nearDup.appliesTo,
@@ -319,7 +345,10 @@ export class MemoryEngine {
     const found = this.db.getFact(idOrLegacyId)
     if (found === undefined) return false
     const deleted = this.db.deleteFact(found.id)
-    if (deleted) await appendOp(this.memoriesDir, this.host, 'fact.delete', { factId: found.id }, now, this.db)
+    if (deleted) {
+      this.db.recordTombstone('fact', found.id, now)
+      await appendOp(this.memoriesDir, this.host, 'fact.delete', { factId: found.id }, now, this.db)
+    }
     return deleted
   }
 
@@ -386,7 +415,10 @@ export class MemoryEngine {
     const open = this.db.listCommitments({ scopeIds: [scopeId, 'global'], statuses: ['open', 'waiting'] })
       .slice(0, 12)
       .map((c) => ({ id: c.id, text: c.text }))
-    return buildExtractionPrompt(turns, known, recordScope, open)
+    const existingRules = this.db.listRules([scopeId, 'global'], true)
+      .slice(0, 50)
+      .map((r) => `[${r.enforcement}] ${r.title}`)
+    return buildExtractionPrompt(turns, known, recordScope, open, existingRules)
   }
 
   async ingestExtractionReply(
@@ -397,12 +429,18 @@ export class MemoryEngine {
     llmReconciler?: EntityReconciler,
     maxItems = 12,
     now = Date.now(),
+    turnTsBySeq?: ReadonlyMap<number, number>,
   ): Promise<ReconcileOutcome[]> {
-    const candidates: ExtractedCandidate[] = parseExtractionResponse(rawReply, new Date(now), maxItems)
+    const parsed = parseExtractionResponseDetailed(rawReply, new Date(now), maxItems)
+    const candidates: ExtractedCandidate[] = parsed.items
+    if (candidates.some((c) => c.scope !== 'global')) {
+      await this.ensureScopeSynced(defaultProjectScopeId, undefined, now)
+    }
     const outcomes: ReconcileOutcome[] = []
     for (const candidate of candidates) {
       const targetScopeId = candidate.scope === 'global' ? 'global' : defaultProjectScopeId
       const sourceTurnId = candidate.sourceSeq !== undefined ? turnIdBySeq.get(candidate.sourceSeq) : undefined
+      const sourceTurnTs = candidate.sourceSeq !== undefined ? turnTsBySeq?.get(candidate.sourceSeq) : undefined
       outcomes.push(
         await reconcileCandidate(
           this.db,
@@ -414,11 +452,13 @@ export class MemoryEngine {
           sourceTurnId,
           llmReconciler,
           now,
+          sourceTurnTs,
         ),
       )
     }
     const openIds = new Set(this.db.listCommitments({ statuses: ['open', 'waiting'] }).map((c) => c.id))
-    for (const cid of parseClosedCommitmentIds(rawReply)) {
+    const closedIds = parsed.closeCommitments.length > 0 ? parsed.closeCommitments : parseClosedCommitmentIds(rawReply)
+    for (const cid of closedIds) {
       if (!openIds.has(cid)) continue
       const closed = await this.transitionCommitment(cid, 'done', now)
       if (closed !== undefined) outcomes.push({ layer: 'commitment', action: 'updated', id: closed.id })

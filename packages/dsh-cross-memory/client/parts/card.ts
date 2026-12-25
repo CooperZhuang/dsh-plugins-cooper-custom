@@ -79,7 +79,7 @@ const FIELDS = [
   {
     field: 'extractIntervalMinutes', kind: 'number', min: 0, step: 5,
     label: { zh: '定期抽取间隔（分钟）', en: 'Periodic extract (min)' },
-    hint: { zh: '长会话增量抽取检查间隔，0 关闭。', en: 'Periodic incremental extraction interval.' },
+    hint: { zh: '周期性空闲与积压扫描间隔（分钟），0 关闭。', en: 'Periodic idle & backlog extraction scan interval (min).' },
   },
   {
     field: 'recordScope', kind: 'select',
@@ -173,7 +173,19 @@ function renderRow(React, field, snapshot, draft, onEdit, lang, copy) {
       key: 'input', className: 'dshm-input', type: field.kind === 'number' ? 'number' : 'text',
       value: current === undefined || current === null ? '' : String(current),
       min: field.min, step: field.step, disabled,
-      onChange: (event) => onEdit(field.field, event.target.value),
+      onChange: (event) => {
+        const raw = event.target.value
+        if (field.kind === 'number') {
+          if (raw.trim() === '') {
+            onEdit(field.field, undefined)
+            return
+          }
+          const num = Number(raw)
+          if (Number.isFinite(num)) onEdit(field.field, num)
+          return
+        }
+        onEdit(field.field, raw)
+      },
     }))
   }
   if (!disabled && isOverridden(snapshot, field.field)) {

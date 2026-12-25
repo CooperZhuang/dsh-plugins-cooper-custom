@@ -18,8 +18,18 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import type { CommitmentStatus, MemoryKind } from './core/db.js'
-import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL } from './core/embeddings.js'
+import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, warmFactVectors } from './core/embeddings.js'
 import { MemoryEngine } from './core/engine.js'
+
+const VALID_COMMITMENT_STATUSES = new Set<CommitmentStatus>(['open', 'waiting', 'done', 'dropped'])
+
+function parseOptionalTimestamp(raw: unknown): number | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return undefined
+  const ms = /^-?\d+(\.\d+)?$/u.test(trimmed) ? Number(trimmed) : Date.parse(trimmed)
+  return Number.isFinite(ms) ? ms : undefined
+}
 import { renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
 import { GLOBAL_SCOPE } from './core/scope.js'
 import { toMemoryDurability, toMemoryKind } from './types.js'
@@ -113,6 +123,7 @@ export const MCP_TOOLS = [
         keys: { type: 'array', items: { type: 'string' } },
         appliesTo: { type: 'string' },
         durability: { type: 'string', enum: ['durable', 'snapshot'] },
+        asOf: { type: 'string', description: 'ISO date or epoch ms for snapshot readings.' },
         pinned: { type: 'boolean' },
         permanent: { type: 'boolean' },
         projectRoot: { type: 'string' },
@@ -210,6 +221,7 @@ async function executeTool(
   name: string,
   args: Record<string, unknown>,
   engine: MemoryEngine,
+  options: McpServerOptions,
 ): Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean }> {
   await engine.initialize()
 
@@ -221,6 +233,7 @@ async function executeTool(
       if (persona.text.length > 0) parts.push(persona.text)
       if (rules.length > 0) {
         parts.push('', '## Active L1 Rules', ...rules.slice(0, 40).map((r) => `- [${r.enforcement}] ${r.title}: ${r.body}`))
+        if (rules.length > 40) parts.push(`...and ${rules.length - 40} more active rules.`)
       }
       if (parts.length === 0) return textResult('No persona profile or rules stored yet.')
       return textResult(parts.join('\n'))
@@ -230,8 +243,9 @@ async function executeTool(
       const projects = engine.db.listProjectScopes()
       if (projects.length === 0) return textResult('No project memory scopes found.')
       const lines: string[] = [`${projects.length} project scopes:`]
+      const counts = engine.db.countFactsByScope()
       for (const proj of projects) {
-        const count = engine.db.listFacts({ scopeIds: [proj.scopeId], limit: 5000 }).length
+        const count = counts.get(proj.scopeId) ?? 0
         const slugLabel = proj.legacySlug && proj.legacySlug !== proj.displayName ? ` (${proj.legacySlug})` : ''
         const originLabel = proj.canonicalOrigin ? ` [${proj.canonicalOrigin}]` : proj.rootPath ? ` — ${proj.rootPath}` : ''
         lines.push(`- ${proj.scopeId}: ${proj.displayName}${slugLabel} (${count} active facts)${originLabel}`)
@@ -273,7 +287,10 @@ async function executeTool(
       const id = typeof args['id'] === 'string' ? args['id'].trim() : ''
       if (id.length === 0) return textResult('memory_read requires a non-empty id.', true)
       const resolvedProj = await resolveProjectScopeId(engine, args['projectRoot'], args['projectSlug'])
-      const fact = (resolvedProj !== undefined ? engine.readFact(id, resolvedProj.scopeId) : undefined) ?? engine.readFact(id)
+      const explicitScope = args['scope'] === 'global' ? 'global' : args['scope'] === 'project' ? resolvedProj?.scopeId : undefined
+      const fact = explicitScope !== undefined
+        ? engine.readFact(id, explicitScope)
+        : ((resolvedProj !== undefined ? engine.readFact(id, resolvedProj.scopeId) : undefined) ?? engine.readFact(id))
       if (fact === undefined) return textResult(`Memory not found: ${id}`, true)
       return textResult(renderFactDetail(fact))
     }
@@ -292,6 +309,10 @@ async function executeTool(
         return textResult('memory_write with scope="project" requires projectRoot or projectSlug.', true)
       }
 
+      const asOf = parseOptionalTimestamp(args['asOf'])
+      if (typeof args['asOf'] === 'string' && args['asOf'].trim().length > 0 && asOf === undefined) {
+        return textResult('memory_write asOf must be an ISO date or epoch ms.', true)
+      }
       const res = await engine.writeFact({
         scope,
         ...resolvedProj !== undefined ? { scopeId: resolvedProj.scopeId } : {},
@@ -304,10 +325,19 @@ async function executeTool(
         ...typeof args['kind'] === 'string' ? { kind: toMemoryKind(args['kind']) } : {},
         ...typeof args['appliesTo'] === 'string' ? { appliesTo: args['appliesTo'] } : {},
         ...typeof args['durability'] === 'string' ? { durability: toMemoryDurability(args['durability']) } : {},
+        ...asOf !== undefined ? { asOf } : {},
         ...typeof args['pinned'] === 'boolean' ? { pinned: args['pinned'] } : {},
         ...typeof args['permanent'] === 'boolean' ? { permanent: args['permanent'] } : {},
         source: 'tool',
       }, resolvedProj?.identity ?? GLOBAL_SCOPE)
+
+      if (options.denseEnabled) {
+        try {
+          await warmFactVectors(engine.db, { enabled: true, url: options.denseUrl, model: options.denseModel }, 8, AbortSignal.timeout(2_500))
+        } catch {
+          // best-effort vector warming on write
+        }
+      }
 
       return textResult(`${res.action === 'created' ? 'Remembered' : res.action === 'superseded' ? 'Superseded & updated' : 'Updated'} ${res.fact.scopeId} memory "${res.fact.title}" (id=${res.fact.id}).`)
     }
@@ -339,7 +369,11 @@ async function executeTool(
 
     case 'memory_commitments': {
       const id = typeof args['id'] === 'string' ? args['id'].trim() : ''
-      const status = typeof args['status'] === 'string' ? args['status'] as CommitmentStatus : undefined
+      const rawStatus = typeof args['status'] === 'string' ? args['status'].trim() : undefined
+      if (rawStatus !== undefined && !VALID_COMMITMENT_STATUSES.has(rawStatus as CommitmentStatus)) {
+        return textResult(`Invalid commitment status: ${rawStatus} (expected open, waiting, done, or dropped).`, true)
+      }
+      const status = rawStatus as CommitmentStatus | undefined
       const text = typeof args['text'] === 'string' ? args['text'].trim() : ''
       if (id.length > 0 && status !== undefined) {
         const updated = await engine.transitionCommitment(id, status)
@@ -393,7 +427,7 @@ export async function handleMcpRequest(
         ? request.params['arguments'] as Record<string, unknown>
         : {}
       try {
-        const result = await executeTool(toolName, toolArgs, owned)
+        const result = await executeTool(toolName, toolArgs, owned, options)
         return ok(result)
       } catch (error) {
         return ok(textResult(`Error: ${error instanceof Error ? error.message : String(error)}`, true))
@@ -423,6 +457,9 @@ export function startStdioServer(options: McpServerOptions = defaultMcpOptions()
     pending = pending.then(async () => {
       const response = await handleMcpRequest(parsed, options, engine)
       if (response !== undefined) process.stdout.write(`${JSON.stringify(response)}\n`)
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      process.stderr.write(`dsh-cross-memory-mcp error: ${msg}\n`)
     })
   })
   rl.on('close', () => {

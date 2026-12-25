@@ -71,6 +71,7 @@ export async function resolveScopeIdentity(
   cwd: string | undefined,
   dshHome: string,
   markers: readonly string[] = ['.git'],
+  overrides: readonly (readonly [string, string])[] = [],
 ): Promise<ScopeIdentity> {
   if (cwd === undefined || cwd.trim().length === 0 || isCatchAllDirectory(cwd, dshHome)) {
     return GLOBAL_SCOPE
@@ -78,6 +79,18 @@ export async function resolveScopeIdentity(
   const resolved = resolve(cwd)
   const root = await findProjectRoot(resolved, markers)
   if (isCatchAllDirectory(root, dshHome)) return GLOBAL_SCOPE
+  const overrideHit = overrides.find(([dir]) => isWithin(resolve(dir), resolved))
+  if (overrideHit !== undefined) {
+    const slug = slugifyName(overrideHit[1])
+    return {
+      scopeId: `proj:slug:${slug}`,
+      kind: 'project',
+      canonicalOrigin: '',
+      displayName: overrideHit[1].trim() || slug,
+      rootPath: root,
+      legacySlug: slug,
+    }
+  }
   const origin = await gitOrigin(root)
   const name = basename(root.replace(/[\\/]+$/u, '')) || 'workspace'
   return {

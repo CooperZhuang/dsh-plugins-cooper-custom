@@ -216,7 +216,7 @@ function hostCodec(shape: WireShape): StrictCodec {
           total: asCount(view['total'], 'entries.total'),
         }
       }
-      case 'entry': return parseEntryView(value)
+      case 'entry': return { entry: parseEntryView(asRecord(value, 'entry')['entry']) }
       case 'removed': return { removed: asFlag(asRecord(value, 'removed')['removed'], 'removed.removed') }
       case 'skill': {
         const v = asRecord(value, 'skill')
@@ -381,18 +381,19 @@ export function createRemoteService(host: RemoteHost): MemoriesRemote & { readon
 
   const service: MemoriesRemote = {
     async overview(): Promise<OverviewView> {
-      const drafts = await listDrafts(engine.memoriesDir)
+      const drafts = await listDrafts(engine.memoriesDir, dshHome)
       const projectRows = engine.db.listProjectScopes()
+      const counts = engine.db.countFactsByScope()
       const projects = projectRows.map((p) => ({
         slug: p.scopeId,
         name: p.displayName,
         root: p.rootPath,
-        count: engine.db.listFacts({ scopeIds: [p.scopeId], limit: 5000 }).length,
+        count: counts.get(p.scopeId) ?? 0,
         updatedAt: p.updatedAt,
       }))
       return {
         storePath: engine.memoriesDir,
-        globalCount: engine.db.listFacts({ scopeIds: ['global'], limit: 10_000 }).length,
+        globalCount: counts.get('global') ?? 0,
         projects,
         drafts: drafts.map((d) => ({ name: d.name, description: d.description, promoted: isPromoted(d.name) })),
         kinds: [...MEMORY_KINDS],
@@ -413,14 +414,22 @@ export function createRemoteService(host: RemoteHost): MemoriesRemote & { readon
       if (scopeIds.length === 0) return { entries: [], total: 0 }
 
       const k = kindOf(kind)
-      const hits = await engine.searchFacts(query ?? '', {
+      const trimmedQuery = (query ?? '').trim()
+      const hits = await engine.searchFacts(trimmedQuery, {
         scopeIds,
-        limit: MAX_PAGE,
+        limit: Math.max(page, 1000),
         ...k !== undefined ? { kinds: [k] } : {},
       })
+      let total: number
+      if (trimmedQuery.length === 0 && k === undefined) {
+        const counts = engine.db.countFactsByScope()
+        total = scopeIds.reduce((sum, id) => sum + (counts.get(id) ?? 0), 0)
+      } else {
+        total = hits.length
+      }
       return {
         entries: hits.slice(0, page).map((h) => entryView(h.fact)),
-        total: hits.length,
+        total,
       }
     },
 
@@ -512,7 +521,11 @@ export function createRemoteService(host: RemoteHost): MemoriesRemote & { readon
     },
 
     async setCommitmentStatus(id?: string, status?: string) {
-      const next = (status ?? 'done') as CommitmentStatus
+      const nextRaw = (status ?? 'done').trim()
+      if (nextRaw !== 'open' && nextRaw !== 'waiting' && nextRaw !== 'done' && nextRaw !== 'dropped') {
+        throw new Error(`dsh-cross-memory: invalid commitment status (${nextRaw})`)
+      }
+      const next = nextRaw as CommitmentStatus
       const updated = await engine.transitionCommitment((id ?? '').trim(), next)
       if (updated === undefined) throw new Error(`dsh-cross-memory: commitment not found (${id})`)
       host.onWrite?.()

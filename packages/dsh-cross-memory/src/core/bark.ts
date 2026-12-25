@@ -50,7 +50,8 @@ export async function loadBarkConfig(
   configPath?: string,
   explicit?: Partial<BarkConfig>,
 ): Promise<BarkConfig | undefined> {
-  const path = configPath !== undefined && configPath.trim().length > 0 ? configPath.trim() : defaultBarkConfigPath()
+  const rawPath = configPath !== undefined && configPath.trim().length > 0 ? configPath.trim() : defaultBarkConfigPath()
+  const path = rawPath.startsWith('~/') || rawPath.startsWith('~\\') ? join(homedir(), rawPath.slice(2)) : rawPath
   let fileCfg: Partial<BarkConfig> = {}
   try {
     const raw = await readFile(path, 'utf8')
@@ -121,9 +122,10 @@ export async function sendBarkNotification(input: BarkSendInput): Promise<BarkSe
     }
     return { ok: true, status: response.status }
   } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error)
     return {
       ok: false,
-      reason: error instanceof Error ? error.message : String(error),
+      reason: rawMsg.split(config.key).join('[REDACTED]').split(encodeURIComponent(config.key)).join('[REDACTED]'),
     }
   }
 }

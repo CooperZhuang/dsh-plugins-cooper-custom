@@ -15,7 +15,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { open, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -104,7 +104,9 @@ export class MemorySync {
   private readonly options: MemorySyncOptions
   private debounceTimer: ReturnType<typeof setTimeout> | undefined
   private periodicTimer: ReturnType<typeof setTimeout> | undefined
+  private startupTimer: ReturnType<typeof setTimeout> | undefined
   private running = false
+  private pendingRerun = false
   private disposed = false
   private readonly ac = new AbortController()
 
@@ -133,11 +135,51 @@ export class MemorySync {
     }
     await this.git(['config', 'user.name']).catch(() => this.git(['config', 'user.name', 'dsh-cross-memory']))
     await this.git(['config', 'user.email']).catch(() => this.git(['config', 'user.email', 'memory@local']))
+    await this.git(['config', 'core.autocrlf', 'false']).catch(() => undefined)
     if (this.options.remote.trim().length > 0) {
       const existing = await this.git(['remote', 'get-url', 'origin']).catch(() => '')
       if (existing.length === 0) await this.git(['remote', 'add', 'origin', this.options.remote.trim()])
       else if (existing !== this.options.remote.trim()) await this.git(['remote', 'set-url', 'origin', this.options.remote.trim()])
     }
+  }
+
+  private async acquireProcessLock(): Promise<(() => Promise<void>) | undefined> {
+    const gitDir = join(this.options.memoriesDir, '.git')
+    if (!existsSync(gitDir)) return async () => undefined
+    const lockPath = join(gitDir, 'dsh-memory-sync.lock')
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const fh = await open(lockPath, 'wx')
+        await fh.writeFile(`${process.pid}\n${Date.now()}\n`, 'utf8')
+        await fh.close()
+        return async () => { await unlink(lockPath).catch(() => undefined) }
+      } catch (err) {
+        const code = (err as { code?: unknown }).code
+        if (code !== 'EEXIST') return undefined
+        const ageMs = await stat(lockPath).then((s) => Date.now() - s.mtimeMs).catch(() => 0)
+        if (attempt === 0 && ageMs > 5 * 60_000) {
+          await unlink(lockPath).catch(() => undefined)
+          continue
+        }
+        return undefined
+      }
+    }
+    return undefined
+  }
+
+  private async commitPendingOps(): Promise<number> {
+    if (this.disposed || !existsSync(this.options.memoriesDir)) return 0
+    const status = await this.git(['status', '--porcelain', '--', 'ops', '.gitignore'])
+    if (status.length === 0) return 0
+    await this.git(['add', '--', '.gitignore'])
+    if (existsSync(join(this.options.memoriesDir, 'ops'))) {
+      await this.git(['add', '--', 'ops'])
+    }
+    const staged = await this.git(['diff', '--cached', '--name-only'])
+    if (staged.length === 0) return 0
+    const count = staged.split('\n').filter(Boolean).length
+    await this.git(['commit', '-m', `ops(${this.options.host}): sync`])
+    return count
   }
 
   /** Commit local append-only `ops/` changes, pull/rebase from remote, replay unseen ops, and push. */
@@ -155,6 +197,7 @@ export class MemorySync {
       }
     }
     this.running = true
+    let releaseLock: (() => Promise<void>) | undefined
     let committed = 0
     let pulled = 0
     let pushed = false
@@ -163,6 +206,10 @@ export class MemorySync {
       await this.init()
       if (this.disposed || !existsSync(this.options.memoriesDir)) {
         return { committed: 0, pulled: 0, pushed: false, conflicts: 0, resolvedByResolver: 0, resolvedByTime: 0, mergedByStructure: 0, stoppedBy: 'disposed' }
+      }
+      releaseLock = await this.acquireProcessLock()
+      if (releaseLock === undefined) {
+        return { committed: 0, pulled: 0, pushed: false, conflicts: 0, resolvedByResolver: 0, resolvedByTime: 0, mergedByStructure: 0, stoppedBy: 'locked-by-peer' }
       }
       // 1. Commit only append-only ops/, gitignore, and lightweight metadata (never binary DB)
       const status = await this.git(['status', '--porcelain', '--', 'ops', '.gitignore'])
@@ -186,13 +233,16 @@ export class MemorySync {
           const branch = (await this.git(['branch', '--show-current']).catch(() => 'main')) || 'main'
           const hasUpstream = await this.git(['rev-parse', '--verify', `origin/${branch}`]).then(() => true, () => false)
           if (hasUpstream) {
+            committed += await this.commitPendingOps()
             try {
-              await this.git(['rebase', `origin/${branch}`])
-              const afterHead = await this.git(['rev-parse', 'HEAD']).catch(() => '')
-              if (afterHead !== beforeHead) {
-                pulled = 1
-                await this.options.onPulled?.()
+              if (beforeHead.length === 0) {
+                await this.git(['checkout', '-B', branch, `origin/${branch}`])
+              } else {
+                await this.git(['rebase', '--autostash', `origin/${branch}`])
               }
+              const afterHead = await this.git(['rev-parse', 'HEAD']).catch(() => '')
+              if (afterHead !== beforeHead) pulled = 1
+              await this.options.onPulled?.()
             } catch (error) {
               await this.git(['rebase', '--abort']).catch(() => undefined)
               stoppedBy = error instanceof Error ? error.message : String(error)
@@ -211,18 +261,17 @@ export class MemorySync {
                 if (!rejected || attempt === 2 || this.disposed) throw pushErr
                 this.options.log.info('dsh-cross-memory: sync push collided, fetching and rebasing (attempt %d)', attempt + 1)
                 await this.git(['fetch', 'origin'], true)
+                committed += await this.commitPendingOps()
                 const headBefore = await this.git(['rev-parse', 'HEAD']).catch(() => '')
                 try {
-                  await this.git(['rebase', `origin/${branch}`])
+                  await this.git(['rebase', '--autostash', `origin/${branch}`])
                 } catch (rebaseErr) {
                   await this.git(['rebase', '--abort']).catch(() => undefined)
                   throw rebaseErr
                 }
                 const headAfter = await this.git(['rev-parse', 'HEAD']).catch(() => '')
-                if (headAfter !== headBefore) {
-                  pulled = 1
-                  await this.options.onPulled?.()
-                }
+                if (headAfter !== headBefore) pulled = 1
+                await this.options.onPulled?.()
               }
             }
           }
@@ -235,7 +284,12 @@ export class MemorySync {
       if (!this.disposed) throw error
       stoppedBy = 'disposed'
     } finally {
+      await releaseLock?.().catch(() => undefined)
       this.running = false
+      if (this.pendingRerun && !this.disposed) {
+        this.pendingRerun = false
+        this.scheduleCommit()
+      }
     }
     return {
       committed,
@@ -251,9 +305,17 @@ export class MemorySync {
 
   scheduleCommit(): void {
     if (this.disposed) return
+    if (this.running) {
+      this.pendingRerun = true
+      return
+    }
     if (this.debounceTimer !== undefined) clearTimeout(this.debounceTimer)
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined
+      if (this.running) {
+        this.pendingRerun = true
+        return
+      }
       this.run('write-debounce').catch(() => undefined)
     }, Math.max(500, this.options.debounceMs))
     this.debounceTimer.unref?.()
@@ -262,6 +324,13 @@ export class MemorySync {
   start(): void {
     this.stop()
     if (this.disposed) return
+    if (this.options.remote.trim().length > 0) {
+      this.startupTimer = setTimeout(() => {
+        this.startupTimer = undefined
+        if (!this.disposed) void this.run('startup').catch(() => undefined)
+      }, 15_000)
+      this.startupTimer.unref?.()
+    }
     const clocks = (this.options.clock ?? []).flatMap((spec) => parseClockTime(spec))
     const jitterMs = clocks.length > 0 ? hostJitterMs(this.options.host) : 0
     const scheduleNext = (): void => {
@@ -275,7 +344,7 @@ export class MemorySync {
       }
       if (delayMs === undefined) return
       this.periodicTimer = setTimeout(() => {
-        void this.run('timer').finally(scheduleNext)
+        void this.run('timer').catch(() => undefined).finally(scheduleNext)
       }, delayMs)
       this.periodicTimer.unref?.()
     }
@@ -283,6 +352,7 @@ export class MemorySync {
   }
 
   stop(): void {
+    if (this.startupTimer !== undefined) { clearTimeout(this.startupTimer); this.startupTimer = undefined }
     if (this.debounceTimer !== undefined) { clearTimeout(this.debounceTimer); this.debounceTimer = undefined }
     if (this.periodicTimer !== undefined) { clearTimeout(this.periodicTimer); this.periodicTimer = undefined }
   }

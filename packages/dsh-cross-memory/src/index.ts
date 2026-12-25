@@ -13,7 +13,7 @@
  */
 import { createRequire } from 'node:module'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
-import type { ContentBlock, GenerateOptions, LlmRuntime, UserMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, LlmRuntime, RequestMessage, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Agent, SessionStartSource } from '@deepseek-ai/dsh-agent'
 import { deriveEventMessage, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
@@ -23,14 +23,17 @@ import type {} from '@deepseek-ai/cordis-plugin-loader'
 import { findSessionLogs } from './backfill.js'
 import { Config, readTunables, resolveConfig } from './config.js'
 import type { MemoriesConfig, MemoriesSettings, ResolvedConfig } from './config.js'
+import { resetDenseCooldown } from './core/embeddings.js'
 import { MemoryEngine } from './core/engine.js'
-import { isCatchAllDirectory } from './core/scope.js'
+import { parseExtractionResponseDetailed } from './core/ingest.js'
 import type { TurnInput } from './core/ingest.js'
+import { isCatchAllDirectory } from './core/scope.js'
 import { renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
+import { redactSecrets } from './core/tokenize.js'
 import { MemoryLog, createFileSink, createLogExporter, pluginLogger } from './log.js'
 import { REMOTE_CONTRIBUTION, REMOTE_SERVICE, createRemoteService } from './remote.js'
 import type { TypertRegistryLike } from './remote.js'
-import { backgroundDelayMs, peakDelayMs } from './schedule.js'
+import { backgroundDelayMs, cappedBackoffMs, parsePeakHours, peakDelayMs } from './schedule.js'
 import { discardDraft, listDrafts, promote } from './skills.js'
 import { StoreSyncService } from './sync-runtime.js'
 import { registerMemoryTool } from './tool.js'
@@ -44,9 +47,9 @@ export { Config, isCatchAllDirectory }
 const PLUGIN_VERSION = (() => {
   try {
     const req = createRequire(import.meta.url)
-    return String((req('../package.json') as { version?: unknown }).version ?? '1.0.5')
+    return String((req('../package.json') as { version?: unknown }).version ?? '1.1.0')
   } catch {
-    return '1.0.5'
+    return '1.1.0'
   }
 })()
 
@@ -93,20 +96,38 @@ export function resolveExtractRoute(
 }
 
 export function isSubagentSession(session: Session): boolean {
-  const header = session.header as unknown as { parentSessionId?: unknown; agentType?: unknown }
+  const header = session.header as unknown as {
+    origin?: unknown
+    delegationDepth?: unknown
+    agentPreset?: unknown
+    parentSessionId?: unknown
+  }
+  if (header.origin === 'subagent' || header.origin === 'side') return true
+  if (typeof header.delegationDepth === 'number' && header.delegationDepth > 0) return true
+  if (header.agentPreset === 'memories-consolidator') return true
   return typeof header.parentSessionId === 'string' && header.parentSessionId.length > 0
 }
 
 interface SessionRuntimeState {
   pushedContext: boolean
   mode: 'on' | 'off'
-  lastRecalledUserSeq: number
+  lastRecalledKey: string
   recalledFactIds: Set<string>
   recalledEpisodeKeys: Set<string>
 }
 
 interface SettingsDomainLike {
   configure(presentation: { readonly auto: boolean }, fiber: unknown): () => void
+}
+
+function extractTextContent(content: unknown): string {
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((b): b is { type: 'text'; text: string } => typeof b === 'object' && b !== null && b.type === 'text' && typeof (b as { text?: unknown }).text === 'string')
+    .map((b) => b.text)
+    .join('\n')
+    .trim()
 }
 
 /** Extract user/assistant text turns from a live DSH `Session` starting after `afterSeq`. */
@@ -123,15 +144,7 @@ function collectSessionTurns(session: Session, afterSeq = 0): TurnInput[] {
     try {
       const msg = deriveEventMessage(event)
       if (msg === null) continue
-      const text = typeof msg.content === 'string'
-        ? msg.content
-        : Array.isArray(msg.content)
-          ? msg.content
-              .filter((b): b is { type: 'text'; text: string } => typeof b === 'object' && b !== null && b.type === 'text' && typeof (b as { text?: unknown }).text === 'string')
-              .map((b) => b.text)
-              .join('\n')
-          : ''
-      const clean = text.trim()
+      const clean = extractTextContent(msg.content)
       if (clean.length === 0) continue
       turns.push({
         seq: Number(seq),
@@ -146,12 +159,28 @@ function collectSessionTurns(session: Session, afterSeq = 0): TurnInput[] {
   return turns
 }
 
-/** Extract the latest user turn `(seq, text)` from `agent.session`. */
-function latestUserTurn(session: Session): { readonly seq: number; readonly text: string } | undefined {
+/** Extract the latest user turn `(key, text)` from `decision.messages` first, falling back to `agent.session`. */
+function latestUserTurnForStep(
+  session: Session,
+  decisionMessages?: readonly RequestMessage[],
+): { readonly key: string; readonly text: string } | undefined {
+  if (decisionMessages !== undefined) {
+    for (let i = decisionMessages.length - 1; i >= 0; i -= 1) {
+      const msg = decisionMessages[i]
+      if (msg === undefined || msg.role !== 'user') continue
+      const src = (msg as unknown as { source?: { kind?: unknown } }).source
+      if (src?.kind !== 'user') continue
+      const clean = extractTextContent(msg.content)
+      if (clean.length === 0) continue
+      const id = (msg as unknown as { id?: unknown }).id
+      const key = typeof id === 'string' && id.length > 0 ? `msg:${id}` : `msg:${clean.slice(0, 80)}`
+      return { key, text: clean }
+    }
+  }
   const turns = collectSessionTurns(session, 0)
   for (let i = turns.length - 1; i >= 0; i -= 1) {
     const turn = turns[i]
-    if (turn?.role === 'user') return { seq: turn.seq, text: turn.text }
+    if (turn?.role === 'user') return { key: `seq:${turn.seq}`, text: turn.text }
   }
   return undefined
 }
@@ -168,8 +197,15 @@ export class MemoriesRuntime {
   private readonly sessionStates = new Map<string, SessionRuntimeState>()
   private readonly extractTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly idleAgents = new Map<string, Agent>()
+  private readonly idleSince = new Map<string, number>()
   private readonly extractingSessions = new Set<string>()
   private readonly loggedPeakDefer = new Set<string>()
+  private readonly cappedRetries = new Map<string, number>()
+  private readonly cappedCooldownUntil = new Map<string, number>()
+  private quotaCooldownUntil = 0
+  private quotaBackoffMinutes = 0
+  private lastKnownRoute: ResolvedExtractRoute | undefined
+  private readyPromise: Promise<void> = Promise.resolve()
   private periodicTimer: ReturnType<typeof setTimeout> | undefined
   private warmTimer: ReturnType<typeof setTimeout> | undefined
   private disposed = false
@@ -185,11 +221,16 @@ export class MemoriesRuntime {
       memoriesDir: this.deployment.memoriesDir,
       dshHome: this.deployment.dshHome,
       projectRootMarkers: this.deployment.projectRootMarkers,
+      projectRootOverrides: this.deployment.projectRootOverrides,
       dense: { enabled: s.denseEnabled, url: s.denseUrl, model: s.denseModel },
       barkConfigPath: s.barkConfigPath,
       barkGroup: s.barkGroup,
     })
     this.sync = new StoreSyncService({ engine: this.engine, settings: readSettings, log })
+  }
+
+  setReadyPromise(promise: Promise<void>): void {
+    this.readyPromise = promise
   }
 
   get settings(): MemoriesSettings {
@@ -220,8 +261,7 @@ export class MemoriesRuntime {
           this.loggedWarmUnavailable = false
           this.log.info('dsh-cross-memory: warmed %d fact vectors (%d already up to date)', embedded, skipped)
         } else if (!this.loggedWarmUnavailable) {
-          const c = this.engine.db.counts()
-          const missing = Math.max(0, c.activeFacts - c.vectors)
+          const missing = this.engine.db.countMissingFactVectors(s.denseModel)
           if (missing > 0) {
             this.loggedWarmUnavailable = true
             this.log.warn('dsh-cross-memory: vector warm skipped (%d active facts missing vectors; check Ollama at %s)', missing, s.denseUrl)
@@ -235,7 +275,7 @@ export class MemoriesRuntime {
   private stateOf(sessionId: string): SessionRuntimeState {
     let state = this.sessionStates.get(sessionId)
     if (state === undefined) {
-      state = { pushedContext: false, mode: 'on', lastRecalledUserSeq: -1, recalledFactIds: new Set(), recalledEpisodeKeys: new Set() }
+      state = { pushedContext: false, mode: 'on', lastRecalledKey: '', recalledFactIds: new Set(), recalledEpisodeKeys: new Set() }
       this.sessionStates.set(sessionId, state)
     }
     return state
@@ -245,7 +285,7 @@ export class MemoriesRuntime {
     const st = this.sessionStates.get(session.id)
     if (st !== undefined) {
       st.pushedContext = false
-      st.lastRecalledUserSeq = -1
+      st.lastRecalledKey = ''
       st.recalledFactIds.clear()
       st.recalledEpisodeKeys.clear()
     }
@@ -254,7 +294,10 @@ export class MemoriesRuntime {
   forgetSession(sessionId: string): void {
     this.sessionStates.delete(sessionId)
     this.idleAgents.delete(sessionId)
+    this.idleSince.delete(sessionId)
     this.loggedPeakDefer.delete(sessionId)
+    this.cappedRetries.delete(sessionId)
+    this.cappedCooldownUntil.delete(sessionId)
   }
 
   setSessionMode(session: Session, arg: string): string {
@@ -265,7 +308,8 @@ export class MemoriesRuntime {
   }
 
   /** Build append-only injection messages for one step without mutating prefix history. */
-  async injectionsForStep(agent: Agent): Promise<UserMessage[]> {
+  async injectionsForStep(agent: Agent, decisionMessages?: readonly RequestMessage[]): Promise<UserMessage[]> {
+    await this.readyPromise
     const s = this.settings
     if (s.recallMode === 'off') return []
     const st = this.stateOf(agent.session.id)
@@ -293,10 +337,11 @@ export class MemoriesRuntime {
     }
 
     if (s.recallMode !== 'on-demand') return messages
-    const latest = latestUserTurn(agent.session)
-    if (latest === undefined || latest.seq === st.lastRecalledUserSeq) return messages
-    st.lastRecalledUserSeq = latest.seq
+    const latest = latestUserTurnForStep(agent.session, decisionMessages)
+    if (latest === undefined || latest.key === st.lastRecalledKey) return messages
+    st.lastRecalledKey = latest.key
 
+    const remainingFacts = Math.max(0, s.recallMaxPerConversation - st.recalledFactIds.size)
     this.engine.dense = { enabled: s.denseEnabled, url: s.denseUrl, model: s.denseModel }
     const recall = await this.engine.autoRecall(latest.text, scopeIds, {
       alreadyRecalledIds: st.recalledFactIds,
@@ -305,7 +350,7 @@ export class MemoriesRuntime {
       minQueryChars: s.recallMinQueryChars,
       minTerms: s.recallMinTerms,
       minScore: s.recallMinScore,
-      maxFacts: s.recallMaxPerConversation,
+      maxFacts: remainingFacts,
       maxBytes: s.recallMaxBytes,
       ragRecall: s.ragRecall,
       ragBytes: s.ragRecallBytes,
@@ -325,7 +370,7 @@ export class MemoriesRuntime {
         content: [{ type: 'text', text: recall.text }],
         source: { kind: MEMORY_SOURCE_KIND, form: 'recall' },
       }))
-      const qPreview = latest.text.replace(/\s+/gu, ' ').slice(0, 40)
+      const qPreview = redactSecrets(latest.text).replace(/\s+/gu, ' ').slice(0, 40)
       const titles = recall.recalledHits.slice(0, 3).map((h) => h.title.slice(0, 30)).join(' | ')
       this.log.info(
         'dsh-cross-memory: session %s recalled %d facts + %d episodes%s (q=%s)',
@@ -355,72 +400,140 @@ export class MemoriesRuntime {
     return res.indexed
   }
 
-  /** Run entity-scoped LLM extraction on an idle session if enabled & unmined turns exist. */
-  async extractSession(agent: Agent, force = false): Promise<string> {
-    const s = this.settings
-    if (!force && !s.autoExtract) return 'autoExtract disabled'
-    if (!force && peakDelayMs(s.peakHours) > 0) return 'deferred (peakHours)'
-    if (this.extractingSessions.has(agent.session.id)) return 'already extracting'
+  private async runExtractionPass(
+    sessionId: string,
+    scopeId: string,
+    route: ResolvedExtractRoute,
+    s: MemoriesSettings,
+    force: boolean,
+  ): Promise<string> {
+    if (!force && Date.now() < this.quotaCooldownUntil) return 'deferred (quota cooldown)'
+    if (!force && Date.now() < (this.cappedCooldownUntil.get(sessionId) ?? 0)) return 'deferred (capped backoff)'
 
     const llm = this.ctx.get('llm') as LlmRuntime | undefined
     if (llm === undefined) return 'no llm service'
+
+    const wm = this.engine.db.getWatermark(sessionId)
+    const afterSeq = wm?.lastExtractedSeq ?? 0
+    const allTurns = this.engine.db.listSessionTurns(sessionId, afterSeq + 1)
+    if (allTurns.length === 0) return 'no new turns'
+
+    const slice: typeof allTurns = []
+    let inputChars = 0
+    for (const turn of allTurns) {
+      if (slice.length >= s.extractWindowMessages) break
+      const cost = Math.min(turn.text.length, 3_000)
+      if (slice.length > 0 && inputChars + cost > s.extractMaxInputChars) break
+      slice.push(turn)
+      inputChars += cost
+    }
+    const turnInputs: TurnInput[] = slice.map((t) => ({ seq: t.seq, role: t.role, text: t.text, ts: t.ts }))
+    const turnIdBySeq = new Map(slice.map((t) => [t.seq, t.id]))
+    const turnTsBySeq = new Map(slice.map((t) => [t.seq, t.ts]))
+    const prompt = this.engine.buildExtractionPrompt(turnInputs, scopeId, s.recordScope)
+
+    const genOptions: GenerateOptions = {
+      provider: route.provider,
+      model: route.model,
+      messages: [createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: MEMORY_SOURCE_KIND, form: 'recall' } })],
+      maxTokens: s.extractMaxOutputTokens,
+      purpose: 'compaction',
+      ...sessionId.length > 0 ? { sessionId: sessionId as NonNullable<GenerateOptions['sessionId']> } : {},
+      signal: AbortSignal.timeout(s.extractTimeoutMs),
+      ...route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort },
+    }
+    const assembler = new BlockAssembler()
+    try {
+      for await (const ev of llm.stream(genOptions)) assembler.push(ev)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (s.pauseOnQuotaError && /429|quota|rate.?limit|overloaded|insufficient/iu.test(msg)) {
+        const nextMins = this.quotaBackoffMinutes > 0
+          ? Math.min(s.quotaCooldownMaxMinutes, this.quotaBackoffMinutes * 2)
+          : s.quotaCooldownMinutes
+        this.quotaBackoffMinutes = Math.max(1, nextMins)
+        this.quotaCooldownUntil = Date.now() + this.quotaBackoffMinutes * 60_000
+      }
+      throw err
+    }
+
+    const finish = assembler.finish
+    if (finish.kind === 'error' || finish.kind === 'aborted') {
+      const reason = String((finish as { failure?: { message?: unknown; code?: unknown } }).failure?.message ?? finish.kind)
+      if (s.pauseOnQuotaError && /429|quota|rate.?limit|overloaded|insufficient/iu.test(reason)) {
+        const nextMins = this.quotaBackoffMinutes > 0
+          ? Math.min(s.quotaCooldownMaxMinutes, this.quotaBackoffMinutes * 2)
+          : s.quotaCooldownMinutes
+        this.quotaBackoffMinutes = Math.max(1, nextMins)
+        this.quotaCooldownUntil = Date.now() + this.quotaBackoffMinutes * 60_000
+      }
+      this.log.warn('dsh-cross-memory: extract aborted/error (%s) for %s; watermark preserved', reason.slice(0, 120), sessionId.slice(0, 12))
+      return `failed (${finish.kind})`
+    }
+
+    this.quotaBackoffMinutes = 0
+    this.quotaCooldownUntil = 0
+
+    const replyText = assembler.blocks()
+      .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n')
+
+    const parsed = parseExtractionResponseDetailed(replyText, new Date(), s.extractMaxMemories)
+    if (finish.kind === 'max-tokens' || !parsed.ok) {
+      const hits = (this.cappedRetries.get(sessionId) ?? 0) + 1
+      this.cappedRetries.set(sessionId, hits)
+      const waitMs = cappedBackoffMs(hits, Math.max(0, s.extractIntervalMinutes * 60_000))
+      this.cappedCooldownUntil.set(sessionId, Date.now() + waitMs)
+      this.log.warn(
+        'dsh-cross-memory: extract %s for %s; watermark preserved (retry #%d)',
+        finish.kind === 'max-tokens' ? 'hit max-tokens' : 'returned invalid JSON',
+        sessionId.slice(0, 12),
+        hits,
+      )
+      return finish.kind === 'max-tokens' ? 'capped (max-tokens)' : 'invalid reply'
+    }
+
+    this.cappedRetries.delete(sessionId)
+    this.cappedCooldownUntil.delete(sessionId)
+
+    const outcomes = await this.engine.ingestExtractionReply(
+      replyText,
+      scopeId,
+      sessionId,
+      turnIdBySeq,
+      undefined,
+      s.extractMaxMemories,
+      Date.now(),
+      turnTsBySeq,
+    )
+    const maxSeq = slice[slice.length - 1]?.seq ?? afterSeq
+    this.engine.db.upsertWatermark({ sessionId, lastExtractedSeq: maxSeq, scopeId })
+    if (outcomes.some((o) => o.action !== 'noop')) this.notifyWrite()
+    const summary = `extracted ${outcomes.length} items from ${sessionId.slice(0, 12)}`
+    this.log.info('dsh-cross-memory: %s', summary)
+    return summary
+  }
+
+  /** Run entity-scoped LLM extraction on an idle session if enabled & unmined turns exist. */
+  async extractSession(agent: Agent, force = false): Promise<string> {
+    await this.readyPromise
+    const s = this.settings
+    if (!force && !s.autoExtract) return 'autoExtract disabled'
+    if (!force && peakDelayMs(s.peakHours) > 0) return 'deferred (peakHours)'
+    if (!force && Date.now() < this.quotaCooldownUntil) return 'deferred (quota cooldown)'
+    if (this.extractingSessions.has(agent.session.id)) return 'already extracting'
+    if (this.ctx.get('llm') === undefined) return 'no llm service'
 
     this.extractingSessions.add(agent.session.id)
     try {
       const scope = await this.resolveSessionScope(agent.session)
       await this.indexLiveSession(agent.session)
 
-      const wm = this.engine.db.getWatermark(agent.session.id)
-      const afterSeq = wm?.lastExtractedSeq ?? 0
-      const allTurns = this.engine.db.listSessionTurns(agent.session.id, afterSeq + 1)
-      if (allTurns.length === 0) return 'no new turns'
-
-      const slice: typeof allTurns = []
-      let inputChars = 0
-      for (const turn of allTurns) {
-        if (slice.length >= s.extractWindowMessages) break
-        if (slice.length > 0 && inputChars + turn.text.length > s.extractMaxInputChars) break
-        slice.push(turn)
-        inputChars += turn.text.length
-      }
-      const turnInputs: TurnInput[] = slice.map((t) => ({ seq: t.seq, role: t.role, text: t.text, ts: t.ts }))
-      const turnIdBySeq = new Map(slice.map((t) => [t.seq, t.id]))
-      const prompt = this.engine.buildExtractionPrompt(turnInputs, scope.scopeId, s.recordScope)
-
       const route = resolveExtractRoute(agent.session, s)
       if (route === undefined) return 'no model route available'
-
-      const genOptions: GenerateOptions = {
-        provider: route.provider,
-        model: route.model,
-        messages: [createUserMessage({ content: [{ type: 'text', text: prompt }], source: { kind: MEMORY_SOURCE_KIND, form: 'recall' } })],
-        maxTokens: s.extractMaxOutputTokens,
-        purpose: 'compaction',
-        sessionId: agent.session.id,
-        signal: AbortSignal.timeout(s.extractTimeoutMs),
-        ...route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort },
-      }
-      const assembler = new BlockAssembler()
-      for await (const ev of llm.stream(genOptions)) assembler.push(ev)
-      const replyText = assembler.blocks()
-        .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
-        .map((block) => block.text)
-        .join('\n')
-
-      const outcomes = await this.engine.ingestExtractionReply(
-        replyText,
-        scope.scopeId,
-        agent.session.id,
-        turnIdBySeq,
-        undefined,
-        s.extractMaxMemories,
-      )
-      const maxSeq = slice[slice.length - 1]?.seq ?? afterSeq
-      this.engine.db.upsertWatermark({ sessionId: agent.session.id, lastExtractedSeq: maxSeq, scopeId: scope.scopeId })
-      if (outcomes.length > 0) this.notifyWrite()
-      const summary = `extracted ${outcomes.length} items from ${agent.session.id.slice(0, 12)}`
-      this.log.info('dsh-cross-memory: %s', summary)
-      return summary
+      this.lastKnownRoute = route
+      return await this.runExtractionPass(agent.session.id, scope.scopeId, route, s, force)
     } finally {
       this.extractingSessions.delete(agent.session.id)
     }
@@ -433,6 +546,13 @@ export class MemoriesRuntime {
     const timer = setTimeout(() => {
       this.extractTimers.delete(id)
       const s = this.settings
+      const idleElapsed = Date.now() - (this.idleSince.get(id) ?? Date.now())
+      const minIdleMs = Math.max(0, s.minIdleHours * 3_600_000)
+      if (s.autoExtract && minIdleMs > 0 && idleElapsed + 1_000 < minIdleMs && !this.disposed && this.idleAgents.has(id)) {
+        const remaining = minIdleMs - idleElapsed
+        this.armIdleExtractTimer(agent, Math.min(remaining, 3_600_000), false)
+        return
+      }
       void this.extractSession(agent, false).then((summary) => {
         if (summary === 'deferred (peakHours)') {
           if (!this.loggedPeakDefer.has(id)) {
@@ -455,7 +575,10 @@ export class MemoriesRuntime {
       })
       if (checkCommitments) {
         void this.engine.checkDueCommitments({ enabled: s.noticesEnabled, quietHours: s.noticeQuietHours })
-          .then((res) => { if (res.sent || res.expiredCount > 0) this.notifyWrite() })
+          .then((res) => {
+            if (res.sent || res.expiredCount > 0) this.notifyWrite()
+            else if (res.dueCount > 0) this.log.warn('dsh-cross-memory: Bark notification failed (%s)', res.result?.reason ?? 'unknown')
+          })
           .catch(() => undefined)
       }
     }, Math.max(100, delayMs))
@@ -464,12 +587,15 @@ export class MemoriesRuntime {
   }
 
   private async sweepBacklogSessions(s: MemoriesSettings): Promise<void> {
-    if (this.disposed || !s.autoExtract || peakDelayMs(s.peakHours) > 0) return
+    await this.readyPromise
+    if (this.disposed || !s.autoExtract || peakDelayMs(s.peakHours) > 0 || Date.now() < this.quotaCooldownUntil) return
     let processed = 0
+    const minIdleMs = Math.max(0, s.minIdleHours * 3_600_000)
     for (const agent of this.idleAgents.values()) {
       if (this.disposed || processed >= s.maxSessionsPerPass) break
       const id = agent.session.id
       if (this.extractTimers.has(id) || this.extractingSessions.has(id)) continue
+      if (Date.now() - (this.idleSince.get(id) ?? 0) < minIdleMs) continue
       const wm = this.engine.db.getWatermark(id)
       if (wm === undefined || wm.lastIndexedSeq <= wm.lastExtractedSeq) continue
       try {
@@ -483,12 +609,36 @@ export class MemoriesRuntime {
         this.log.warn('dsh-cross-memory: periodic extract failed for %s: %s', id.slice(0, 12), err instanceof Error ? err.message : String(err))
       }
     }
+
+    if (this.disposed || processed >= s.maxSessionsPerPass) return
+    const fallbackRoute = (s.extractProvider.trim().length > 0 && s.extractModel.trim().length > 0)
+      ? { provider: s.extractProvider.trim(), model: s.extractModel.trim() }
+      : this.lastKnownRoute
+    if (fallbackRoute === undefined || this.ctx.get('llm') === undefined) return
+
+    const maxAgeMs = Math.max(0, s.maxAgeDays) * 86_400_000
+    const backlog = this.engine.db.listBacklogWatermarks({ minIdleMs, maxAgeMs, limit: s.maxSessionsPerPass * 4 })
+    for (const wm of backlog) {
+      if (this.disposed || processed >= s.maxSessionsPerPass) break
+      if (this.idleAgents.has(wm.sessionId) || this.extractTimers.has(wm.sessionId) || this.extractingSessions.has(wm.sessionId)) continue
+      if (Date.now() < (this.cappedCooldownUntil.get(wm.sessionId) ?? 0)) continue
+      this.extractingSessions.add(wm.sessionId)
+      try {
+        const summary = await this.runExtractionPass(wm.sessionId, wm.scopeId, fallbackRoute, s, false)
+        if (summary.startsWith('extracted ')) processed += 1
+      } catch (err) {
+        this.log.warn('dsh-cross-memory: backlog extract failed for %s: %s', wm.sessionId.slice(0, 12), err instanceof Error ? err.message : String(err))
+      } finally {
+        this.extractingSessions.delete(wm.sessionId)
+      }
+    }
   }
 
   scheduleIdleWork(agent: Agent): void {
     const id = agent.session.id
     this.cancelIdleWork(agent)
     this.idleAgents.set(id, agent)
+    this.idleSince.set(id, Date.now())
     void this.indexLiveSession(agent.session).catch(() => undefined)
     const s = this.settings
     const delay = backgroundDelayMs(s)
@@ -498,12 +648,18 @@ export class MemoriesRuntime {
   cancelIdleWork(agent: Agent): void {
     const id = agent.session.id
     this.idleAgents.delete(id)
+    this.idleSince.delete(id)
     this.loggedPeakDefer.delete(id)
     const timer = this.extractTimers.get(id)
     if (timer !== undefined) {
       clearTimeout(timer)
       this.extractTimers.delete(id)
     }
+  }
+
+  cancelAllExtractTimers(): void {
+    for (const timer of this.extractTimers.values()) clearTimeout(timer)
+    this.extractTimers.clear()
   }
 
   startPeriodicMaintenance(): void {
@@ -517,7 +673,10 @@ export class MemoriesRuntime {
     const timer = setTimeout(() => {
       const s = this.settings
       void this.engine.checkDueCommitments({ enabled: s.noticesEnabled, quietHours: s.noticeQuietHours })
-        .then((res) => { if (res.sent || res.expiredCount > 0) this.notifyWrite() })
+        .then((res) => {
+          if (res.sent || res.expiredCount > 0) this.notifyWrite()
+          else if (res.dueCount > 0) this.log.warn('dsh-cross-memory: Bark notification failed (%s)', res.result?.reason ?? 'unknown')
+        })
         .catch(() => undefined)
       void this.sweepBacklogSessions(s).catch(() => undefined)
       void this.engine.warmVectors(24).then(({ embedded, skipped }) => {
@@ -551,10 +710,13 @@ export class MemoriesRuntime {
     this.disposed = true
     if (this.periodicTimer !== undefined) clearTimeout(this.periodicTimer)
     if (this.warmTimer !== undefined) clearTimeout(this.warmTimer)
-    for (const timer of this.extractTimers.values()) clearTimeout(timer)
-    this.extractTimers.clear()
+    this.cancelAllExtractTimers()
+    this.sessionStates.clear()
     this.idleAgents.clear()
+    this.idleSince.clear()
     this.loggedPeakDefer.clear()
+    this.cappedRetries.clear()
+    this.cappedCooldownUntil.clear()
     this.sync.stop()
     this.engine.close()
   }
@@ -746,11 +908,17 @@ async function handleCommand(runtime: MemoriesRuntime, invocation: CommandInvoca
         return { kind: 'success', text: `Found ${logs.length} session logs. Run /memories backfill --apply to index into L3 turns (zero LLM cost).` }
       }
       let indexedTurns = 0
+      let skippedErrors = 0
       for (const l of logs) {
-        const res = await runtime.engine.indexSessionLogFile(l.file)
-        indexedTurns += res.indexed
+        try {
+          const res = await runtime.engine.indexSessionLogFile(l.file)
+          indexedTurns += res.indexed
+        } catch {
+          skippedErrors += 1
+        }
       }
-      return { kind: 'success', text: `Indexed ${indexedTurns} turns across ${logs.length} logs into L3 turns.` }
+      const errNote = skippedErrors > 0 ? ` (${skippedErrors} unreadable skipped)` : ''
+      return { kind: 'success', text: `Indexed ${indexedTurns} turns across ${logs.length} logs into L3 turns${errNote}.` }
     }
 
     case 'export': {
@@ -808,11 +976,18 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
 
   ctx.effect(() => () => activeRuntime.dispose(), 'dsh-cross-memory.lifecycle')
 
-  void activeRuntime.engine.initialize({ createBackup: true, indexSessions: false }).then(({ replay, migrated }) => {
+  const initPromise = activeRuntime.engine.initialize({ createBackup: true, indexSessions: false }).then(({ replay, migrated }) => {
     if (replay.opsApplied > 0) log.info('dsh-cross-memory: replayed %d remote ops into memory.db', replay.opsApplied)
     if (migrated !== undefined && !migrated.skipped) {
       log.info('dsh-cross-memory: migrated legacy store (facts=%d, rules=%d, vectors=%d)', migrated.facts, migrated.rules, migrated.vectorsImported)
       activeRuntime.notifyWrite()
+    }
+    const peakSpec = activeRuntime.settings.peakHours
+    if (peakSpec.length > 0) {
+      const parsedPeak = parsePeakHours(peakSpec)
+      if (parsedPeak.invalid.length > 0) {
+        log.warn('dsh-cross-memory: ignored invalid peakHours fragments: %s', parsedPeak.invalid.join(', '))
+      }
     }
     const c = activeRuntime.engine.db.counts()
     const s = activeRuntime.settings
@@ -833,6 +1008,7 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   }).catch((error: unknown) => {
     log.warn('dsh-cross-memory: init failed: %s', error instanceof Error ? error.message : String(error))
   })
+  activeRuntime.setReadyPromise(initPromise)
 
   activeRuntime.sync.startOrUpdate()
   activeRuntime.startPeriodicMaintenance()
@@ -885,6 +1061,8 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
     current = readTunables(config)
     activeRuntime.engine.dense = { enabled: current.denseEnabled, url: current.denseUrl, model: current.denseModel }
     activeRuntime.loggedWarmUnavailable = false
+    resetDenseCooldown()
+    if (!current.autoExtract) activeRuntime.cancelAllExtractTimers()
     activeRuntime.engine.barkConfigPath = current.barkConfigPath
     activeRuntime.engine.barkGroup = current.barkGroup
     syncRegistrations()
@@ -899,12 +1077,14 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
   })
 
   ctx.on('agent/disposed', ({ agent }) => {
+    if (isSubagentSession(agent.session)) return
     activeRuntime.cancelIdleWork(agent)
     activeRuntime.forgetSession(agent.session.id)
     Promise.resolve(activeRuntime.indexLiveSession(agent.session)).catch(() => undefined)
   })
 
   ctx.on('agent/created', ({ agent, source }: { agent: Agent; source: SessionStartSource }): undefined => {
+    if (isSubagentSession(agent.session)) return undefined
     if (source === 'clear' || source === 'compact') activeRuntime.resetInjection(agent.session)
     return undefined
   })
@@ -913,7 +1093,7 @@ export function apply(ctx: Context, config: MemoriesConfig = {}): void {
     const decision = await next()
     if (decision.kind === 'reject' || isSubagentSession(agent.session)) return decision
     try {
-      const additions = await activeRuntime.injectionsForStep(agent)
+      const additions = await activeRuntime.injectionsForStep(agent, decision.messages)
       const fresh = additions.filter((m) => !decision.messages.some((e) => e.id === m.id))
       return fresh.length === 0 ? decision : { ...decision, messages: [...decision.messages, ...fresh] }
     } catch (error) {

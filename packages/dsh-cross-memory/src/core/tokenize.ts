@@ -16,9 +16,12 @@ export const STOP_TERMS = new Set([
   'in', 'on', 'at', 'to', 'of', 'for', 'with', 'by', 'from', 'as', 'it',
   'this', 'that', 'what', 'how', 'when', 'where', 'why', 'which', 'who',
   'do', 'does', 'did', 'can', 'could', 'will', 'would', 'should', 'have', 'has',
-  '的', '了', '吗', '呢', '吧', '啊', '呀', '和', '与', '在', '是', '有', '就',
-  '我', '你', '他', '她', '它', '们', '这', '那', '什么', '怎么', '为什么', '怎么弄',
-  '上次', '之前', '请问', '帮我', '一下', '一个', '一些', '东西', '事情',
+  '什么', '怎么', '如何', '这个', '那个', '这些', '那些', '上次', '之前', '请问',
+  '帮我', '一下', '一个', '一些', '东西', '事情', '可以', '没有', '是不是', '好的',
+  '谢谢', '感谢', '知道', '看看', '继续', '问题', '情况', '这里', '那里', '这样', '那样',
+  '刚才', '刚刚', '那段', '这段', '对不', '不对', '看下', '我看', '现在', '已经',
+  '还是', '就是', '如果', '因为', '所以', '但是', '不过', '应该', '需要', '或者',
+  '然后', '其实', '目前', '另外', '我们', '你们', '他们', '开始', '觉得', '好像', '可能',
 ])
 
 /** Split an identifier into normalized sub-parts (`fooBar_baz/qux` -> `foobar`, `baz`, `qux`, `foo`, `bar`). */
@@ -69,7 +72,7 @@ export function tokenize(text: string): string[] {
 }
 
 /** Extract unique non-stop query terms preserving order. */
-export function queryTerms(text: string, maxTerms = 24): string[] {
+export function queryTerms(text: string, maxTerms = 24, fallbackOnAllStop = true): string[] {
   const seen = new Set<string>()
   const result: string[] = []
   for (const token of tokenize(text)) {
@@ -78,7 +81,7 @@ export function queryTerms(text: string, maxTerms = 24): string[] {
     result.push(token)
     if (result.length >= maxTerms) break
   }
-  if (result.length === 0) {
+  if (result.length === 0 && fallbackOnAllStop) {
     for (const token of tokenize(text)) {
       if (seen.has(token)) continue
       seen.add(token)
@@ -119,8 +122,8 @@ export interface CompiledFtsQuery {
 }
 
 /** Compile a natural-language query into FTS5 OR and AND match strings. */
-export function buildFtsQuery(query: string, maxTerms = 20): CompiledFtsQuery {
-  const terms = queryTerms(query, maxTerms)
+export function buildFtsQuery(query: string, maxTerms = 20, fallbackOnAllStop = true): CompiledFtsQuery {
+  const terms = queryTerms(query, maxTerms, fallbackOnAllStop)
   const quoted = terms.map(quoteFtsTerm).filter((item): item is string => item !== undefined)
   const unique = [...new Set(quoted)]
   if (unique.length === 0) return { terms: [], ftsOr: undefined, ftsAnd: undefined }
@@ -147,15 +150,18 @@ export function tokenJaccard(left: string, right: string): number {
 
 /** Patterns that look like credentials and must never enter memory or turn indexes. */
 const SECRET_PATTERNS: readonly RegExp[] = [
-  /\bgh[pousr]_[A-Za-z0-9]{16,}/gu,
+  /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})/gu,
   /\bglpat-[A-Za-z0-9_-]{16,}/gu,
   /\b(?:sk|pk|xox[baprs])-[A-Za-z0-9_-]{16,}/gu,
-  /\bAKIA[0-9A-Z]{16}\b/gu,
+  /\b(?:AIza[0-9A-Za-z_-]{35}|(?:AKIA|ASIA)[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,})\b/gu,
+  /[a-z][a-z0-9+.-]*:\/\/[^:\s/]+:[^@\s/]+@/giu,
+  /https?:\/\/api\.day\.app\/[A-Za-z0-9_-]{12,}/giu,
   /\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}\b/gu,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gu,
-  /\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret|token)\b\s*[:=]\s*["']?[^\s"',;]{8,}["']?/giu,
-  /(?:(?:管理|登录|管理员|默认|root|wifi|路由器)?(?:密码|口令))\s*(?:[:=：为是]\s*|\s+)(?![不无别空未缺占位示例])["'「『]?[A-Za-z0-9!@#$%^&*_.-]{4,}["'」』]?/giu,
-  /\bBearer\s+[\w.-]{20,}/gu,
+  /\b(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret|token)\b\s*[:=]\s*["']?(?![~./])[^\s"',;]{6,}["']?/giu,
+  /(?:(?:管理|登录|管理员|默认|root|wifi|路由器|邮箱|应用)?(?:密码|口令|授权码|密钥|秘钥|私钥|凭证))\s*(?:[:=：为是]\s*)(?![不无别空未缺占位示例~./])["'「『]?[A-Za-z0-9!@#$%^&*_.-]{4,}["'」』]?/giu,
+  /\b(?:Bearer\s+[\w.-]{20,}|Basic\s+[A-Za-z0-9+/=]{16,})/gu,
+  /^Cookie:\s*[^\r\n]+/gimu,
 ]
 
 /** Scrub credential-shaped strings before persisting text to SQLite or oplogs. */

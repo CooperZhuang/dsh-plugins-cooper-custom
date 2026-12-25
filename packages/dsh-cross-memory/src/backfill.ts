@@ -31,6 +31,7 @@ export interface BackfillMessage {
   readonly seq: number
   readonly role: 'user' | 'assistant'
   readonly text: string
+  readonly ts?: number
 }
 
 /** One persisted session, as far as backfill needs to know it. */
@@ -198,11 +199,17 @@ export function parseSessionLog(text: string, file: string, modifiedAt: number):
     if (Number.isFinite(seq) && seq > maxSeq) maxSeq = seq
     const type = event['type']
     if (type === 'session') {
+      const origin = event['origin']
+      const depth = event['delegationDepth']
+      const preset = event['agentPreset']
+      if (origin === 'subagent' || origin === 'side' || (typeof depth === 'number' && depth > 0) || preset === 'memories-consolidator') {
+        return undefined
+      }
       if (typeof event['id'] === 'string' && event['id'].length > 0) sessionId = event['id']
       if (typeof event['cwd'] === 'string' && event['cwd'].length > 0) cwd = event['cwd']
       continue
     }
-    if (type === 'request/header' && route === undefined) {
+    if (type === 'request/header') {
       const header = (event['data'] as { header?: { config?: { provider?: unknown; model?: unknown; reasoningEffort?: unknown } } } | undefined)?.header
       const config = header?.config
       if (typeof config?.provider === 'string' && typeof config.model === 'string'
@@ -216,6 +223,7 @@ export function parseSessionLog(text: string, file: string, modifiedAt: number):
       continue
     }
     if (type !== 'user/message' && type !== 'assistant/message') continue
+    const ts = typeof event['time'] === 'number' && Number.isFinite(event['time']) ? event['time'] : undefined
     const data = event['data'] as {
       content?: unknown
       source?: { kind?: unknown }
@@ -227,12 +235,12 @@ export function parseSessionLog(text: string, file: string, modifiedAt: number):
       if (data?.source?.kind !== 'user') continue
       const body = blockText(data?.content)
       if (body.length === 0) continue
-      messages.push({ seq: Number.isFinite(seq) ? seq : 0, role: 'user', text: body })
+      messages.push({ seq: Number.isFinite(seq) ? seq : 0, role: 'user', text: body, ...ts !== undefined ? { ts } : {} })
       continue
     }
     const body = blockText(data?.message?.content)
     if (body.length === 0) continue
-    messages.push({ seq: Number.isFinite(seq) ? seq : 0, role: 'assistant', text: body })
+    messages.push({ seq: Number.isFinite(seq) ? seq : 0, role: 'assistant', text: body, ...ts !== undefined ? { ts } : {} })
   }
   if (messages.length === 0) return undefined
   return {
@@ -314,10 +322,22 @@ export async function findSessionLogs(sessionsDir: string): Promise<{ file: stri
     }
     for (const entry of entries) {
       const path = join(dir, entry.name)
-      // Symlinks are followed: a workspace whose logs are linked in (a test
-      // scratch home, a relocated store) is still a history worth reading.
-      if (entry.isDirectory() || entry.isSymbolicLink()) {
+      // Symlinks are followed: distinguish symlink-to-directory vs symlink-to-file.
+      if (entry.isDirectory()) {
         await walk(path, depth + 1)
+        continue
+      }
+      if (entry.isSymbolicLink()) {
+        try {
+          const info = await stat(path)
+          if (info.isDirectory()) {
+            await walk(path, depth + 1)
+          } else if (info.isFile() && SESSION_LOG.test(entry.name)) {
+            found.push({ file: path, modifiedAt: info.mtimeMs })
+          }
+        } catch {
+          // broken symlink
+        }
         continue
       }
       if (!entry.isFile() || !SESSION_LOG.test(entry.name)) continue

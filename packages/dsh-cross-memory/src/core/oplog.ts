@@ -9,7 +9,7 @@
  *
  * @module dsh-cross-memory/core/oplog
  */
-import { appendFile, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, open, readdir, rename, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { CommitmentStatus, MemoryDb, MemoryKind, RuleEnforcement } from './db.js'
 import { ulid } from './ulid.js'
@@ -73,35 +73,49 @@ export async function appendOp(
   }
   const file = oplogFilePath(memoriesDir, op.host, now)
   await mkdir(join(memoriesDir, 'ops'), { recursive: true })
-  await appendFile(file, `${JSON.stringify(op)}\n`, 'utf8')
+  await appendFile(file, Buffer.from(`${JSON.stringify(op)}\n`, 'utf8'))
   db?.markOpApplied(op.opId, op.ts, op.host)
   return op
 }
 
-/** Apply a single parsed operation idempotently inside `db`. */
-function applyOneOp(db: MemoryDb, op: MemoryOp): void {
+/** Apply a single parsed operation idempotently inside `db` with LWW & tombstone protection. */
+function applyOneOp(db: MemoryDb, op: MemoryOp, entityIdRemap: Map<string, string>): void {
   const p = op.payload
   switch (op.type) {
     case 'scope.upsert': {
+      const scopeId = String(p['scopeId'] ?? '')
+      if (scopeId.length === 0) break
+      const existing = db.getScope(scopeId)
+      if (existing !== undefined && existing.updatedAt > op.ts) break
       db.upsertScope({
-        scopeId: String(p['scopeId'] ?? 'global'),
+        scopeId,
         kind: p['kind'] === 'project' ? 'project' : 'global',
         canonicalOrigin: String(p['canonicalOrigin'] ?? ''),
         displayName: String(p['displayName'] ?? ''),
-        rootPath: String(p['rootPath'] ?? ''),
+        // Keep this machine's local filesystem rootPath instead of overwriting with a peer OS path.
+        rootPath: existing !== undefined && existing.rootPath.length > 0 ? existing.rootPath : String(p['rootPath'] ?? ''),
         legacySlug: String(p['legacySlug'] ?? ''),
         updatedAt: typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts,
       })
       break
     }
     case 'persona.set': {
+      const existing = db.getMetaWithTs('persona_text')
+      if (existing !== undefined && existing.updatedAt > op.ts) break
       if (typeof p['text'] === 'string') db.setMeta('persona_text', p['text'], op.ts)
       if (typeof p['locked'] === 'boolean') db.setMeta('persona_locked', p['locked'] ? 'true' : 'false', op.ts)
       break
     }
     case 'rule.upsert': {
+      const id = typeof p['id'] === 'string' && p['id'].length > 0 ? p['id'] : undefined
+      if (id === undefined) break
+      const tombstoneAt = db.getTombstone('rule', id)
+      if (tombstoneAt !== undefined && tombstoneAt >= op.ts) break
+      const existing = db.getRule(id)
+      const opUpdatedAt = typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts
+      if (existing !== undefined && existing.updatedAt > opUpdatedAt) break
       db.upsertRule({
-        id: String(p['id'] ?? ulid(op.ts)),
+        id,
         scopeId: String(p['scopeId'] ?? 'global'),
         title: String(p['title'] ?? ''),
         body: String(p['body'] ?? ''),
@@ -111,19 +125,24 @@ function applyOneOp(db: MemoryDb, op: MemoryOp): void {
         source: String(p['source'] ?? 'user'),
         locked: p['locked'] === true,
         createdAt: typeof p['createdAt'] === 'number' ? p['createdAt'] : op.ts,
-        updatedAt: typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts,
+        updatedAt: opUpdatedAt,
       })
       break
     }
     case 'rule.delete': {
       const id = typeof p['id'] === 'string' ? p['id'] : ''
-      if (id.length > 0) db.deleteRule(id)
+      if (id.length === 0) break
+      const existing = db.getRule(id)
+      if (existing !== undefined && existing.updatedAt > op.ts) break
+      db.deleteRule(id)
+      db.recordTombstone('rule', id, op.ts)
       break
     }
     case 'entity.upsert': {
+      const incomingId = typeof p['id'] === 'string' && p['id'].length > 0 ? p['id'] : undefined
       const aliases = Array.isArray(p['aliases']) ? p['aliases'].filter((a): a is string => typeof a === 'string') : []
-      db.ensureEntity({
-        ...typeof p['id'] === 'string' ? { id: p['id'] } : {},
+      const resolved = db.ensureEntity({
+        ...incomingId !== undefined ? { id: incomingId } : {},
         scopeId: String(p['scopeId'] ?? 'global'),
         name: String(p['name'] ?? ''),
         kind: typeof p['kind'] === 'string' ? p['kind'] : 'concept',
@@ -131,15 +150,28 @@ function applyOneOp(db: MemoryDb, op: MemoryOp): void {
         aliases,
         now: op.ts,
       })
+      if (incomingId !== undefined && resolved.id !== incomingId) {
+        entityIdRemap.set(incomingId, resolved.id)
+      }
       break
     }
     case 'fact.upsert': {
+      const id = typeof p['id'] === 'string' && p['id'].length > 0 ? p['id'] : undefined
+      if (id === undefined) break
+      const tombstoneAt = db.getTombstone('fact', id)
+      if (tombstoneAt !== undefined && tombstoneAt >= op.ts) break
+      const existing = db.getFact(id)
+      const opUpdatedAt = typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts
+      if (existing !== undefined && existing.updatedAt > opUpdatedAt) break
+      const rawEntityId = typeof p['entityId'] === 'string' && p['entityId'].length > 0 ? p['entityId'] : undefined
+      const mappedEntityId = rawEntityId !== undefined ? (entityIdRemap.get(rawEntityId) ?? rawEntityId) : undefined
+      const validEntityId = mappedEntityId !== undefined && db.hasEntity(mappedEntityId) ? mappedEntityId : existing?.entityId
       const keys = Array.isArray(p['keys']) ? p['keys'].filter((k): k is string => typeof k === 'string') : []
       const tags = Array.isArray(p['tags']) ? p['tags'].filter((t): t is string => typeof t === 'string') : []
       db.upsertFact({
-        id: String(p['id'] ?? ulid(op.ts)),
+        id,
         scopeId: String(p['scopeId'] ?? 'global'),
-        entityId: typeof p['entityId'] === 'string' ? p['entityId'] : undefined,
+        entityId: validEntityId,
         kind: String(p['kind'] ?? 'fact') as MemoryKind,
         title: String(p['title'] ?? ''),
         body: String(p['body'] ?? ''),
@@ -158,33 +190,61 @@ function applyOneOp(db: MemoryDb, op: MemoryOp): void {
         permanent: p['permanent'] === true,
         legacyId: String(p['legacyId'] ?? ''),
         createdAt: typeof p['createdAt'] === 'number' ? p['createdAt'] : op.ts,
-        updatedAt: typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts,
+        updatedAt: opUpdatedAt,
+        uses: typeof p['uses'] === 'number' ? p['uses'] : 0,
+        lastUsedAt: typeof p['lastUsedAt'] === 'number' ? p['lastUsedAt'] : 0,
       })
       break
     }
     case 'fact.supersede': {
       const oldId = String(p['oldFactId'] ?? '')
       const newId = String(p['newFactId'] ?? '')
-      if (oldId.length > 0 && newId.length > 0) db.supersedeFact(oldId, newId, op.ts)
+      if (oldId.length > 0 && newId.length > 0) {
+        const existing = db.getFact(oldId)
+        if (existing !== undefined && existing.updatedAt <= op.ts) {
+          db.supersedeFact(oldId, newId, op.ts)
+        }
+      }
       break
     }
     case 'fact.archive': {
       const id = String(p['factId'] ?? '')
-      if (id.length > 0) db.archiveFact(id, p['archived'] !== false, op.ts)
+      if (id.length > 0) {
+        const existing = db.getFact(id)
+        if (existing !== undefined && existing.updatedAt <= op.ts) {
+          db.archiveFact(id, p['archived'] !== false, op.ts)
+        }
+      }
       break
     }
     case 'fact.delete': {
       const id = String(p['factId'] ?? '')
-      if (id.length > 0) db.deleteFact(id)
+      if (id.length === 0) break
+      const existing = db.getFact(id)
+      if (existing !== undefined && existing.updatedAt > op.ts) break
+      db.deleteFact(id)
+      db.recordTombstone('fact', id, op.ts)
       break
     }
     case 'edge.upsert': {
+      const id = typeof p['id'] === 'string' && p['id'].length > 0 ? p['id'] : undefined
+      if (id === undefined) break
+      const existing = db.getEdge(id)
+      if (existing !== undefined && existing.createdAt > op.ts) break
+      const rawFrom = String(p['fromEntityId'] ?? '')
+      const rawTo = String(p['toEntityId'] ?? '')
+      const fromEntityId = entityIdRemap.get(rawFrom) ?? rawFrom
+      const toEntityId = entityIdRemap.get(rawTo) ?? rawTo
+      if (fromEntityId.length === 0 || toEntityId.length === 0) break
+      if (!db.hasEntity(fromEntityId) || !db.hasEntity(toEntityId)) break
+      const rawFactId = typeof p['factId'] === 'string' && p['factId'].length > 0 ? p['factId'] : undefined
+      const factId = rawFactId !== undefined && db.hasFact(rawFactId) ? rawFactId : undefined
       db.upsertEdge({
-        id: typeof p['id'] === 'string' ? p['id'] : ulid(op.ts),
-        fromEntityId: String(p['fromEntityId'] ?? ''),
+        id,
+        fromEntityId,
         relation: String(p['relation'] ?? 'related'),
-        toEntityId: String(p['toEntityId'] ?? ''),
-        factId: typeof p['factId'] === 'string' ? p['factId'] : undefined,
+        toEntityId,
+        factId,
         validFrom: typeof p['validFrom'] === 'number' ? p['validFrom'] : op.ts,
         validTo: typeof p['validTo'] === 'number' ? p['validTo'] : undefined,
         createdAt: op.ts,
@@ -192,8 +252,20 @@ function applyOneOp(db: MemoryDb, op: MemoryOp): void {
       break
     }
     case 'commitment.upsert': {
+      const id = typeof p['id'] === 'string' && p['id'].length > 0 ? p['id'] : undefined
+      if (id === undefined) break
+      const existing = db.getCommitment(id)
+      const opUpdatedAt = typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts
+      if (existing !== undefined && existing.updatedAt > opUpdatedAt) {
+        const nextNotifiedAt = Math.max(existing.notifiedAt, typeof p['notifiedAt'] === 'number' ? p['notifiedAt'] : 0)
+        const nextNotifiedCount = Math.max(existing.notifiedCount, typeof p['notifiedCount'] === 'number' ? p['notifiedCount'] : 0)
+        if (nextNotifiedAt !== existing.notifiedAt || nextNotifiedCount !== existing.notifiedCount) {
+          db.upsertCommitment({ ...existing, notifiedAt: nextNotifiedAt, notifiedCount: nextNotifiedCount })
+        }
+        break
+      }
       db.upsertCommitment({
-        id: String(p['id'] ?? ulid(op.ts)),
+        id,
         scopeId: String(p['scopeId'] ?? 'global'),
         text: String(p['text'] ?? ''),
         status: (String(p['status'] ?? 'open') as CommitmentStatus),
@@ -204,28 +276,30 @@ function applyOneOp(db: MemoryDb, op: MemoryOp): void {
         notifiedAt: typeof p['notifiedAt'] === 'number' ? p['notifiedAt'] : 0,
         notifiedCount: typeof p['notifiedCount'] === 'number' ? p['notifiedCount'] : 0,
         createdAt: typeof p['createdAt'] === 'number' ? p['createdAt'] : op.ts,
-        updatedAt: typeof p['updatedAt'] === 'number' ? p['updatedAt'] : op.ts,
+        updatedAt: opUpdatedAt,
       })
       break
     }
     case 'commitment.status': {
       const id = String(p['id'] ?? '')
       const existing = id.length > 0 ? db.getCommitment(id) : undefined
-      if (existing !== undefined) {
-        db.upsertCommitment({
-          ...existing,
-          status: String(p['status'] ?? existing.status) as CommitmentStatus,
-          notifiedAt: typeof p['notifiedAt'] === 'number' ? p['notifiedAt'] : existing.notifiedAt,
-          notifiedCount: typeof p['notifiedCount'] === 'number' ? Math.max(existing.notifiedCount, p['notifiedCount']) : existing.notifiedCount,
-          updatedAt: op.ts,
-        })
-      }
+      if (existing === undefined) break
+      const nextNotifiedAt = typeof p['notifiedAt'] === 'number' ? Math.max(existing.notifiedAt, p['notifiedAt']) : existing.notifiedAt
+      const nextNotifiedCount = typeof p['notifiedCount'] === 'number' ? Math.max(existing.notifiedCount, p['notifiedCount']) : existing.notifiedCount
+      const notifyOnly = p['notifyOnly'] === true || op.ts < existing.updatedAt
+      db.upsertCommitment({
+        ...existing,
+        status: notifyOnly ? existing.status : (String(p['status'] ?? existing.status) as CommitmentStatus),
+        notifiedAt: nextNotifiedAt,
+        notifiedCount: nextNotifiedCount,
+        updatedAt: notifyOnly ? existing.updatedAt : op.ts,
+      })
       break
     }
   }
 }
 
-/** Replay all unseen operations from `<memoriesDir>/ops/*.jsonl` in deterministic timestamp+ULID order. */
+/** Replay all unseen operations from `<memoriesDir>/ops/*.jsonl` incrementally via `sync_cursors`. */
 export async function replayOplogs(db: MemoryDb, memoriesDir: string): Promise<ReplayStats> {
   const opsDir = join(memoriesDir, 'ops')
   let fileNames: string[]
@@ -235,10 +309,41 @@ export async function replayOplogs(db: MemoryDb, memoriesDir: string): Promise<R
     return { filesScanned: 0, opsApplied: 0, opsSkipped: 0 }
   }
   const pending: MemoryOp[] = []
+  const cursorUpdates: { readonly name: string; readonly offset: number }[] = []
   let opsSkipped = 0
   for (const name of fileNames) {
-    const raw = await readFile(join(opsDir, name), 'utf8')
-    for (const line of raw.split('\n')) {
+    const filePath = join(opsDir, name)
+    let fileSize = 0
+    try {
+      fileSize = (await stat(filePath)).size
+    } catch {
+      continue
+    }
+    const prevOffset = db.getSyncCursor(name)
+    const startOffset = fileSize < prevOffset ? 0 : prevOffset
+    if (fileSize === startOffset && startOffset > 0) continue
+
+    const length = fileSize - startOffset
+    let chunk = ''
+    let nextOffset = startOffset
+    if (length > 0) {
+      const fh = await open(filePath, 'r')
+      try {
+        const buf = Buffer.allocUnsafe(length)
+        const { bytesRead } = await fh.read(buf, 0, length, startOffset)
+        const slice = buf.subarray(0, bytesRead)
+        const lastNewline = slice.lastIndexOf(0x0a)
+        if (lastNewline < 0) continue
+        nextOffset = startOffset + lastNewline + 1
+        chunk = slice.subarray(0, lastNewline + 1).toString('utf8')
+      } finally {
+        await fh.close()
+      }
+    }
+    if (nextOffset !== prevOffset || startOffset === 0) {
+      cursorUpdates.push({ name, offset: nextOffset })
+    }
+    for (const line of chunk.split('\n')) {
       const trimmed = line.trim()
       if (trimmed.length === 0) continue
       let parsed: MemoryOp
@@ -255,19 +360,28 @@ export async function replayOplogs(db: MemoryDb, memoriesDir: string): Promise<R
       pending.push(parsed)
     }
   }
-  if (pending.length === 0) return { filesScanned: fileNames.length, opsApplied: 0, opsSkipped }
+  if (pending.length === 0 && cursorUpdates.length === 0) {
+    return { filesScanned: fileNames.length, opsApplied: 0, opsSkipped }
+  }
   pending.sort((a, b) => a.ts - b.ts || (a.opId < b.opId ? -1 : a.opId > b.opId ? 1 : 0))
+  const entityIdRemap = new Map<string, string>()
+  let opsApplied = 0
   db.transaction(() => {
     for (const op of pending) {
       if (db.hasAppliedOp(op.opId)) {
         opsSkipped += 1
         continue
       }
-      applyOneOp(db, op)
+      applyOneOp(db, op, entityIdRemap)
       db.markOpApplied(op.opId, op.ts, op.host ?? 'unknown')
+      opsApplied += 1
+    }
+    const now = Date.now()
+    for (const cu of cursorUpdates) {
+      db.setSyncCursor(cu.name, cu.offset, now)
     }
   })
-  return { filesScanned: fileNames.length, opsApplied: pending.length, opsSkipped }
+  return { filesScanned: fileNames.length, opsApplied, opsSkipped }
 }
 
 /** Atomic write helper for unidirectional Markdown exports. */

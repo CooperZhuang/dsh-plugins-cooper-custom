@@ -46,7 +46,17 @@ test('replayOplogs converges deterministically across two hosts and is idempoten
 
   const second = await replayOplogs(db, dir)
   assert.equal(second.opsApplied, 0)
-  assert.equal(second.opsSkipped, 2)
+  assert.equal(second.opsSkipped, 0)
+
+  await appendOp(dir, 'mac-book', 'fact.upsert', {
+    id: '01J00000000000000000000003',
+    scopeId: 'global',
+    title: 'Incremental Tail Op',
+    body: 'Appended after sync cursor.',
+  }, 3000)
+  const third = await replayOplogs(db, dir)
+  assert.equal(third.opsApplied, 1)
+  assert.equal(third.opsSkipped, 0)
 
   const exported = await exportMarkdownView(db, dir)
   assert.equal(exported.length >= 3, true)
