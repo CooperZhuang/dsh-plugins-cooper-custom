@@ -454,19 +454,24 @@ function createMover(ctx: MoveContext, config: SessionOpsConfig, log: LogFn): Mo
         report.dryRunOnly = true
         return report
       }
-      try {
-        await target.attachSession(sessionId)
-        report.attachedTo = String(target.id)
-      } catch (error) {
-        throw new Error(`cannot attach the session to workspace "${String(target.title)}": ${messageOf(error)}`)
-      }
+      // DSH 0.4.0 起一个会话只能被一个工作区记账：attachSession 会以
+      // WORKSPACE_SESSION_OWNED 拒绝仍被别的工作区记账的 id。所以必须先 detach
+      // 旧主，再 attach 目标（与官方文档一致：Moving a session between projects is
+      // two writes — detachSession on one project, attachSession on another）。
+      // 两步之间失败时，会话只是暂时未分组；再跑一次 move 走的就是这个 attach-only 分支。
       if (owner !== undefined) {
         try {
           await owner.detachSession(sessionId)
           report.detachedFrom = String(owner.id)
         } catch (error) {
-          report.detachError = messageOf(error)
+          throw new Error(`cannot detach the session from workspace "${String(owner.title)}": ${messageOf(error)}`)
         }
+      }
+      try {
+        await target.attachSession(sessionId)
+        report.attachedTo = String(target.id)
+      } catch (error) {
+        throw new Error(`cannot attach the session to workspace "${String(target.title)}": ${messageOf(error)}`)
       }
       try {
         report.dshReadback = await verify(sessionId)
@@ -546,22 +551,25 @@ function createMover(ctx: MoveContext, config: SessionOpsConfig, log: LogFn): Mo
     if (redirect.liveHeaderUpdated) report.liveHeaderUpdated = true
     if (redirect.registryHeaderCacheUpdated) report.registryHeaderCacheUpdated = true
 
-    // 3) 注册表成员：attach 目标、detach 原属。attachSession 会校验 header.cwd
+    // 3) 注册表成员：先 detach 原属，再 attach 目标。attachSession 会校验 header.cwd
     //    （刚改写过的），并在成功后把进程内的 canonical cwd 索引指向新路径。
+    //    DSH 0.4.0 起 attachSession 会以 WORKSPACE_SESSION_OWNED 拒绝仍被别的工作区
+    //    记账的 id，所以顺序必须是 detach → attach（旧版先 attach 再 detach 会失败）。
+    //    两步之间失败时，会话只是暂时未分组；再跑一次 move 会走 attach-only 分支补齐。
     const source = ownerOf(sessionId)
-    try {
-      await target.attachSession(sessionId)
-      report.attachedTo = String(target.id)
-    } catch (error) {
-      throw new Error(`the session log was moved, but attaching it to workspace "${String(target.title)}" failed: ${messageOf(error)}`)
-    }
     if (source !== undefined && String(source.id) !== String(target.id)) {
       try {
         await source.detachSession(sessionId)
         report.detachedFrom = String(source.id)
       } catch (error) {
-        report.detachError = messageOf(error)
+        throw new Error(`the session log was moved, but detaching it from workspace "${String(source.title)}" failed: ${messageOf(error)}`)
       }
+    }
+    try {
+      await target.attachSession(sessionId)
+      report.attachedTo = String(target.id)
+    } catch (error) {
+      throw new Error(`the session log was moved and detached from the source workspace, but attaching it to workspace "${String(target.title)}" failed: ${messageOf(error)}`)
     }
 
     // 记忆条目跟随（可选，默认关）：日志已搬成、注册表已换边之后才动记忆库，

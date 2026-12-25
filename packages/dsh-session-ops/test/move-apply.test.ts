@@ -142,6 +142,10 @@ function stubs(root, fromCwd, toCwd, sessionId) {
   ]
   for (const workspace of workspaces) {
     workspace.attachSession = async (id) => {
+      // DSH 0.4.0 起一个会话只能被一个工作区记账：别的 workspace 还记账就拒绝
+      // （WORKSPACE_SESSION_OWNED）。旧桩不查归属，会掩盖 attach→detach 的顺序错误。
+      const owner = workspaces.find((candidate) => candidate !== workspace && candidate.record.sessionIds.includes(id))
+      if (owner !== undefined) throw new Error(`cannot attach session '${id}': workspace '${owner.id}' already accounts it`)
       if (!workspace.record.sessionIds.includes(id)) workspace.record.sessionIds.push(id)
     }
     workspace.detachSession = async (id) => {
@@ -523,6 +527,80 @@ test('路由：move 在 cwd 已一致时只补注册表成员（归位 Ungrouped
     assert.equal(body.value.storage, undefined, 'attach-only must not touch the log')
     assert.deepEqual(workspaces[0].record.sessionIds, [sessionId])
     // 日志一个字节都没动。
+    assert.equal(readFileSync(logPath).equals(before), true)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('路由：move 在 cwd 已一致但旧工作区还记账时先 detach 再 attach', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-session-move-stale-owner-'))
+  const cwd = join(root, 'same-ws')
+  const oldCwd = join(root, 'old-ws')
+  const sessionId = 'session-stale-owner-1'
+  try {
+    mkdirSync(cwd, { recursive: true })
+    mkdirSync(oldCwd, { recursive: true })
+    mkdirSync(sessionDir(root, cwd, sessionId), { recursive: true })
+    const logPath = join(sessionDir(root, cwd, sessionId), 'session.v3.jsonl.zstd')
+    writeFileSync(logPath, syntheticLog(cwd, sessionId))
+    const before = readFileSync(logPath)
+
+    // 复现 0.4.0-alpha.1 下 session_move 的残留态：日志与 header 已指向目标工作区，
+    // 但注册表里还挂在旧工作区名下（attach 报 already accounts it）。
+    const workspaces = [
+      { id: 'ws-old', title: 'old-ws', defaultEnvironmentId: 'env-ws-old', sessionIds: [sessionId], record: { sessionIds: [sessionId] } },
+      { id: 'ws-same', title: 'same-ws', defaultEnvironmentId: 'env-ws-same', sessionIds: [], record: { sessionIds: [] } },
+    ]
+    for (const workspace of workspaces) {
+      workspace.attachSession = async (id) => {
+        const owner = workspaces.find((candidate) => candidate !== workspace && candidate.record.sessionIds.includes(id))
+        if (owner !== undefined) throw new Error(`cannot attach session '${id}': workspace '${owner.id}' already accounts it`)
+        if (!workspace.record.sessionIds.includes(id)) workspace.record.sessionIds.push(id)
+      }
+      workspace.detachSession = async (id) => {
+        workspace.record.sessionIds = workspace.record.sessionIds.filter((candidate) => candidate !== id)
+      }
+    }
+    const persistence = {
+      root,
+      compression: 'zstd',
+      tracker: { writers: new Map() },
+      async list() {
+        return [{ header: { type: 'session', version: 3, id: sessionId, createdAt: 1, isSeeded: false, delegationDepth: 0, cwd } }]
+      },
+      async open() {
+        return {
+          header: { cwd },
+          inheritedEventCount: 0,
+          async read() {
+            return { events: [] }
+          },
+          async close() {},
+        }
+      },
+    }
+    const registry = {
+      archivedSessionIds: [],
+      headers: new Map([[sessionId, { id: sessionId, cwd }]]),
+      environments: { mainDirectory: (id) => (id === 'env-ws-same' ? cwd : id === 'env-ws-old' ? oldCwd : undefined) },
+      list: () => workspaces,
+      get: (id) => workspaces.find((workspace) => workspace.id === id),
+    }
+    const { ctx, state } = stubCtx({ persistence, registry })
+    apply(ctx, {})
+    const res = fakeRes()
+    await moveRoute(state).handler(
+      fakeReq({ url: `${MOVE_API_PREFIX}/move`, method: 'POST', payload: { sessionId, targetWorkspace: 'same-ws' } }),
+      res.res,
+    )
+    const body = JSON.parse(res.out.body)
+    assert.equal(body.ok, true, res.out.body)
+    assert.equal(body.value.attachOnly, true)
+    assert.equal(body.value.attachedTo, 'ws-same')
+    assert.equal(body.value.detachedFrom, 'ws-old')
+    assert.deepEqual(workspaces[1].record.sessionIds, [sessionId])
+    assert.deepEqual(workspaces[0].record.sessionIds, [])
     assert.equal(readFileSync(logPath).equals(before), true)
   } finally {
     rmSync(root, { recursive: true, force: true })
