@@ -112,6 +112,7 @@ interface SessionRuntimeState {
   pushedContext: boolean
   mode: 'on' | 'off'
   lastRecalledKey: string
+  lastRecalledText: string
   recalledFactIds: Set<string>
   recalledEpisodeKeys: Set<string>
 }
@@ -275,7 +276,7 @@ export class MemoriesRuntime {
   private stateOf(sessionId: string): SessionRuntimeState {
     let state = this.sessionStates.get(sessionId)
     if (state === undefined) {
-      state = { pushedContext: false, mode: 'on', lastRecalledKey: '', recalledFactIds: new Set(), recalledEpisodeKeys: new Set() }
+      state = { pushedContext: false, mode: 'on', lastRecalledKey: '', lastRecalledText: '', recalledFactIds: new Set(), recalledEpisodeKeys: new Set() }
       this.sessionStates.set(sessionId, state)
     }
     return state
@@ -286,6 +287,7 @@ export class MemoriesRuntime {
     if (st !== undefined) {
       st.pushedContext = false
       st.lastRecalledKey = ''
+      st.lastRecalledText = ''
       st.recalledFactIds.clear()
       st.recalledEpisodeKeys.clear()
     }
@@ -338,8 +340,17 @@ export class MemoriesRuntime {
 
     if (s.recallMode !== 'on-demand') return messages
     const latest = latestUserTurnForStep(agent.session, decisionMessages)
-    if (latest === undefined || latest.key === st.lastRecalledKey) return messages
+    const normalizedText = latest === undefined ? '' : latest.text.replace(/\s+/gu, ' ').trim()
+    if (
+      latest === undefined
+      || latest.key === st.lastRecalledKey
+      || (normalizedText.length > 0 && normalizedText === st.lastRecalledText)
+    ) {
+      if (latest !== undefined) st.lastRecalledKey = latest.key
+      return messages
+    }
     st.lastRecalledKey = latest.key
+    st.lastRecalledText = normalizedText
 
     const remainingFacts = Math.max(0, s.recallMaxPerConversation - st.recalledFactIds.size)
     this.engine.dense = { enabled: s.denseEnabled, url: s.denseUrl, model: s.denseModel }
@@ -418,16 +429,26 @@ export class MemoriesRuntime {
     const allTurns = this.engine.db.listSessionTurns(sessionId, afterSeq + 1)
     if (allTurns.length === 0) return 'no new turns'
 
+    const priorCappedHits = this.cappedRetries.get(sessionId) ?? 0
+    const divisor = 2 ** Math.min(priorCappedHits, 4)
+    const effectiveWindowMessages = Math.max(2, Math.floor(s.extractWindowMessages / divisor))
+    const effectiveMaxInputChars = Math.max(2_000, Math.floor(s.extractMaxInputChars / divisor))
+    const perTurnCap = priorCappedHits > 0 ? Math.max(800, Math.floor(3_000 / divisor)) : 3_000
     const slice: typeof allTurns = []
     let inputChars = 0
     for (const turn of allTurns) {
-      if (slice.length >= s.extractWindowMessages) break
-      const cost = Math.min(turn.text.length, 3_000)
-      if (slice.length > 0 && inputChars + cost > s.extractMaxInputChars) break
+      if (slice.length >= effectiveWindowMessages) break
+      const cost = Math.min(turn.text.length, perTurnCap)
+      if (slice.length > 0 && inputChars + cost > effectiveMaxInputChars) break
       slice.push(turn)
       inputChars += cost
     }
-    const turnInputs: TurnInput[] = slice.map((t) => ({ seq: t.seq, role: t.role, text: t.text, ts: t.ts }))
+    const turnInputs: TurnInput[] = slice.map((t) => ({
+      seq: t.seq,
+      role: t.role,
+      text: priorCappedHits > 0 && t.text.length > perTurnCap ? t.text.slice(0, perTurnCap) : t.text,
+      ts: t.ts,
+    }))
     const turnIdBySeq = new Map(slice.map((t) => [t.seq, t.id]))
     const turnTsBySeq = new Map(slice.map((t) => [t.seq, t.ts]))
     const prompt = this.engine.buildExtractionPrompt(turnInputs, scopeId, s.recordScope)
@@ -486,9 +507,10 @@ export class MemoriesRuntime {
       const waitMs = cappedBackoffMs(hits, Math.max(0, s.extractIntervalMinutes * 60_000))
       this.cappedCooldownUntil.set(sessionId, Date.now() + waitMs)
       this.log.warn(
-        'dsh-cross-memory: extract %s for %s; watermark preserved (retry #%d)',
+        'dsh-cross-memory: extract %s for %s (window=%d); watermark preserved (retry #%d)',
         finish.kind === 'max-tokens' ? 'hit max-tokens' : 'returned invalid JSON',
         sessionId.slice(0, 12),
+        slice.length,
         hits,
       )
       return finish.kind === 'max-tokens' ? 'capped (max-tokens)' : 'invalid reply'

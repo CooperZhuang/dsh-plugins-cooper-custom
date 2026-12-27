@@ -378,3 +378,131 @@ test('contentless_delete FTS5 updates and deletes tolerate 64-bit shadow rowids 
   assert.equal(turn2.text, 'Edited turn prose')
   db.close()
 })
+
+test('tool-loop step fallback skips duplicate recall when msg:id transitions to session seq', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v112-step-dedup-'))
+  const storeDir = join(dir, 'memories')
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  const seed = new MemoryEngine({ memoriesDir: storeDir, host: 'mac' })
+  await seed.initialize()
+  await seed.writeFact({
+    scope: 'global',
+    title: '支付宝账单对账规矩',
+    body: '支付宝退款按原单挂回，不用新建条目。',
+    keys: ['支付宝', '账单'],
+  })
+  seed.close()
+
+  const root = new Context()
+  root.provide('tools', { register: () => () => undefined })
+  root.provide('commands', { register: () => () => undefined })
+  const p = root.plugin(plugin, {
+    ...MEMORIES_SETTINGS_DEFAULTS,
+    dshHome: dir,
+    memoriesDir: storeDir,
+    logFile: '',
+    autoExtract: false,
+    syncRemote: '',
+    denseEnabled: false,
+  })
+  await new Promise((r) => setTimeout(r, 80))
+
+  const eventMap = new Map<number, unknown>([
+    [1, { type: 'user/message', seq: 1, time: Date.now(), data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '支付宝账单退款怎么对账' }] } }],
+  ])
+  const agent = {
+    session: {
+      id: 'session-step-dedup-1',
+      header: { id: 'session-step-dedup-1', origin: 'user', version: 0, createdAt: Date.now() },
+      surface: { nodes: [1] },
+      eventAt: (seq: number) => eventMap.get(seq),
+    },
+  }
+
+  // Step 1: user message present in decision.messages -> msg:<id> key, emits <rules> (0) or <recall>
+  const userMsg = { id: 'u-step-1', role: 'user' as const, content: [{ type: 'text' as const, text: '支付宝账单退款怎么对账' }], source: { kind: 'user' as const } }
+  const s1 = await root.serial('agent/pre-step' as never, { agent } as never, async () => ({ kind: 'continue', messages: [userMsg] })) as { messages: { content: { text: string }[] }[] }
+  assert.equal(s1.messages.some((m) => (m.content[0]?.text ?? '').includes('<recall>')), true)
+
+  // Step 2 (tool loop): decision.messages only has assistant/tool result; fallback reads seq:1 from session
+  const toolMsg = { id: 't-step-2', role: 'tool' as const, content: [{ type: 'text' as const, text: 'tool output' }] }
+  const s2 = await root.serial('agent/pre-step' as never, { agent } as never, async () => ({ kind: 'continue', messages: [toolMsg] })) as { messages: unknown[] }
+  assert.equal(s2.messages.length, 1, 'step 2 must not re-inject <recall> when user turn text is unchanged')
+
+  // Subsequent distinct user message triggers recall cleanly
+  const nextUserMsg = { id: 'u-step-3', role: 'user' as const, content: [{ type: 'text' as const, text: '顺便查一下支付宝退款挂原单的日期' }], source: { kind: 'user' as const } }
+  const s3 = await root.serial('agent/pre-step' as never, { agent } as never, async () => ({ kind: 'continue', messages: [nextUserMsg] })) as { messages: { content: { text: string }[] }[] }
+  assert.equal(s3.messages.length, 1, 'already-recalled single fact and deduped text/no new hits stays clean')
+
+  await p.dispose?.()
+})
+
+test('runExtractionPass halves window slice on max-tokens retry and advances watermark', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-v112-maxtokens-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  const root = new Context()
+  const prompts: string[] = []
+  let callIndex = 0
+  root.provide('llm', {
+    async *stream(opts: { messages: { content: { text: string }[] }[] }) {
+      callIndex += 1
+      prompts.push(opts.messages[0]?.content[0]?.text ?? '')
+      if (callIndex === 1) {
+        yield { type: 'text-delta', index: 0, text: '{"items":[' }
+        yield { type: 'finish', reason: { kind: 'max-tokens' } }
+      } else {
+        yield { type: 'text-delta', index: 0, text: '{"items":[]}' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+    },
+  } as never)
+
+  const { MemoryLog } = await import('../log.js')
+  const settings = {
+    ...MEMORIES_SETTINGS_DEFAULTS,
+    memoriesDir: dir,
+    dshHome: dir,
+    logFile: '',
+    denseEnabled: false,
+    syncRemote: '',
+    extractWindowMessages: 8,
+    extractIntervalMinutes: 15,
+  }
+  const rt = new plugin.MemoriesRuntime(root, settings, () => settings, new MemoryLog({
+    info: () => undefined,
+    warn: () => undefined,
+    error: () => undefined,
+    debug: () => undefined,
+  }, () => false))
+  t.after(() => rt.dispose())
+
+  const evs = new Map<number, unknown>()
+  const nodes: number[] = []
+  for (let seq = 1; seq <= 10; seq += 1) {
+    nodes.push(seq)
+    evs.set(seq, seq % 2 === 1
+      ? { type: 'user/message', seq, time: 1000 + seq, data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: `User turn number ${seq} with technical detail` }] } }
+      : { type: 'assistant/message', seq, time: 1000 + seq, data: { message: { role: 'assistant', content: [{ type: 'text', text: `Assistant reply number ${seq} explaining solution` }] } } })
+  }
+  const fakeAgent = {
+    session: {
+      id: 'session-maxtok-1',
+      header: { id: 'session-maxtok-1', origin: 'user', version: 0, createdAt: Date.now() },
+      requestHeader: () => ({ config: { provider: 'deepseek-account', model: 'deepseek-flash' } }),
+      surface: { nodes },
+      eventAt: (seq: number) => evs.get(seq),
+    },
+  }
+
+  const first = await rt.extractSession(fakeAgent as never, true)
+  assert.equal(first, 'capped (max-tokens)')
+  assert.equal(rt.engine.db.getWatermark('session-maxtok-1')?.lastExtractedSeq, 0)
+  assert.equal((prompts[0]?.match(/\[seq=\d+\]/gu) ?? []).length, 8)
+
+  const second = await rt.extractSession(fakeAgent as never, true)
+  assert.match(second, /^extracted 0 items/u)
+  assert.equal((prompts[1]?.match(/\[seq=\d+\]/gu) ?? []).length, 4)
+  assert.equal(rt.engine.db.getWatermark('session-maxtok-1')?.lastExtractedSeq, 4)
+})
