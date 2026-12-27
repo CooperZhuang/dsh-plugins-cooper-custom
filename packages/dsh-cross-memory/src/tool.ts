@@ -22,7 +22,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { Context } from '@deepseek-ai/cordis'
 import type { MemoriesRuntime } from './index.js'
 import type { CommitmentStatus, FactRow } from './core/db.js'
-import { renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
+import { renderCompactHit, renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
 import { redactSecrets } from './core/tokenize.js'
 import { isWithin } from './workspace.js'
 
@@ -128,6 +128,7 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
       status: { type: 'string', enum: ['open', 'waiting', 'done', 'dropped'], description: 'commitment status.' },
       dueAt: { type: 'string', description: 'ISO date or epoch ms for commitment deadline.' },
       includeHistory: { type: 'boolean', description: 'search: include superseded historical facts.' },
+      compact: { type: 'boolean', description: 'search: return compact 1-line index entries without full body for progressive disclosure.' },
       forget: { type: 'boolean', description: 'rule: set true with id to delete a rule.' },
       query: { type: 'string', description: 'search/timeline/episodes query.' },
       id: { type: 'string', description: 'Target record id.' },
@@ -215,10 +216,11 @@ export function registerMemoryTool(ctx: Context, runtime: MemoriesRuntime): () =
           for (const hit of hits) {
             runtime.engine.recordFeedback('fact', hit.fact.id, 'used', session.id, safeQuery)
           }
+          const renderer = args.compact === true ? renderCompactHit : renderRetrievalHit
           return {
             ok: true,
             action: args.action,
-            message: [`${hits.length} ${hits.length === 1 ? 'memory' : 'memories'}:`, ...hits.map((h, i) => renderRetrievalHit(h, i))].join('\n'),
+            message: [`${hits.length} ${hits.length === 1 ? 'memory' : 'memories'}:`, ...hits.map((h, i) => renderer(h, i))].join('\n'),
             results: hits.map((h) => toResult(h.fact)),
           }
         }

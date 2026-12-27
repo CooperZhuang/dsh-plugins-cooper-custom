@@ -164,6 +164,18 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /^Cookie:\s*[^\r\n]+/gimu,
 ]
 
+const PRIVATE_TAG = /<private>[\s\S]*?<\/private>/giu
+const ECHOED_MEMORY_BLOCK = /<(?:rules|recall|open-commitments|memory-context)>[\s\S]*?<\/(?:rules|recall|open-commitments|memory-context)>/giu
+
+/** Strip `<private>...</private>` blocks and echoed memory injection tags before indexing/extraction. */
+export function stripPrivateAndMemoryTags(text: string): string {
+  return text
+    .replace(PRIVATE_TAG, '')
+    .replace(ECHOED_MEMORY_BLOCK, '')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim()
+}
+
 /** Scrub credential-shaped strings before persisting text to SQLite or oplogs. */
 export function redactSecrets(text: string): string {
   let clean = text

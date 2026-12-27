@@ -18,6 +18,7 @@ import { readFile, readdir, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
+import { stripPrivateAndMemoryTags } from './core/tokenize.js'
 
 /** The subset of `node:zlib` this module uses, typed structurally. */
 interface ZstdApi {
@@ -233,12 +234,12 @@ export function parseSessionLog(text: string, file: string, modifiedAt: number):
       // A memory block or a recall delta is a user message too; only prose the
       // human wrote may be mined.
       if (data?.source?.kind !== 'user') continue
-      const body = blockText(data?.content)
+      const body = stripPrivateAndMemoryTags(blockText(data?.content))
       if (body.length === 0) continue
       messages.push({ seq: Number.isFinite(seq) ? seq : 0, role: 'user', text: body, ...ts !== undefined ? { ts } : {} })
       continue
     }
-    const body = blockText(data?.message?.content)
+    const body = stripPrivateAndMemoryTags(blockText(data?.message?.content))
     if (body.length === 0) continue
     messages.push({ seq: Number.isFinite(seq) ? seq : 0, role: 'assistant', text: body, ...ts !== undefined ? { ts } : {} })
   }

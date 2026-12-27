@@ -61,7 +61,7 @@ import type { FactRow, MemoryDb, MemoryKind, RuleEnforcement } from './db.js'
 import { upsertCommitment } from './commitments.js'
 import { appendOp } from './oplog.js'
 import { retrieveFacts } from './retrieve.js'
-import { redactSecrets, tokenJaccard } from './tokenize.js'
+import { redactSecrets, stripPrivateAndMemoryTags, tokenJaccard } from './tokenize.js'
 import { ulid } from './ulid.js'
 
 export interface TurnInput {
@@ -127,7 +127,7 @@ export function indexTurns(
 
   db.transaction(() => {
     for (const turn of turns) {
-      const clean = redactSecrets(turn.text).trim()
+      const clean = redactSecrets(stripPrivateAndMemoryTags(turn.text)).trim()
       if (clean.length === 0) continue
       const row = db.upsertTurn({
         sessionId,
@@ -217,7 +217,8 @@ export function buildExtractionPrompt(
       ].join('\n')
     : ''
   const transcript = turns
-    .map((t) => `[seq=${t.seq}] ${t.role.toUpperCase()}: ${redactSecrets(t.text).slice(0, 3000)}`)
+    .map((t) => `[seq=${t.seq}] ${t.role.toUpperCase()}: ${redactSecrets(stripPrivateAndMemoryTags(t.text)).slice(0, 3000)}`)
+    .filter((line) => !line.endsWith(': '))
     .join('\n\n')
   return [
     'Extract durable long-term memories from the conversation slice below as strict JSON.',
@@ -231,7 +232,8 @@ export function buildExtractionPrompt(
     '- "commitment": an explicit user promise or follow-up action item not yet finished.',
     'Rules:',
     '- Output ONLY valid JSON object: {"items":[...],"closeCommitments":["<optional_id>"]} with at most 12 high-value items.',
-    '- Each item: {"layer":"fact|rule|commitment","scope":"global|project","entity":"short entity name","aliases":["alt name"],"relations":[{"target":"other entity","relation":"depends_on|uses|replaces|part_of|related"}],"kind":"fact|preference|knowledge|failure|procedure","title":"concise <=80 chars","body":"1-4 self-contained sentences","keys":["search terms bilingual"],"tags":["tag"],"appliesTo":"when it applies","enforcement":"hard|soft","dueAt":"ISO date optional","sourceSeq":number}.',
+    '- Each item: {"layer":"fact|rule|commitment","scope":"global|project","entity":"short entity name","aliases":["alt name"],"relations":[{"target":"other entity","relation":"depends_on|uses|replaces|part_of|related"}],"kind":"fact|preference|knowledge|failure|procedure","durability":"durable|snapshot","title":"concise <=80 chars","body":"1-4 self-contained sentences","keys":["search terms bilingual"],"tags":["tag"],"appliesTo":"when it applies","enforcement":"hard|soft","dueAt":"ISO date optional","sourceSeq":number}.',
+    '- If the turns update or replace an earlier preference, version, port, endpoint, or decision, reuse the exact entity name and topic title so it cleanly supersedes the old fact.',
     '- Every item MUST stay faithful to the turns; reference `sourceSeq`. Resolve relative dates against today when possible.',
     '- If nothing durable was discussed, return {"items":[]}.',
     '',
@@ -316,8 +318,8 @@ export function parseExtractionResponseDetailed(raw: string, baseDate = new Date
   const out: ExtractedCandidate[] = []
   for (const item of rawItems) {
     if (out.length >= maxItems) break
-    const title = redactSecrets(String(item['title'] ?? '').replace(/\s+/gu, ' ').trim()).slice(0, 120)
-    const rawBody = redactSecrets(String(item['body'] ?? item['text'] ?? '').trim())
+    const title = redactSecrets(stripPrivateAndMemoryTags(String(item['title'] ?? ''))).replace(/\s+/gu, ' ').trim().slice(0, 120)
+    const rawBody = redactSecrets(stripPrivateAndMemoryTags(String(item['body'] ?? item['text'] ?? ''))).trim()
     if (title.length === 0 && rawBody.length === 0) continue
     const body = resolveRelativeTimes(rawBody.length > 0 ? rawBody : title, baseDate)
     const effectiveTitle = title.length > 0 ? title : body.slice(0, 80)
@@ -570,6 +572,7 @@ export async function reconcileCandidate(
       scopeId: targetScopeId,
       entityId: entityId ?? supersededPrev?.entityId,
       kind: candidate.kind,
+      durability: candidate.durability ?? 'durable',
       title: candidate.title,
       body: candidate.body,
       keys: mergedKeys,
@@ -595,6 +598,7 @@ export async function reconcileCandidate(
     scopeId: fact.scopeId,
     entityId: fact.entityId,
     kind: fact.kind,
+    durability: fact.durability,
     title: fact.title,
     body: fact.body,
     keys: fact.keys,

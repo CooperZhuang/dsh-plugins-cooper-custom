@@ -1,7 +1,7 @@
 {
   "name": "dsh-cross-memory",
   "description": "Cross-session memory for the DeepSeek Harness: project-scoped and global memories with an explicit memory tool, idle-time background extraction, consolidation, and layered summary injection",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "private": false,
   "publishConfig": {
     "access": "public"
@@ -81,22 +81,13 @@
   },
   "scripts": {
     "build": "node -e \"require('fs').rmSync('lib',{recursive:true,force:true})\" && tsc -p tsconfig.json && tsc -p tsconfig.client.json && node scripts/build-client.mts",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.scripts.json --noEmit",
     "test": "tsc -p tsconfig.json && tsc -p tsconfig.client.json && node scripts/build-client.mts && node --test lib/test/*.test.js",
     "smoke": "node scripts/activation-smoke.mts .",
-    "seed": "node scripts/seed.mts",
-    "eval": "node scripts/eval-extract.mts",
-    "eval:retrieval": "node scripts/eval-retrieval.mts",
-    "eval:backfill": "node scripts/eval-backfill.mts",
-    "eval:rotation": "node scripts/eval-rotation.mts",
-    "eval:coverage-projection": "node scripts/eval-coverage-projection.mts",
-    "eval:acceptance": "node scripts/eval-acceptance.mts",
-    "eval:recall-log": "node scripts/eval-recall-log.mts",
-    "report": "node scripts/report.mts",
+    "health": "node scripts/check-health.mts",
+    "verify:release": "node scripts/verify-release.mts",
     "prepare": "npm run build",
-    "eval:e2e": "node bench/e2e/run.mts",
     "eval:real": "node bench/real/run.mts",
-    "eval:real:sample": "node bench/real/sample.mts",
     "eval:real:author": "node bench/real/author.mts"
   },
   "peerDependencies": {

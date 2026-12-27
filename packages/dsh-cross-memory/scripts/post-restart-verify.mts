@@ -35,7 +35,7 @@ const installed = join(home, 'profiles', profile, 'node_modules', 'dsh-cross-mem
 function hostStarted(): number | undefined {
   try {
     const lines = execFileSync('ps', ['-eo', 'pid,lstart,command'], { encoding: 'utf8' })
-    const line = lines.split('\n').find((row) => row.includes('MacOS/DSH Desktop Beta --updated'))
+    const line = lines.split('\n').find((row) => row.includes('MacOS/DSH Desktop Beta') || row.includes('MacOS/DeepSeek Harness'))
     if (line === undefined) return undefined
     // `lstart` is "Mon Nov 23 14:04:00 2026" in local time; Date.parse does not
     // take that shape, so read the fields.
@@ -83,9 +83,8 @@ if (live) {
   console.log('  osascript -e \'quit app "DSH Desktop Beta"\' && sleep 2 && open -a "DSH Desktop Beta"')
 }
 
-console.log('\n重启后应达到的基线（数字不符就是回归）：')
-console.log('  node bench/inject-relevance.mts   # listed 20.4/会话、前 6 条相关 94.2%')
-console.log('  node bench/recall-quality.mts     # 需新会话产生日志，前 3 条平均 BM25 约 54.9')
-console.log('  node bench/verify-doc.mts         # 无 MISMATCH')
+console.log('\n重启后巡检命令：')
+console.log('  pnpm --dir packages/dsh-cross-memory run health -- --since-ready')
+console.log('  pnpm --dir packages/dsh-cross-memory run verify:release')
 console.log('\n离线复核（不依赖宿主是否重启）：')
-console.log('  cd packages/dsh-cross-memory && npm test')
+console.log('  cd packages/dsh-cross-memory && pnpm test')

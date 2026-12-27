@@ -25,7 +25,7 @@ import { autoRecallForTurn, renderFactDetail, renderSessionContext, retrieveEpis
 import type { EpisodeExcerpt, RetrievalHit, RetrieveOptions } from './retrieve.js'
 import { GLOBAL_SCOPE, resolveScopeIdentity } from './scope.js'
 import type { ScopeIdentity } from './scope.js'
-import { redactSecrets, tokenJaccard } from './tokenize.js'
+import { redactSecrets, stripPrivateAndMemoryTags, tokenJaccard } from './tokenize.js'
 import { ulid } from './ulid.js'
 
 export interface MemoryEngineOptions {
@@ -247,9 +247,9 @@ export class MemoryEngine {
     const effectiveScopeId = input.scope === 'global'
       ? 'global'
       : (input.scopeId ?? (scopeIdentity.kind === 'project' ? scopeIdentity.scopeId : 'global'))
-    const title = redactSecrets(input.title).trim().slice(0, 120)
-    const body = redactSecrets(input.body).trim()
-    const appliesTo = input.appliesTo !== undefined ? redactSecrets(input.appliesTo).trim() : ''
+    const title = redactSecrets(stripPrivateAndMemoryTags(input.title)).trim().slice(0, 120)
+    const body = redactSecrets(stripPrivateAndMemoryTags(input.body)).trim()
+    const appliesTo = input.appliesTo !== undefined ? redactSecrets(stripPrivateAndMemoryTags(input.appliesTo)).trim() : ''
     const keys = (input.keys ?? []).map((k) => redactSecrets(k).trim()).filter(Boolean)
     const tags = (input.tags ?? []).map((t) => redactSecrets(t).trim().toLowerCase()).filter(Boolean)
     const aliases = (input.aliases ?? []).map((a) => redactSecrets(a).trim()).filter(Boolean)
@@ -289,6 +289,7 @@ export class MemoryEngine {
         ...nearDup,
         entityId: entityId ?? nearDup.entityId,
         kind: input.kind ?? nearDup.kind,
+        durability: input.durability ?? nearDup.durability,
         keys: keys.length > 0 ? [...new Set([...nearDup.keys, ...keys])] : nearDup.keys,
         tags: tags.length > 0 ? [...new Set([...nearDup.tags, ...tags])] : nearDup.tags,
         appliesTo: appliesTo.length > 0 ? appliesTo : nearDup.appliesTo,
@@ -308,6 +309,7 @@ export class MemoryEngine {
         scopeId: effectiveScopeId,
         entityId: entityId ?? nearDup?.entityId,
         kind: input.kind ?? nearDup?.kind ?? 'fact',
+        durability: input.durability ?? nearDup?.durability ?? 'durable',
         title,
         body,
         keys,
@@ -498,6 +500,25 @@ export class MemoryEngine {
     } finally {
       this.warming = false
     }
+  }
+
+  async archiveStaleSnapshots(options: { readonly olderThanDays?: number; readonly dryRun?: boolean; readonly now?: number } = {}): Promise<{ readonly candidates: readonly FactRow[]; readonly archived: number }> {
+    const now = options.now ?? Date.now()
+    const olderThanDays = options.olderThanDays ?? 90
+    const cutoffMs = now - olderThanDays * 86_400_000
+    const candidates = this.db.listStaleSnapshotCandidates(cutoffMs)
+    if (options.dryRun === true || candidates.length === 0) {
+      return { candidates, archived: 0 }
+    }
+    let archived = 0
+    for (const f of candidates) {
+      if (this.db.archiveFact(f.id, true, now)) {
+        await appendOp(this.memoriesDir, this.host, 'fact.archive', { factId: f.id, archived: true }, now, this.db)
+        archived += 1
+      }
+    }
+    this.db.purgeDeadFactVectors(this.dense.model)
+    return { candidates, archived }
   }
 
   linkEntitiesAndEdges(now = Date.now()) {

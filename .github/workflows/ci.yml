@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         node: [24]
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +34,8 @@ jobs:
       - run: pnpm run typecheck
 
       - run: pnpm run test
+
+      - run: pnpm --dir packages/dsh-cross-memory run smoke
 
       # 每个包都必须能被 npm 打包（发布前的最小门禁）。
       - name: npm pack dry-run

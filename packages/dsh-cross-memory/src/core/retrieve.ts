@@ -477,6 +477,15 @@ export async function retrieveFacts(
     const inWindow = timeRange !== undefined && within(fact.validFrom || fact.updatedAt, timeRange)
     if (inWindow) rrfScore += 0.008
     if (fact.validTo !== undefined && !isTemporalQuery(trimmed)) rrfScore *= 0.85
+    if (fact.uses > 0) {
+      rrfScore *= 1 + Math.min(0.08, Math.log1p(fact.uses) * 0.025)
+    }
+    if (fact.durability === 'snapshot' && !fact.pinned && !fact.permanent && !inWindow && !isTemporalQuery(trimmed)) {
+      const ageDays = Math.max(0, (now - (fact.lastUsedAt || fact.updatedAt)) / 86_400_000)
+      if (ageDays > 14) {
+        rrfScore *= Math.max(0.55, 1 / (1 + Math.pow((ageDays - 14) / 30, 1.5)))
+      }
+    }
     if (fact.scopeId !== 'global') rrfScore += 0.0001
 
     const rawBm25 = lexicalById.get(id)?.bm25 ?? 0
@@ -796,6 +805,7 @@ export async function autoRecallForTurn(
   }
 
   const factLines: string[] = []
+  const overflowFacts: FactRow[] = []
   const recalledFactIds: string[] = []
   const recalledHits: { readonly id: string; readonly title: string; readonly score: number }[] = []
   let usedBytes = 0
@@ -803,17 +813,31 @@ export async function autoRecallForTurn(
   const factBudget = Math.max(0, maxBytes - frameOverhead)
 
   for (const hit of admitted) {
-    if (recalledFactIds.length >= maxFacts) break
     const dateTag = hit.fact.validTo !== undefined
       ? ` [historical ${formatLocalDate(hit.fact.validFrom)}..${formatLocalDate(hit.fact.validTo)}]`
       : ''
     const line = `- **${hit.fact.title}**${dateTag} (${hit.fact.kind}, id=${hit.fact.id}): ${hit.fact.body}`
     const cost = Buffer.byteLength(line) + 1
-    if (usedBytes + cost > factBudget) continue
+    if (recalledFactIds.length >= maxFacts || usedBytes + cost > factBudget) {
+      if (overflowFacts.length < 4) overflowFacts.push(hit.fact)
+      continue
+    }
     factLines.push(line)
     recalledFactIds.push(hit.fact.id)
     recalledHits.push({ id: hit.fact.id, title: hit.fact.title, score: hit.score })
     usedBytes += cost
+  }
+
+  const overflowLines: string[] = []
+  if (factLines.length > 0 && overflowFacts.length > 0) {
+    let overflowBytes = 0
+    for (const extra of overflowFacts) {
+      const line = `- [${extra.id}] ${extra.title} (${extra.kind})`
+      const cost = Buffer.byteLength(line) + 1
+      if (overflowBytes + cost > 320) break
+      overflowLines.push(line)
+      overflowBytes += cost
+    }
   }
 
   const wantedExcerpts = options.ragExcerpts ?? 3
@@ -857,6 +881,9 @@ export async function autoRecallForTurn(
   if (factLines.length > 0) {
     parts.push(...factLines)
   }
+  if (overflowLines.length > 0) {
+    parts.push('## More Relevant (call memory read <id>)', ...overflowLines)
+  }
   if (epLines.length > 0) {
     parts.push('## Related Past Turns', ...epLines)
   }
@@ -893,4 +920,10 @@ export function renderRetrievalHit(hit: RetrievalHit, index: number): string {
   const f = hit.fact
   const hist = f.validTo !== undefined ? ' [superseded]' : ''
   return `${index + 1}. [${f.scopeId}] ${f.title}${hist} (id=${f.id}, updated=${formatLocalDate(f.updatedAt)}, via=${hit.channels.join('+')})\n   ${f.body}`
+}
+
+export function renderCompactHit(hit: RetrievalHit, index: number): string {
+  const f = hit.fact
+  const hist = f.validTo !== undefined ? ' [superseded]' : ''
+  return `${index + 1}. [${f.scopeId}] ${f.title}${hist} (${f.kind}, id=${f.id}, updated=${formatLocalDate(f.updatedAt)}, via=${hit.channels.join('+')})`
 }

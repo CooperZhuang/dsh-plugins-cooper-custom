@@ -20,6 +20,9 @@ import { fileURLToPath } from 'node:url'
 import type { CommitmentStatus, MemoryKind } from './core/db.js'
 import { DEFAULT_DENSE_MODEL, DEFAULT_DENSE_URL, warmFactVectors } from './core/embeddings.js'
 import { MemoryEngine } from './core/engine.js'
+import { renderCompactHit, renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
+import { GLOBAL_SCOPE } from './core/scope.js'
+import { toMemoryDurability, toMemoryKind } from './types.js'
 
 const VALID_COMMITMENT_STATUSES = new Set<CommitmentStatus>(['open', 'waiting', 'done', 'dropped'])
 
@@ -30,9 +33,6 @@ function parseOptionalTimestamp(raw: unknown): number | undefined {
   const ms = /^-?\d+(\.\d+)?$/u.test(trimmed) ? Number(trimmed) : Date.parse(trimmed)
   return Number.isFinite(ms) ? ms : undefined
 }
-import { renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
-import { GLOBAL_SCOPE } from './core/scope.js'
-import { toMemoryDurability, toMemoryKind } from './types.js'
 
 const require = createRequire(import.meta.url)
 const PKG_VERSION: string = (() => {
@@ -87,6 +87,7 @@ export const MCP_TOOLS = [
         kind: { type: 'string', enum: ['fact', 'preference', 'knowledge', 'failure', 'procedure'] },
         tags: { type: 'array', items: { type: 'string' } },
         includeHistory: { type: 'boolean', description: 'Include superseded historical facts.' },
+        compact: { type: 'boolean', description: 'Return compact 1-line index entries (progressive disclosure) without full body.' },
         limit: { type: 'integer', minimum: 1, maximum: 25 },
       },
       additionalProperties: false,
@@ -280,7 +281,8 @@ async function executeTool(
         const hintLine = vocab.length === 0 ? '' : `\nAliases/tags in store: ${vocab.join(', ')}`
         return textResult(`No memories matched ${JSON.stringify(query)}.${hintLine}`)
       }
-      return textResult([`${hits.length} memories:`, ...hits.map((h, i) => renderRetrievalHit(h, i))].join('\n'))
+      const renderer = args['compact'] === true ? renderCompactHit : renderRetrievalHit
+      return textResult([`${hits.length} memories:`, ...hits.map((h, i) => renderer(h, i))].join('\n'))
     }
 
     case 'memory_read': {

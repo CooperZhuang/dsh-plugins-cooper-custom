@@ -14,6 +14,7 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { SQLInputValue } from 'node:sqlite'
 import { normalizeGitUrl } from '../git-origin.js'
+import type { MemoryDurability } from '../types.js'
 import { tokenizeForFts } from './tokenize.js'
 import { ulid } from './ulid.js'
 
@@ -64,6 +65,7 @@ export interface FactRow {
   readonly scopeId: string
   readonly entityId: string | undefined
   readonly kind: MemoryKind
+  readonly durability: MemoryDurability
   readonly title: string
   readonly body: string
   readonly keys: readonly string[]
@@ -201,6 +203,7 @@ CREATE TABLE IF NOT EXISTS facts (
   scope_id TEXT NOT NULL,
   entity_id TEXT REFERENCES entities(id) ON DELETE SET NULL,
   kind TEXT NOT NULL CHECK(kind IN ('fact', 'preference', 'knowledge', 'failure', 'procedure')) DEFAULT 'fact',
+  durability TEXT NOT NULL DEFAULT 'durable',
   title TEXT NOT NULL,
   body TEXT NOT NULL,
   keys_json TEXT NOT NULL DEFAULT '[]',
@@ -359,6 +362,7 @@ export function rowToFact(row: Record<string, unknown>): FactRow {
     scopeId: String(row['scope_id'] ?? 'global'),
     entityId: typeof row['entity_id'] === 'string' && row['entity_id'].length > 0 ? row['entity_id'] : undefined,
     kind: (String(row['kind'] ?? 'fact') as MemoryKind),
+    durability: row['durability'] === 'snapshot' ? 'snapshot' : 'durable',
     title: String(row['title'] ?? ''),
     body: String(row['body'] ?? ''),
     keys: parseJsonList(row['keys_json']),
@@ -448,7 +452,15 @@ export class MemoryDb {
     if (options?.allowSchemaMigration !== false) {
       this.migrateFtsIfNeeded()
       this.migrateCommitmentsIfNeeded()
-      this.db.exec('PRAGMA user_version = 3;')
+      this.migrateFactsDurabilityIfNeeded()
+      this.db.exec('PRAGMA user_version = 4;')
+    }
+  }
+
+  private migrateFactsDurabilityIfNeeded(): void {
+    const cols = this.db.prepare('PRAGMA table_info(facts)').all() as { name?: string }[]
+    if (!cols.some((c) => c.name === 'durability')) {
+      this.db.exec("ALTER TABLE facts ADD COLUMN durability TEXT NOT NULL DEFAULT 'durable';")
     }
   }
 
@@ -949,6 +961,7 @@ export class MemoryDb {
     readonly scopeId: string
     readonly entityId?: string | undefined
     readonly kind?: MemoryKind
+    readonly durability?: MemoryDurability
     readonly title: string
     readonly body: string
     readonly keys?: readonly string[]
@@ -980,14 +993,15 @@ export class MemoryDb {
       const appliesTo = input.appliesTo ?? ''
       this.db.prepare(`
         INSERT INTO facts(
-          id, scope_id, entity_id, kind, title, body, keys_json, tags_json, applies_to,
+          id, scope_id, entity_id, kind, durability, title, body, keys_json, tags_json, applies_to,
           confidence, source, source_session, source_turn_id, valid_from, valid_to, superseded_by,
           archived, pinned, permanent, legacy_id, created_at, updated_at, uses, last_used_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           scope_id = excluded.scope_id,
           entity_id = excluded.entity_id,
           kind = excluded.kind,
+          durability = excluded.durability,
           title = excluded.title,
           body = excluded.body,
           keys_json = excluded.keys_json,
@@ -1012,6 +1026,7 @@ export class MemoryDb {
         input.scopeId,
         input.entityId ?? null,
         input.kind ?? 'fact',
+        input.durability ?? 'durable',
         input.title,
         input.body,
         JSON.stringify(keys),
@@ -1111,6 +1126,19 @@ export class MemoryDb {
   countFactsByScope(): Map<string, number> {
     const rows = this.db.prepare('SELECT scope_id, COUNT(*) AS c FROM facts WHERE valid_to IS NULL AND archived = 0 GROUP BY scope_id').all() as { scope_id: string; c: number }[]
     return new Map(rows.map((r) => [r.scope_id, Number(r.c ?? 0)]))
+  }
+
+  listStaleSnapshotCandidates(cutoffMs: number, limit = 200): FactRow[] {
+    const rows = this.db.prepare(`
+      SELECT * FROM facts
+      WHERE valid_to IS NULL AND archived = 0
+        AND durability = 'snapshot'
+        AND pinned = 0 AND permanent = 0 AND uses = 0
+        AND updated_at < ?
+      ORDER BY updated_at ASC
+      LIMIT ?
+    `).all(cutoffMs, Math.max(1, Math.trunc(limit))) as Record<string, unknown>[]
+    return rows.map(rowToFact)
   }
 
   listActiveFactIds(options?: {

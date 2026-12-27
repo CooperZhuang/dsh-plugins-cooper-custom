@@ -25,11 +25,12 @@ import { Config, readTunables, resolveConfig } from './config.js'
 import type { MemoriesConfig, MemoriesSettings, ResolvedConfig } from './config.js'
 import { resetDenseCooldown } from './core/embeddings.js'
 import { MemoryEngine } from './core/engine.js'
+import { formatHealthReport, runMemoryHealthCheck } from './core/health.js'
 import { parseExtractionResponseDetailed } from './core/ingest.js'
 import type { TurnInput } from './core/ingest.js'
 import { isCatchAllDirectory } from './core/scope.js'
 import { renderFactDetail, renderRetrievalHit } from './core/retrieve.js'
-import { redactSecrets } from './core/tokenize.js'
+import { redactSecrets, stripPrivateAndMemoryTags } from './core/tokenize.js'
 import { MemoryLog, createFileSink, createLogExporter, pluginLogger } from './log.js'
 import { REMOTE_CONTRIBUTION, REMOTE_SERVICE, createRemoteService } from './remote.js'
 import type { TypertRegistryLike } from './remote.js'
@@ -145,7 +146,7 @@ function collectSessionTurns(session: Session, afterSeq = 0): TurnInput[] {
     try {
       const msg = deriveEventMessage(event)
       if (msg === null) continue
-      const clean = extractTextContent(msg.content)
+      const clean = stripPrivateAndMemoryTags(extractTextContent(msg.content))
       if (clean.length === 0) continue
       turns.push({
         seq: Number(seq),
@@ -171,7 +172,7 @@ function latestUserTurnForStep(
       if (msg === undefined || msg.role !== 'user') continue
       const src = (msg as unknown as { source?: { kind?: unknown } }).source
       if (src?.kind !== 'user') continue
-      const clean = extractTextContent(msg.content)
+      const clean = stripPrivateAndMemoryTags(extractTextContent(msg.content))
       if (clean.length === 0) continue
       const id = (msg as unknown as { id?: unknown }).id
       const key = typeof id === 'string' && id.length > 0 ? `msg:${id}` : `msg:${clean.slice(0, 80)}`
@@ -779,6 +780,8 @@ function helpText(): string {
     '  backfill [--apply]                index persisted .zst logs into L3 turns',
     '  export                            write Markdown snapshot to export/',
     '  skills | promote <n> | discard    manage staged skill drafts',
+    '  doctor                            run SQLite + log invariant health check',
+    '  prune [--dry-run] [--days N]     archive stale unused snapshot facts',
     '  stats                             store counters & paths',
   ].join('\n')
 }
@@ -946,6 +949,35 @@ async function handleCommand(runtime: MemoriesRuntime, invocation: CommandInvoca
     case 'export': {
       const files = await runtime.engine.exportMarkdown()
       return { kind: 'success', text: `Exported ${files.length} Markdown files under ${runtime.engine.memoriesDir}/export.` }
+    }
+
+    case 'doctor': {
+      const s = runtime.settings
+      const report = runMemoryHealthCheck({
+        memoriesDir: runtime.engine.memoriesDir,
+        logFile: runtime.deployment.logFile,
+        denseModel: s.denseModel,
+        db: runtime.engine.db,
+      })
+      return { kind: 'success', text: formatHealthReport(report) }
+    }
+
+    case 'prune': {
+      const dryRun = /\b--dry-run\b/iu.test(rest)
+      const daysMatch = /--days(?:=|\s+)(\d+)/iu.exec(rest)
+      const olderThanDays = daysMatch !== null ? Math.max(1, Number(daysMatch[1])) : 90
+      const res = await runtime.engine.archiveStaleSnapshots({ olderThanDays, dryRun })
+      if (res.archived > 0) runtime.notifyWrite()
+      if (dryRun) {
+        return {
+          kind: 'success',
+          text: `Dry-run: ${res.candidates.length} unused snapshot fact(s) older than ${olderThanDays}d would be archived.`,
+        }
+      }
+      return {
+        kind: 'success',
+        text: `Archived ${res.archived} of ${res.candidates.length} unused snapshot fact(s) older than ${olderThanDays}d.`,
+      }
     }
 
     case 'skills': {

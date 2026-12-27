@@ -24,6 +24,7 @@ const entry = pathToFileURL(join(pluginDir, 'lib', 'index.js')).href
 
 /** Minimal tool registry stand-in that validates each definition. */
 class Tools {
+  registered = new Map()
   constructor() {
     this.registered = new Map()
   }
@@ -39,6 +40,7 @@ class Tools {
 
 /** Minimal command registry stand-in. */
 class Commands {
+  registered = new Map()
   constructor() {
     this.registered = new Map()
   }
@@ -58,6 +60,7 @@ class Commands {
  * through the row's live references instead.
  */
 class SettingsDomain {
+  policies: any[] = []
   constructor() {
     this.policies = []
   }
@@ -69,6 +72,7 @@ class SettingsDomain {
 
 /** Minimal Typert registry stand-in: validates and records the contribution. */
 class Typert {
+  contributions: any[] = []
   constructor() {
     this.contributions = []
   }
@@ -129,7 +133,7 @@ await new Promise((settle) => setTimeout(settle, 200))
  * volatile fields are live references — is the public `effectiveConfig` getter
  * (the Loader reads it the same way in `_commitVolatile`).
  */
-const mounted = [...(ctx.registry.get(module)?.fibers ?? [])][0]?.effectiveConfig
+const mounted: any = [...(ctx.registry.get(module)?.fibers ?? [])][0]?.effectiveConfig
 
 /**
  * Commit a tunable change the way the Loader does.
@@ -140,7 +144,7 @@ const mounted = [...(ctx.registry.get(module)?.fibers ?? [])][0]?.effectiveConfi
  */
 const flip = (patch) => {
   for (const [key, value] of Object.entries(patch)) updateVolatile(mounted[key], createVolatile(value))
-  ctx.emit('loader/volatile-update', Object.keys(patch).map((key) => [key]))
+  ctx.emit('loader/volatile-update' as never, Object.keys(patch).map((key) => [key]) as never)
 }
 
 console.log('page policy:', settings.policies.map((policy) => JSON.stringify(policy.presentation)).join(', ') || '(none)')
@@ -221,6 +225,6 @@ if (remote !== undefined) {
 }
 
 await plugin.dispose?.()
-await root.stop?.()
+await (root as { stop?: () => Promise<void> }).stop?.()
 await rm(memoriesDir, { recursive: true, force: true })
 console.log('activation smoke OK')

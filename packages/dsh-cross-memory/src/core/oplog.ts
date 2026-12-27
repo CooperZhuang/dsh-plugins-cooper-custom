@@ -173,6 +173,7 @@ function applyOneOp(db: MemoryDb, op: MemoryOp, entityIdRemap: Map<string, strin
         scopeId: String(p['scopeId'] ?? 'global'),
         entityId: validEntityId,
         kind: String(p['kind'] ?? 'fact') as MemoryKind,
+        durability: p['durability'] === 'snapshot' ? 'snapshot' : 'durable',
         title: String(p['title'] ?? ''),
         body: String(p['body'] ?? ''),
         keys,

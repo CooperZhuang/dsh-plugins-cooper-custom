@@ -117,6 +117,10 @@ jobs:
 
       - run: pnpm run test
 
+      - name: Smoke test dsh-cross-memory
+        if: ${{ steps.target.outputs.package == 'dsh-cross-memory' }}
+        run: pnpm --dir packages/dsh-cross-memory run smoke
+
       - name: npm publish --dry-run
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
         working-directory: packages/${{ steps.target.outputs.package }}
