@@ -250,3 +250,37 @@ test('MemorySync retries on push collision (fetch-first) cleanly and computes de
   syncA2.dispose()
   syncB.dispose()
 })
+
+test('MemorySync init recovers cleanly when remote clone checked out CRLF under core.autocrlf=true', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-v1-crlf-sync-'))
+  const remote = join(root, 'remote.git')
+  const macDir = join(root, 'mac')
+  const winDir = join(root, 'win')
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+
+  await mkdir(remote, { recursive: true })
+  await exec('git', ['init', '--bare', '-b', 'main', remote])
+  await mkdir(macDir, { recursive: true })
+  const noopLog = { info: () => undefined, warn: () => undefined, decision: () => undefined }
+  const macSync = new MemorySync({ memoriesDir: macDir, remote, intervalMs: 0, debounceMs: 0, gitTimeoutMs: 10_000, networkTimeoutMs: 10_000, log: noopLog, host: 'mac-mini' })
+  await appendOp(macDir, 'mac-mini', 'rule.upsert', { id: 'R1', scopeId: 'global', title: 'Mac Rule', body: 'LF' }, 100)
+  const rMac1 = await macSync.run('mac-init')
+  assert.equal(rMac1.pushed, true, JSON.stringify(rMac1))
+
+  // Simulate Windows global `core.autocrlf=true` clone checking out `.gitignore` + `ops/mac-mini-*.jsonl` as CRLF
+  await exec('git', ['-c', 'core.autocrlf=true', 'clone', remote, winDir])
+  const winSync = new MemorySync({ memoriesDir: winDir, remote, intervalMs: 0, debounceMs: 0, gitTimeoutMs: 10_000, networkTimeoutMs: 10_000, log: noopLog, host: 'cooper-pc' })
+  await appendOp(winDir, 'cooper-pc', 'rule.upsert', { id: 'R2', scopeId: 'global', title: 'Win Rule', body: 'LF' }, 200)
+  await appendOp(macDir, 'mac-mini', 'rule.upsert', { id: 'R3', scopeId: 'global', title: 'Mac Rule 2', body: 'LF' }, 250)
+
+  const rWin = await winSync.run('win-push')
+  assert.equal(rWin.pushed, true, JSON.stringify(rWin))
+  assert.equal(rWin.committed, 1, 'must only commit own host op file, never re-commit CRLF peer files')
+
+  const rMac2 = await macSync.run('mac-sync')
+  assert.equal(rMac2.pushed, true, JSON.stringify(rMac2))
+  assert.equal(rMac2.stoppedBy, undefined)
+
+  macSync.dispose()
+  winSync.dispose()
+})

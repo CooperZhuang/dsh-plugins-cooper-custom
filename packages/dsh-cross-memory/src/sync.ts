@@ -124,7 +124,7 @@ export class MemorySync {
   }
 
   private async git(args: readonly string[], network = false): Promise<string> {
-    const { stdout } = await exec('git', ['-C', this.options.memoriesDir, ...args], {
+    const { stdout } = await exec('git', ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', '-C', this.options.memoriesDir, ...args], {
       timeout: network ? this.options.networkTimeoutMs : this.options.gitTimeoutMs,
       signal: this.ac.signal,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
@@ -145,6 +145,31 @@ export class MemorySync {
     await this.git(['config', 'user.name']).catch(() => this.git(['config', 'user.name', 'dsh-cross-memory']))
     await this.git(['config', 'user.email']).catch(() => this.git(['config', 'user.email', 'memory@local']))
     await this.git(['config', 'core.autocrlf', 'false']).catch(() => undefined)
+    // On Windows (`core.autocrlf=true` default), an external `git clone` may check out LF-committed
+    // `.gitignore` / `ops/*.jsonl` with CRLF before `init()` disables autocrlf; restore CRLF-only
+    // diffs to HEAD's LF bytes so subsequent rebases never conflict on peer files.
+    const hasHead = await this.git(['rev-parse', '--verify', 'HEAD']).then(() => true, () => false)
+    if (hasHead) {
+      const dirtyRaw = await this.git(['diff', '--name-only', '--', '.gitignore', 'ops']).catch(() => '')
+      if (dirtyRaw.length > 0) {
+        const dirtyContent = new Set(
+          (await this.git(['diff', '--ignore-cr-at-eol', '--name-only', '--', '.gitignore', 'ops']).catch(() => ''))
+            .split(/\r?\n/u).filter(Boolean),
+        )
+        const rawList = dirtyRaw.split(/\r?\n/u).filter(Boolean)
+        const crlfOnly = rawList.filter((f) => !dirtyContent.has(f))
+        if (crlfOnly.length > 0) {
+          await this.git(['checkout', '--', ...crlfOnly]).catch(() => undefined)
+        }
+        for (const dirty of rawList.filter((f) => dirtyContent.has(f))) {
+          const full = join(this.options.memoriesDir, dirty)
+          const raw = await readFile(full, 'utf8').catch(() => undefined)
+          if (raw !== undefined && raw.includes('\r\n')) {
+            await writeFile(full, raw.replace(/\r\n/gu, '\n'), 'utf8').catch(() => undefined)
+          }
+        }
+      }
+    }
     if (this.options.remote.trim().length > 0) {
       const existing = await this.git(['remote', 'get-url', 'origin']).catch(() => '')
       if (existing.length === 0) await this.git(['remote', 'add', 'origin', this.options.remote.trim()])
