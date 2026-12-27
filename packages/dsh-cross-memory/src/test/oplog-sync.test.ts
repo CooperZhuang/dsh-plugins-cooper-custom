@@ -93,7 +93,7 @@ test('two machines writing concurrently sync cleanly over a bare git remote with
   await macSync.init()
   await macEngine.writeFact({ scope: 'global', title: 'Mac side fact', body: 'Written on macOS.' })
   const r1 = await macSync.run('mac-push')
-  assert.equal(r1.pushed, true)
+  assert.equal(r1.pushed, true, JSON.stringify(r1))
   assert.equal(r1.conflicts, 0)
 
   // PC clones remote, adds its own host-partitioned ops, pushes
@@ -118,15 +118,15 @@ test('two machines writing concurrently sync cleanly over a bare git remote with
   await macEngine.writeFact({ scope: 'global', title: 'Mac second fact', body: 'Written concurrently.' })
 
   const rPc = await pcSync.run('pc-push')
-  assert.equal(rPc.pushed, true)
+  assert.equal(rPc.pushed, true, JSON.stringify(rPc))
 
   const rMac2 = await macSync.run('mac-sync')
-  assert.equal(rMac2.pushed, true)
+  assert.equal(rMac2.pushed, true, JSON.stringify(rMac2))
   assert.equal(rMac2.conflicts, 0)
   assert.equal(rMac2.stoppedBy, undefined)
 
   const rPc2 = await pcSync.run('pc-sync')
-  assert.equal(rPc2.pushed, true)
+  assert.equal(rPc2.pushed, true, JSON.stringify(rPc2))
   assert.equal(rPc2.conflicts, 0)
 
   // Both machines converged to identical 3 facts!
@@ -210,13 +210,15 @@ test('MemorySync retries on push collision (fetch-first) cleanly and computes de
   await mkdir(dirA, { recursive: true })
   const syncA = new MemorySync({ memoriesDir: dirA, remote, intervalMs: 0, debounceMs: 0, gitTimeoutMs: 10_000, networkTimeoutMs: 10_000, log: noopLog, host: 'host-a' })
   await appendOp(dirA, 'host-a', 'scope.upsert', { scopeId: 'global', kind: 'global' }, 100)
-  assert.equal((await syncA.run('init')).pushed, true)
+  const initOut = await syncA.run('init')
+  assert.equal(initOut.pushed, true, JSON.stringify(initOut))
 
   // Clone B so both share base commit, then B pushes ahead while A also writes locally
   await exec('git', ['clone', remote, dirB])
   const syncB = new MemorySync({ memoriesDir: dirB, remote, intervalMs: 0, debounceMs: 0, gitTimeoutMs: 10_000, networkTimeoutMs: 10_000, log: noopLog, host: 'host-b' })
   await appendOp(dirB, 'host-b', 'rule.upsert', { id: 'R1', scopeId: 'global', title: 'B rule', body: 'body' }, 200)
-  assert.equal((await syncB.run('b-ahead')).pushed, true)
+  const bAheadOut = await syncB.run('b-ahead')
+  assert.equal(bAheadOut.pushed, true, JSON.stringify(bAheadOut))
 
   // Push B mid-flight during A's first onPulled so A's initial git push hits non-fast-forward and exercises auto-retry!
   let replayed = 0
@@ -240,7 +242,7 @@ test('MemorySync retries on push collision (fetch-first) cleanly and computes de
   })
   await appendOp(dirA, 'host-a', 'rule.upsert', { id: 'R2', scopeId: 'global', title: 'A rule', body: 'body' }, 300)
   const out = await syncA2.run('a-sync')
-  assert.equal(out.pushed, true)
+  assert.equal(out.pushed, true, JSON.stringify(out))
   assert.equal(out.pulled, 1)
   assert.equal(replayed, 2)
 

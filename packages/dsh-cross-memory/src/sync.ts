@@ -21,6 +21,15 @@ import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
 
+function formatGitError(error: unknown): string {
+  const msg = error instanceof Error ? error.message : String(error)
+  const stderr = typeof (error as { stderr?: unknown })?.stderr === 'string'
+    ? (error as { stderr: string }).stderr.trim()
+    : ''
+  if (stderr.length > 0 && !msg.includes(stderr)) return `${msg} | stderr: ${stderr}`
+  return msg
+}
+
 export interface SyncLog {
   info(message: string, ...args: unknown[]): void
   warn(message: string, ...args: unknown[]): void
@@ -245,7 +254,7 @@ export class MemorySync {
               await this.options.onPulled?.()
             } catch (error) {
               await this.git(['rebase', '--abort']).catch(() => undefined)
-              stoppedBy = error instanceof Error ? error.message : String(error)
+              stoppedBy = formatGitError(error)
               this.options.log.warn('dsh-cross-memory: sync rebase aborted cleanly: %s', stoppedBy)
             }
           }
@@ -276,7 +285,7 @@ export class MemorySync {
             }
           }
         } catch (error) {
-          stoppedBy = error instanceof Error ? error.message : String(error)
+          stoppedBy = formatGitError(error)
           this.options.log.warn('dsh-cross-memory: remote sync warning: %s', stoppedBy)
         }
       }

@@ -239,7 +239,7 @@ test('MemorySync pull handles dirty working tree via --autostash and reruns on c
   await mkdir(join(aDir, 'ops'), { recursive: true })
   await writeFile(join(aDir, 'ops', 'host-a-2026-12.jsonl'), '{"opId":"01J00000000000000000000010","ts":100,"host":"host-a","type":"persona.set","payload":{"text":"A"}}\n')
   const rA = await aSync.run('push-a')
-  assert.equal(rA.pushed, true)
+  assert.equal(rA.pushed, true, JSON.stringify(rA))
 
   // Clone to B and push from A again while B has an uncommitted dirty file (export/rules.md)
   await exec('git', ['clone', remote, bDir])
@@ -255,8 +255,8 @@ test('MemorySync pull handles dirty working tree via --autostash and reruns on c
   await writeFile(join(bDir, 'export', 'dirty.md'), 'uncommitted local change\n')
   await writeFile(join(bDir, 'ops', 'host-b-2026-12.jsonl'), '{"opId":"01J00000000000000000000012","ts":300,"host":"host-b","type":"rule.upsert","payload":{"id":"r1","scopeId":"global","title":"T","body":"B"}}\n')
   const rB = await bSync.run('dirty-rebase')
-  assert.equal(rB.conflicts, 0)
-  assert.equal(rB.pushed, true)
+  assert.equal(rB.conflicts, 0, JSON.stringify(rB))
+  assert.equal(rB.pushed, true, JSON.stringify(rB))
 })
 
 test('retrieval gates 0-fact noise, reserves hard rules, and strict remote codec unwraps entry', async (t) => {
