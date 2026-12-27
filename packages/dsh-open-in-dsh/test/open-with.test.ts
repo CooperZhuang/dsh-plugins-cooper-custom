@@ -53,8 +53,9 @@ async function serve(handler) {
  * @returns the stat function.
  */
 function fakeStat(table) {
+  const normalized = Object.fromEntries(Object.entries(table).map(([k, v]) => [resolve(k), v]))
   return (path) => {
-    const kind = table[path]
+    const kind = normalized[path] ?? table[path]
     if (kind === undefined) {
       const error = new Error('ENOENT: no such file or directory, stat ' + path)
       error.code = 'ENOENT'

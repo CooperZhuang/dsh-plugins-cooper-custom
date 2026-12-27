@@ -29,7 +29,11 @@ import { handleMcpRequest } from '../mcp.js'
 test('host contract: full Step 1 -> Step 2/3 tool loop -> Turn 2 recall lifecycle', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v120-loop-'))
   const storeDir = join(dir, 'memories')
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  let p: { dispose?: () => Promise<void> } | undefined
+  t.after(async () => {
+    await p?.dispose?.()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
 
   const seed = new MemoryEngine({ memoriesDir: storeDir, host: 'mac' })
   await seed.initialize()
@@ -50,7 +54,7 @@ test('host contract: full Step 1 -> Step 2/3 tool loop -> Turn 2 recall lifecycl
   const root = new Context()
   root.provide('tools', { register: () => () => undefined })
   root.provide('commands', { register: () => () => undefined })
-  const p = root.plugin(plugin, {
+  p = root.plugin(plugin, {
     ...MEMORIES_SETTINGS_DEFAULTS,
     dshHome: dir,
     memoriesDir: storeDir,
@@ -102,12 +106,16 @@ test('host contract: full Step 1 -> Step 2/3 tool loop -> Turn 2 recall lifecycl
 test('host contract: all subagent/side/consolidator shapes ignored across lifecycle hooks', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v120-hooks-'))
   const storeDir = join(dir, 'memories')
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  let p: { dispose?: () => Promise<void> } | undefined
+  t.after(async () => {
+    await p?.dispose?.()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
 
   const root = new Context()
   root.provide('tools', { register: () => () => undefined })
   root.provide('commands', { register: () => () => undefined })
-  const p = root.plugin(plugin, {
+  p = root.plugin(plugin, {
     ...MEMORIES_SETTINGS_DEFAULTS,
     dshHome: dir,
     memoriesDir: storeDir,

@@ -39,6 +39,7 @@ jobs:
 
       # 每个包都必须能被 npm 打包（发布前的最小门禁）。
       - name: npm pack dry-run
+        shell: bash
         run: |
           set -e
           for pkg in packages/*/; do

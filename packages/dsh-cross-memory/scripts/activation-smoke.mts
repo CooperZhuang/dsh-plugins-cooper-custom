@@ -226,5 +226,5 @@ if (remote !== undefined) {
 
 await plugin.dispose?.()
 await (root as { stop?: () => Promise<void> }).stop?.()
-await rm(memoriesDir, { recursive: true, force: true })
+await rm(memoriesDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
 console.log('activation smoke OK')

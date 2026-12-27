@@ -84,9 +84,11 @@ test('MCP stdio server drains queued requests cleanly when stdin closes immediat
 
 test('Remote service enforces strict Typert codecs and serves rules & commitments', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-remote-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
   const engine = new MemoryEngine({ memoriesDir: dir, dshHome: dir })
-  t.after(() => engine.close())
+  t.after(async () => {
+    engine.close()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
   const remote = createRemoteService({ engine, dshHome: dir })
 
   assert.ok(REMOTE_CONTRIBUTION.invocations.length >= 13)
@@ -105,7 +107,11 @@ test('Remote service enforces strict Typert codecs and serves rules & commitment
 
 test('Cordis apply() injects prompt-cache-stable <rules> append-only and supports all tool actions', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-cordis-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  let p: { dispose?: () => Promise<void> } | undefined
+  t.after(async () => {
+    await p?.dispose?.()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
 
   // Pre-seed engine
   const seed = new MemoryEngine({ memoriesDir: dir, dshHome: dir })
@@ -118,7 +124,7 @@ test('Cordis apply() injects prompt-cache-stable <rules> append-only and support
   root.provide('tools', { register: (def: { name: string; execute: never }) => { tools.set(def.name, def); return () => tools.delete(def.name) } })
   root.provide('commands', { register: () => () => undefined })
 
-  const p = root.plugin(plugin, { ...MEMORIES_SETTINGS_DEFAULTS, memoriesDir: dir, dshHome: dir, logFile: '', autoExtract: false, syncRemote: '' })
+  p = root.plugin(plugin, { ...MEMORIES_SETTINGS_DEFAULTS, memoriesDir: dir, dshHome: dir, logFile: '', autoExtract: false, syncRemote: '' })
   await new Promise((r) => setTimeout(r, 80))
 
   const memTool = tools.get('memory')
@@ -172,7 +178,11 @@ test('Cordis apply() injects prompt-cache-stable <rules> append-only and support
 
 test('extractSession resolves route from session.requestHeader(), downgrades reasoningEffort, re-arms peakHours, and notifies sync on due commitments', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v1-extract-route-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  let rt: InstanceType<typeof plugin.MemoriesRuntime> | undefined
+  t.after(async () => {
+    rt?.dispose()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
 
   const calls: Record<string, unknown>[] = []
   const root = new Context()
@@ -210,13 +220,12 @@ test('extractSession resolves route from session.requestHeader(), downgrades rea
     peakHours: '',
     noticesEnabled: false,
   }
-  const rt = new MemoriesRuntime(root, settings, () => settings, new MemoryLog({
+  rt = new MemoriesRuntime(root, settings, () => settings, new MemoryLog({
     info: () => undefined,
     warn: () => undefined,
     error: () => undefined,
     debug: () => undefined,
   }, () => false))
-  t.after(() => rt.dispose())
 
   const evs = new Map<number, unknown>([
     [1, { type: 'user/message', seq: 1, time: Date.now(), data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Remember this requestHeader route check' }] } }],

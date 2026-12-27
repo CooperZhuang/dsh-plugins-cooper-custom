@@ -165,7 +165,11 @@ test('backfill skips subagent sessions and preserves per-turn timestamps', () =>
 test('Cordis ignores subagent sessions and deletes non-forget rules only with forget=true', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v110-subagent-'))
   const storeDir = join(dir, 'memories')
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  let p: { dispose?: () => Promise<void> } | undefined
+  t.after(async () => {
+    await p?.dispose?.()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
 
   const root = new Context()
   const registeredTools = new Map<string, { execute: (args: Record<string, unknown>, ctx: Record<string, unknown>) => Promise<{ ok: boolean; message: string }> }>()
@@ -176,7 +180,7 @@ test('Cordis ignores subagent sessions and deletes non-forget rules only with fo
     },
   })
   root.provide('commands', { register: () => () => undefined })
-  const p = root.plugin(plugin, { ...MEMORIES_SETTINGS_DEFAULTS, dshHome: dir, memoriesDir: storeDir, logFile: '', autoExtract: false, syncRemote: '', denseEnabled: false })
+  p = root.plugin(plugin, { ...MEMORIES_SETTINGS_DEFAULTS, dshHome: dir, memoriesDir: storeDir, logFile: '', autoExtract: false, syncRemote: '', denseEnabled: false })
   await new Promise((r) => setTimeout(r, 80))
 
   const subAgent = {
@@ -382,7 +386,11 @@ test('contentless_delete FTS5 updates and deletes tolerate 64-bit shadow rowids 
 test('tool-loop step fallback skips duplicate recall when msg:id transitions to session seq', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v112-step-dedup-'))
   const storeDir = join(dir, 'memories')
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  let p: { dispose?: () => Promise<void> } | undefined
+  t.after(async () => {
+    await p?.dispose?.()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
 
   const seed = new MemoryEngine({ memoriesDir: storeDir, host: 'mac' })
   await seed.initialize()
@@ -397,7 +405,7 @@ test('tool-loop step fallback skips duplicate recall when msg:id transitions to 
   const root = new Context()
   root.provide('tools', { register: () => () => undefined })
   root.provide('commands', { register: () => () => undefined })
-  const p = root.plugin(plugin, {
+  p = root.plugin(plugin, {
     ...MEMORIES_SETTINGS_DEFAULTS,
     dshHome: dir,
     memoriesDir: storeDir,
@@ -440,7 +448,11 @@ test('tool-loop step fallback skips duplicate recall when msg:id transitions to 
 
 test('runExtractionPass halves window slice on max-tokens retry and advances watermark', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-v112-maxtokens-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  let rt: InstanceType<typeof plugin.MemoriesRuntime> | undefined
+  t.after(async () => {
+    rt?.dispose()
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
 
   const root = new Context()
   const prompts: string[] = []
@@ -470,13 +482,12 @@ test('runExtractionPass halves window slice on max-tokens retry and advances wat
     extractWindowMessages: 8,
     extractIntervalMinutes: 15,
   }
-  const rt = new plugin.MemoriesRuntime(root, settings, () => settings, new MemoryLog({
+  rt = new plugin.MemoriesRuntime(root, settings, () => settings, new MemoryLog({
     info: () => undefined,
     warn: () => undefined,
     error: () => undefined,
     debug: () => undefined,
   }, () => false))
-  t.after(() => rt.dispose())
 
   const evs = new Map<number, unknown>()
   const nodes: number[] = []
