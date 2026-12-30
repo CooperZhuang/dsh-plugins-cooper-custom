@@ -14,6 +14,7 @@
     "qspaceDocument": "用 QSpace 打开所在目录",
     "qspaceSession": "在 QSpace 中显示",
     "sessionNoCwd": "会话没有工作目录",
+    "installationDirectoryConfirm": "该文件夹位于 DSH 安装目录内，应用更新时可能被替换。仍要作为工作区打开吗？",
     "failed": "无法打开，请重试"
   }
 }

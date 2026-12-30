@@ -44,6 +44,19 @@ window.__ModuleLoader__.load({
             return null;
         }
     }
+    /**
+     * Whether a `workspaces.create` failure asks for acceptance of a folder inside
+     * the Host's installation directory. The error is matched by name because each
+     * client bundle carries its own copy of `WorkspaceCreateError`.
+     * @param reason - the rejection from `ctx.workspaces.create`.
+     * @returns true when the Host refused with `workspace/installation-directory`.
+     */
+    function isInstallationDirectoryRefusal(reason) {
+        if (!(reason instanceof Error) || reason.name !== 'WorkspaceCreateError')
+            return false;
+        const rpcError = reason.rpcError;
+        return rpcError?.code === 'workspace/installation-directory';
+    }
     /** Dictionary namespace owned by this plugin. */
     const NS = 'dsh-open-in-dsh';
     /**
@@ -51,7 +64,7 @@ window.__ModuleLoader__.load({
      * "menu" objects from locale/zh.json and locale/en.json, so the shipped bundle
      * and the package's locale files cannot drift.
      */
-    const MENU_DICTIONARIES = /* @menu-dictionaries */ {"zh":{"menu.qspace":"用 QSpace Pro 打开","menu.finder":"在 Finder 中显示","menu.vscode":"用 VS Code 打开","menu.warp":"用 Warp 打开","menu.terminal":"在终端中打开","menu.explorer":"在资源管理器中显示","menu.qspaceDocument":"用 QSpace 打开所在目录","menu.qspaceSession":"在 QSpace 中显示","menu.sessionNoCwd":"会话没有工作目录","menu.failed":"无法打开，请重试"},"en":{"menu.qspace":"Open in QSpace Pro","menu.finder":"Show in Finder","menu.vscode":"Open in VS Code","menu.warp":"Open in Warp","menu.terminal":"Open in Terminal","menu.explorer":"Show in Explorer","menu.qspaceDocument":"Open folder in QSpace","menu.qspaceSession":"Show in QSpace","menu.sessionNoCwd":"No workspace folder","menu.failed":"Could not open. Try again."}};
+    const MENU_DICTIONARIES = /* @menu-dictionaries */ {"zh":{"menu.qspace":"用 QSpace Pro 打开","menu.finder":"在 Finder 中显示","menu.vscode":"用 VS Code 打开","menu.warp":"用 Warp 打开","menu.terminal":"在终端中打开","menu.explorer":"在资源管理器中显示","menu.qspaceDocument":"用 QSpace 打开所在目录","menu.qspaceSession":"在 QSpace 中显示","menu.sessionNoCwd":"会话没有工作目录","menu.installationDirectoryConfirm":"该文件夹位于 DSH 安装目录内，应用更新时可能被替换。仍要作为工作区打开吗？","menu.failed":"无法打开，请重试"},"en":{"menu.qspace":"Open in QSpace Pro","menu.finder":"Show in Finder","menu.vscode":"Open in VS Code","menu.warp":"Open in Warp","menu.terminal":"Open in Terminal","menu.explorer":"Show in Explorer","menu.qspaceDocument":"Open folder in QSpace","menu.qspaceSession":"Show in QSpace","menu.sessionNoCwd":"No workspace folder","menu.installationDirectoryConfirm":"This folder is inside the DSH installation directory and may be replaced by an app update. Open it as a workspace anyway?","menu.failed":"Could not open. Try again."}};
     /** The Host's open-with route; carried by hand in lib/index.js. */
     const ROUTE_OPEN_WITH = '/dsh-open-in-dsh/api/v1/open-with';
     /** The Host's availability route; carried by hand in lib/index.js. */
@@ -530,7 +543,19 @@ window.__ModuleLoader__.load({
              * @returns completion.
              */
             const openFolder = async (path) => {
-                const workspace = await ctx.workspaces.create({ path });
+                let workspace;
+                try {
+                    workspace = await ctx.workspaces.create({ path });
+                }
+                catch (reason) {
+                    if (!isInstallationDirectoryRefusal(reason))
+                        throw reason;
+                    const accepted = typeof window.confirm === 'function'
+                        && window.confirm(t('menu.installationDirectoryConfirm') + '\n\n' + path);
+                    if (!accepted)
+                        throw reason;
+                    workspace = await ctx.workspaces.create({ path, acceptInstallationDirectory: true });
+                }
                 // Read after the Workspace await: a config write may arrive while this
                 // request is in flight, and the newest value is the one the user expects.
                 if (!readAlwaysNewSession(config)) {

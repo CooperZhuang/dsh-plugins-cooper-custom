@@ -38,6 +38,19 @@ function parseFrame(text) {
 }
 
 /**
+ * Whether a `workspaces.create` failure asks for acceptance of a folder inside
+ * the Host's installation directory. The error is matched by name because each
+ * client bundle carries its own copy of `WorkspaceCreateError`.
+ * @param reason - the rejection from `ctx.workspaces.create`.
+ * @returns true when the Host refused with `workspace/installation-directory`.
+ */
+function isInstallationDirectoryRefusal(reason: unknown): boolean {
+  if (!(reason instanceof Error) || reason.name !== 'WorkspaceCreateError') return false
+  const rpcError = (reason as Error & { rpcError?: { code?: unknown } }).rpcError
+  return rpcError?.code === 'workspace/installation-directory'
+}
+
+/**
  * One field of this plugin's Host config, as the kernel syncs it.
  *
  * Mirrors `SyncedConfigRef<T>` from `@deepseek-ai/dsh-client-config/types`
@@ -562,7 +575,16 @@ function createPlugin(require) {
      * @returns completion.
      */
     const openFolder = async (path) => {
-      const workspace = await ctx.workspaces.create({ path })
+      let workspace
+      try {
+        workspace = await ctx.workspaces.create({ path })
+      } catch (reason) {
+        if (!isInstallationDirectoryRefusal(reason)) throw reason
+        const accepted = typeof window.confirm === 'function'
+          && window.confirm(t('menu.installationDirectoryConfirm') + '\n\n' + path)
+        if (!accepted) throw reason
+        workspace = await ctx.workspaces.create({ path, acceptInstallationDirectory: true })
+      }
 
       // Read after the Workspace await: a config write may arrive while this
       // request is in flight, and the newest value is the one the user expects.

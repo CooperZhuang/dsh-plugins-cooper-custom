@@ -73,8 +73,13 @@ function loadBundle() {
  * @param config - the synced Config the kernel would hand `apply`.
  * @returns the recorded calls and the opened request stream.
  */
-function mount(config) {
+function mount(config, overrides = {}) {
   const { exports, window } = loadBundle()
+  const confirmCalls = []
+  window.confirm = (message) => {
+    confirmCalls.push(message)
+    return overrides.confirm === undefined ? true : overrides.confirm(message)
+  }
   const workspaces = []
   const created = []
   const opened = []
@@ -118,6 +123,7 @@ function mount(config) {
     workspaces: {
       async create(options) {
         workspaces.push(options)
+        if (overrides.create !== undefined) return await overrides.create(options, workspaces.length)
         return { workspaceId: 'workspace-1' }
       },
     },
@@ -134,7 +140,7 @@ function mount(config) {
   exports.apply(ctx, config)
   const source = FakeEventSource.instances.at(-1)
   assert.ok(source !== undefined, 'apply did not open the request stream')
-  return { workspaceCalls: workspaces, created, opened, source, window, exports }
+  return { workspaceCalls: workspaces, created, opened, source, window, exports, confirmCalls }
 }
 
 /** Run one test with the fake EventSource installed, restoring the real one. */
@@ -225,5 +231,77 @@ test('the removed hello settings channel cannot override the live reference', as
 
     assert.deepEqual(mounted.created, [])
     assert.deepEqual(mounted.opened, [{ kind: 'workspace', id: 'workspace-1' }])
+  })
+})
+
+test('a folder inside the installation directory asks first and retries with acceptInstallationDirectory', async () => {
+  await withBrowser(async () => {
+    const mounted = mount({ alwaysNewSession: { get: () => false } }, {
+      confirm: () => true,
+      create(options, attempt) {
+        if (attempt === 1) {
+          const error = new Error('inside the installation directory')
+          error.name = 'WorkspaceCreateError'
+          error.rpcError = { code: 'workspace/installation-directory', details: { path: options.path } }
+          throw error
+        }
+        return { workspaceId: 'workspace-1' }
+      },
+    })
+    await announce(mounted.source, 1, '/apps/dsh/resources')
+
+    assert.equal(mounted.confirmCalls.length, 1)
+    assert.ok(mounted.confirmCalls[0].includes('/apps/dsh/resources'))
+    assert.deepEqual(mounted.workspaceCalls, [
+      { path: '/apps/dsh/resources' },
+      { path: '/apps/dsh/resources', acceptInstallationDirectory: true },
+    ])
+    assert.deepEqual(mounted.opened, [{ kind: 'workspace', id: 'workspace-1' }])
+  })
+})
+
+test('declining the installation-directory confirmation leaves the request unopened', async () => {
+  await withBrowser(async () => {
+    const warned = console.warn
+    console.warn = () => {}
+    try {
+      const mounted = mount({}, {
+        confirm: () => false,
+        create() {
+          const error = new Error('inside the installation directory')
+          error.name = 'WorkspaceCreateError'
+          error.rpcError = { code: 'workspace/installation-directory', details: { path: '/apps/dsh/resources' } }
+          throw error
+        },
+      })
+      await announce(mounted.source, 1, '/apps/dsh/resources')
+
+      assert.equal(mounted.confirmCalls.length, 1)
+      assert.deepEqual(mounted.workspaceCalls, [{ path: '/apps/dsh/resources' }])
+      assert.deepEqual(mounted.opened, [])
+    } finally {
+      console.warn = warned
+    }
+  })
+})
+
+test('other workspace create failures do not ask the installation-directory question', async () => {
+  await withBrowser(async () => {
+    const warned = console.warn
+    console.warn = () => {}
+    try {
+      const mounted = mount({}, {
+        create() {
+          throw new Error('boom')
+        },
+      })
+      await announce(mounted.source, 1, '/work')
+
+      assert.equal(mounted.confirmCalls.length, 0)
+      assert.deepEqual(mounted.workspaceCalls, [{ path: '/work' }])
+      assert.deepEqual(mounted.opened, [])
+    } finally {
+      console.warn = warned
+    }
   })
 })

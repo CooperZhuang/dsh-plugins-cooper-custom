@@ -14,6 +14,7 @@
     "qspaceDocument": "Open folder in QSpace",
     "qspaceSession": "Show in QSpace",
     "sessionNoCwd": "No workspace folder",
+    "installationDirectoryConfirm": "This folder is inside the DSH installation directory and may be replaced by an app update. Open it as a workspace anyway?",
     "failed": "Could not open. Try again."
   }
 }
